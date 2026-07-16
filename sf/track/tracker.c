@@ -124,6 +124,9 @@ static void sf_track_drain_hybrid(void)
     g_ahdr->n_cand = harvest ? n_cand : 0;  /* skip: bitmap-only, D accumulates */
     g_ahdr->evict_limit = 0;
     g_ahdr->flags = 0;
+    /* diagnostic (SF_HARVEST_NOFLUSH=1): tell the kernel to skip the post-clear
+     * TLB flush, to isolate the cold-TLB reload cost. INCORRECT for real runs. */
+    g_ahdr->pad = getenv("SF_HARVEST_NOFLUSH") ? 1 : 0;
 
     if (sf_kvm_harvest_list() < 0) {
         sf_flat_mark_round(g_store, NULL, 0, true);   /* fail-safe: whole set */
