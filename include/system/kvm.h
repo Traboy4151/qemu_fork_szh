@@ -665,9 +665,24 @@ size_t sf_kvm_ring_capacity(void);
 size_t sf_kvm_reset_ring(void);   /* reclaim + reprotect; returns #pages reprotected */
 
 /* NPT D-bit dirty mode (plan 2026-07-14-03, sf-kvm patch): exit-free harvest via
- * the KVM_SF_HARVEST_DIRTY ioctl instead of the write-fault ring. */
-bool   sf_kvm_dbit_mode(void);                      /* SF_DIRTY_DBIT=1 */
-size_t sf_kvm_harvest_dbit(void **host_out, size_t max);  /* like drain_ring */
+ * the KVM_SF_HARVEST_DIRTY ioctl instead of the write-fault ring.
+ *  - dbit_mode: any D-bit mode (1 full-scan or 2 hybrid) — no ring, no reprotect.
+ *  - dbit_hybrid: variant B (SF_DIRTY_DBIT=2): mmap arena + candidate-list doorbell. */
+bool   sf_kvm_dbit_mode(void);                      /* SF_DIRTY_DBIT=1 or 2 */
+bool   sf_kvm_dbit_hybrid(void);                    /* SF_DIRTY_DBIT=2 */
+size_t sf_kvm_harvest_dbit(void **host_out, size_t max);  /* like drain_ring (full scan) */
+
+/* Variant B arena (plan 2026-07-14-03): register a pinned+vmap'd buffer the
+ * harvest-list doorbell uses with no per-round marshalling. The tracker owns the
+ * arena memory + candidate layout; these wrap the ioctls.
+ *  - arena_setup: register @base[0,size) (page-aligned); teardown unpins.
+ *  - harvest_list: fire the doorbell (all args in the arena header). */
+int  sf_kvm_arena_setup(void *base, size_t size);
+void sf_kvm_arena_teardown(void);
+int  sf_kvm_harvest_list(void);
+/* Re-write-protect all dirty-logged pages: at a baseline reset (arm / snapshot
+ * switch) so the new baseline's first writes fault into the bitmap alarm. */
+int  sf_kvm_reprotect_all(void);
 bool sf_kvm_can_protect_set(void);
 void sf_kvm_protect(void *const *host, size_t n);
 /* Dual clocks around KVM_RUN (arch/perf-metrics.md §1): wall = throughput

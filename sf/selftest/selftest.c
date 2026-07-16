@@ -442,7 +442,7 @@ static void sf_selftest_ram(Monitor *mon, bool *all_ok)
     char buf[160];
     uint32_t *exp;
 
-    if (!sf_kvm_dirty_ring_enabled()) {
+    if ((!sf_kvm_dirty_ring_enabled() && !sf_kvm_dbit_mode())) {
         monitor_printf(mon, "sf: selftest[1-3 RAM]: SKIPPED "
                        "(need -accel kvm,dirty-ring-size=N + dirty workload)\n");
         return;
@@ -602,7 +602,7 @@ static void sf_selftest_cpu(Monitor *mon, bool *all_ok)
     size_t l_snap = 0, l_ran = 0, l_rest = 0, l_replay = 0;
     char buf[192];
 
-    if (!kvm_enabled() || !sf_kvm_dirty_ring_enabled()) {
+    if (!kvm_enabled() || (!sf_kvm_dirty_ring_enabled() && !sf_kvm_dbit_mode())) {
         monitor_printf(mon, "sf: selftest[6 cpu-state]: SKIPPED "
                        "(needs KVM + dirty ring + running guest)\n");
         return;
@@ -678,7 +678,7 @@ static void sf_selftest_tsc(Monitor *mon, bool *all_ok)
      * without needing the guest's exact tsc_khz. */
     const uint64_t tol = 100000000ULL;
 
-    if (!kvm_enabled() || !sf_kvm_dirty_ring_enabled()) {
+    if (!kvm_enabled() || (!sf_kvm_dirty_ring_enabled() && !sf_kvm_dbit_mode())) {
         monitor_printf(mon, "sf: selftest[7 tsc-freeze]: SKIPPED "
                        "(needs KVM + dirty ring + running guest)\n");
         return;
@@ -769,7 +769,7 @@ static void sf_selftest_snap(Monitor *mon, bool *all_ok)
     char buf[192];
     Error *err = NULL;
 
-    if (!kvm_enabled() || !sf_kvm_dirty_ring_enabled()) {
+    if (!kvm_enabled() || (!sf_kvm_dirty_ring_enabled() && !sf_kvm_dbit_mode())) {
         monitor_printf(mon, "sf: selftest[snap 1-4]: SKIPPED "
                        "(needs KVM + dirty ring + running guest)\n");
         return;
@@ -915,7 +915,7 @@ static void sf_selftest_tripwire(Monitor *mon, bool *all_ok)
     void *host0;
     uint32_t v0, h = 0xDEADBEEFu;
 
-    if (!kvm_enabled() || !sf_kvm_dirty_ring_enabled()) {
+    if (!kvm_enabled() || (!sf_kvm_dirty_ring_enabled() && !sf_kvm_dbit_mode())) {
         monitor_printf(mon, "sf: selftest[7 NO_RESTORE+tripwire]: SKIPPED "
                        "(needs KVM + dirty ring)\n");
         return;
@@ -997,7 +997,7 @@ bool sf_r3_spike_run(Monitor *mon, hwaddr gpa)
     Error *err = NULL;
     char buf[256];
 
-    if (!kvm_enabled() || !sf_kvm_dirty_ring_enabled()) {
+    if (!kvm_enabled() || (!sf_kvm_dirty_ring_enabled() && !sf_kvm_dbit_mode())) {
         monitor_printf(mon, "sf-r3: SKIPPED (needs KVM + dirty ring)\n");
         return false;
     }
@@ -1098,7 +1098,7 @@ bool sf_remap_all_run(Monitor *mon)
     uint64_t collected;
     bool survived, advanced, tracked;
 
-    if (!kvm_enabled() || !sf_kvm_dirty_ring_enabled()) {
+    if (!kvm_enabled() || (!sf_kvm_dirty_ring_enabled() && !sf_kvm_dbit_mode())) {
         monitor_printf(mon, "sf-remap-all: SKIPPED (needs KVM + dirty ring)\n");
         return false;
     }
@@ -1366,7 +1366,7 @@ static void sf_selftest_persist(Monitor *mon, bool *all_ok)
     SfSnapNode *L1, *L2, *root, *lroot = NULL, *lL1, *lL2;
     char *dir;
 
-    if (!kvm_enabled() || !sf_kvm_dirty_ring_enabled()) {
+    if (!kvm_enabled() || (!sf_kvm_dirty_ring_enabled() && !sf_kvm_dbit_mode())) {
         monitor_printf(mon, "sf: selftest[persist]: SKIPPED (needs KVM + dirty ring)\n");
         return;
     }
@@ -1633,7 +1633,7 @@ static void sf_selftest_cold_start(Monitor *mon, bool *all_ok)
     char *dir;
     uint32_t v1, hot, cold, l2_id;
 
-    if (!kvm_enabled() || !sf_kvm_dirty_ring_enabled()) {
+    if (!kvm_enabled() || (!sf_kvm_dirty_ring_enabled() && !sf_kvm_dbit_mode())) {
         monitor_printf(mon, "sf: selftest[cold-start 8]: SKIPPED "
                        "(needs KVM + dirty ring)\n");
         return;
@@ -1766,7 +1766,7 @@ static void sf_selftest_cold_start_twodir(Monitor *mon, bool *all_ok)
     char *cdir = NULL, *pdir = NULL, *p_root = NULL, *p_cnode = NULL;
     uint32_t v_p1, hot, cold, c1_id, p1_id;
 
-    if (!kvm_enabled() || !sf_kvm_dirty_ring_enabled()) {
+    if (!kvm_enabled() || (!sf_kvm_dirty_ring_enabled() && !sf_kvm_dbit_mode())) {
         monitor_printf(mon, "sf: selftest[cold-start-2dir]: SKIPPED "
                        "(needs KVM + dirty ring)\n");
         return;
@@ -1939,7 +1939,7 @@ static void sf_selftest_durable_snapshot(Monitor *mon, bool *all_ok)
     uint64_t bytes_sp, bytes_s;
     uint32_t v_ref, v_cold;
 
-    if (!kvm_enabled() || !sf_kvm_dirty_ring_enabled()) {
+    if (!kvm_enabled() || (!sf_kvm_dirty_ring_enabled() && !sf_kvm_dbit_mode())) {
         monitor_printf(mon, "sf: selftest[S durable-snapshot]: SKIPPED "
                        "(needs KVM + dirty ring)\n");
         return;
@@ -2180,7 +2180,7 @@ bool sf_selftest_all(Monitor *mon, Error **errp)
      * restore/save bug still surfaces: with the workload present pages do change,
      * the guard passes, and the cases run and catch it. TCG (④⑤ device pass, no
      * dirty ring) is unaffected. */
-    if (kvm_enabled() && sf_kvm_dirty_ring_enabled()
+    if (kvm_enabled() && (sf_kvm_dirty_ring_enabled() || sf_kvm_dbit_mode())
         && !sf_st_guest_dirties(30)) {
         monitor_printf(mon, "sf: selftest: ABORT — KVM dirty ring is on but the "
                        "guest dirtied 0 pages at 0x%x in 30ms. The RAM/resolve/"

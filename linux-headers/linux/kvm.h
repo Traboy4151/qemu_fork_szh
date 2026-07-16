@@ -576,6 +576,35 @@ struct kvm_sf_harvest {
 	__u32 pad;
 };
 
+/* for KVM_SF_ARENA_SETUP (sf variant B, plan 2026-07-14-03) */
+struct kvm_sf_arena {
+	__u64 uaddr;	/* in: user base, page-aligned */
+	__u64 size;	/* in: byte length, multiple of page */
+};
+
+/* sf variant B arena layout (plan 2026-07-14-03): shared kernel/user header at
+ * the arena base. ent[]: [0,n_cand) candidates (user-owned), [n_cand,tail) new
+ * pages the doorbell appended. ent = host VA | bit0 evict-if-clean. out_idx[]:
+ * indices of candidates found dirty this round (kernel-written). */
+struct kvm_sf_arena_hdr {
+	__u32 magic;		/* 'SFA1' = 0x53464131 */
+	__u32 cap;		/* max ent[] entries */
+	__u32 out_cap;		/* max out_idx[] entries */
+	__u32 evict_limit;	/* in: cap on pages evicted per call */
+	__u64 off_ent;		/* byte offset of ent[] (__u64) */
+	__u64 off_out;		/* byte offset of out_idx[] (__u32) */
+	__u64 n_cand;		/* in: candidate count */
+	__u64 tail;		/* out: end of appended new region */
+	__u64 out_n;		/* out: dirty-candidate count in out_idx[] */
+	__u64 spill;		/* out: kvm->sf_spill snapshot */
+	__u32 flags;		/* out sticky: bit0 ent[] full, bit1 out_idx[] full */
+	__u32 pad;
+};
+#define KVM_SF_ARENA_MAGIC	0x53464131u
+#define KVM_SF_ARENA_ENT_EVICT	0x1ull
+#define KVM_SF_ARENA_FLAG_ENTFULL 0x1u
+#define KVM_SF_ARENA_FLAG_OUTFULL 0x2u
+
 /* for KVM_SET_SIGNAL_MASK */
 struct kvm_signal_mask {
 	__u32 len;
@@ -1422,6 +1451,11 @@ struct kvm_enc_region {
 
 /* sf NPT D-bit dirty harvest (plan 2026-07-14-03); vendor ioctl, 0xe8 free on x86 */
 #define KVM_SF_HARVEST_DIRTY         _IOWR(KVMIO, 0xe8, struct kvm_sf_harvest)
+/* sf variant B (plan 2026-07-14-03): arena register + per-round doorbell */
+#define KVM_SF_ARENA_SETUP           _IOW(KVMIO, 0xea, struct kvm_sf_arena)
+#define KVM_SF_ARENA_TEARDOWN        _IO(KVMIO, 0xeb)
+#define KVM_SF_HARVEST_LIST          _IO(KVMIO, 0xe9)
+#define KVM_SF_REPROTECT_ALL         _IO(KVMIO, 0xec)
 
 /* Available with KVM_CAP_HYPERV_CPUID (vcpu) / KVM_CAP_SYS_HYPERV_CPUID (system) */
 #define KVM_GET_SUPPORTED_HV_CPUID _IOWR(KVMIO, 0xc1, struct kvm_cpuid2)

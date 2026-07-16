@@ -92,6 +92,17 @@ SfRestoreStore *sf_flat_store_new(const SfBlockReg *blocks, size_t n_blocks,
                                   SfResolveFn resolve, void *user,
                                   SfFlatPolicy policy);
 
+/* Hybrid (SF_DIRTY_DBIT=2) tracker↔flat_store seam (plan 2026-07-14-03): the
+ * tracker owns the arena + drives the doorbell; flat_store keeps the persistent
+ * candidate set (member/plan + src cache) and this round's dirty sub-plan.
+ *  - get_candidates: current candidate {dst,src} array (tracker mirrors dst into
+ *    the arena ent[]);
+ *  - mark_round: install this round's dirty subset (indices into that array), or
+ *    request a whole-set copy (skip round / zap-spill / arena overflow). */
+void sf_flat_get_candidates(SfRestoreStore *s, SfPlanPage **pages, size_t *n);
+void sf_flat_mark_round(SfRestoreStore *s, const uint32_t *dirty_idx,
+                        size_t n_dirty, bool whole);
+
 /* ---- tracker glue (defined in tracker.c at R4; declared here for wiring) ---- */
 /*
  * Fine-grained surface: production restore interleaves device replay between the

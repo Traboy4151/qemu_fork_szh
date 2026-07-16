@@ -7,10 +7,13 @@
  */
 #include "qemu/osdep.h"
 #include <sched.h>
+#include <sys/mman.h>
+#include <linux/kvm.h>
 #ifdef __x86_64__
 #include <immintrin.h>
 #endif
 #include "qapi/error.h"
+#include "qemu/error-report.h"
 #include "qemu/thread.h"
 #include "system/kvm.h"
 #include "system/memory.h"
@@ -29,6 +32,149 @@ static size_t  g_hostbuf_cap;
 /* Fault injection (selftest only): a host page the drain must pretend it never
  * saw, so it never enters the store's restore set. */
 static void   *g_inject_drop;
+
+/* ---- Hybrid (SF_DIRTY_DBIT=2) arena state (plan 2026-07-14-03) ------------
+ * The tracker owns the mmap arena the harvest-list doorbell reads/writes, plus
+ * the round pacing. The candidate set itself lives in the flat_store (persistent
+ * member/plan + src cache); each round we mirror its dst[] into the arena, fire
+ * the doorbell, and hand the precise dirty subset back via sf_flat_mark_round. */
+static uint64_t                 *g_arena;        /* mmap base (owns) */
+static size_t                    g_arena_bytes;
+static struct kvm_sf_arena_hdr  *g_ahdr;
+static uint64_t                 *g_aent;         /* arena ent[] (candidates | new) */
+static uint32_t                 *g_aout;         /* arena out_idx[] (dirty candidates) */
+static size_t                    g_acap;         /* ent/out capacity = total guest pages */
+static uint64_t                  g_last_spill;   /* zap-spill counter watermark */
+static size_t                    g_round;
+static size_t                    g_harvest_every;/* SF_HARVEST_EVERY: 1 = precise every round */
+static uint32_t                 *g_didx;         /* scratch this-round dirty indices */
+static size_t                    g_didx_cap;
+
+static void sf_track_arena_init(size_t total_pages)
+{
+    size_t psize = qemu_real_host_page_size();
+    size_t off_ent = psize;                               /* hdr occupies page 0 */
+    size_t off_out = off_ent + total_pages * sizeof(uint64_t);
+    size_t bytes = ROUND_UP(off_out + total_pages * sizeof(uint32_t), psize);
+
+    if (g_arena_bytes < bytes) {                          /* (re)map only on growth */
+        if (g_arena) {
+            sf_kvm_arena_teardown();
+            munmap(g_arena, g_arena_bytes);
+        }
+        g_arena = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
+                       MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        if (g_arena == MAP_FAILED) {
+            error_report("sf: arena mmap(%zu) failed", bytes);
+            abort();
+        }
+        g_arena_bytes = bytes;
+    }
+    /* Always (re)register: sf_track_end unpins, so each arm must re-pin. */
+    if (sf_kvm_arena_setup(g_arena, g_arena_bytes) < 0) {
+        abort();
+    }
+    g_acap = total_pages;
+    g_ahdr = (struct kvm_sf_arena_hdr *)g_arena;
+    memset(g_ahdr, 0, sizeof(*g_ahdr));
+    g_ahdr->magic = KVM_SF_ARENA_MAGIC;
+    g_ahdr->cap = (uint32_t)total_pages;
+    g_ahdr->out_cap = (uint32_t)total_pages;
+    g_ahdr->off_ent = off_ent;
+    g_ahdr->off_out = off_out;
+    g_aent = (uint64_t *)((uint8_t *)g_arena + off_ent);
+    g_aout = (uint32_t *)((uint8_t *)g_arena + off_out);
+
+    if (g_didx_cap < total_pages) {
+        g_didx_cap = total_pages;
+        g_didx = g_renew(uint32_t, g_didx, g_didx_cap);
+    }
+    {
+        const char *e = getenv("SF_HARVEST_EVERY");
+        g_harvest_every = (e && *e) ? strtoul(e, NULL, 10) : 1;
+        if (g_harvest_every < 1) {
+            g_harvest_every = 1;
+        }
+    }
+    g_round = 0;
+}
+
+/* Variant B per-round doorbell (plan 2026-07-14-03). Mirror candidate dst[] into
+ * the arena, fire KVM_SF_HARVEST_LIST, then hand flat_store this round's dirty
+ * subset: out_idx (candidates whose D-bit was set, exit-free) + the new pages
+ * the doorbell appended from the memslot dirty bitmap. A skip round (harvest
+ * pacing), a zap-spill, or an arena overflow degrades to a whole-set copy
+ * (blind superset — always correct). */
+static void sf_track_drain_hybrid(void)
+{
+    SfPlanPage *cands;
+    size_t n_cand, n_after, n_new = 0, nd = 0, appended_from;
+    bool harvest = (g_harvest_every <= 1) || (g_round % g_harvest_every == 0);
+    bool whole = false;
+    uint64_t tail;
+
+    g_round++;
+    sf_flat_get_candidates(g_store, &cands, &n_cand);
+    if (n_cand > g_acap) {
+        n_cand = g_acap;   /* can't exceed total pages; defensive */
+    }
+    for (size_t i = 0; i < n_cand; i++) {   /* eviction deferred: no evict flags */
+        g_aent[i] = (uint64_t)(uintptr_t)cands[i].dst;
+    }
+    g_ahdr->n_cand = harvest ? n_cand : 0;  /* skip: bitmap-only, D accumulates */
+    g_ahdr->evict_limit = 0;
+    g_ahdr->flags = 0;
+
+    if (sf_kvm_harvest_list() < 0) {
+        sf_flat_mark_round(g_store, NULL, 0, true);   /* fail-safe: whole set */
+        return;
+    }
+    tail = g_ahdr->tail;
+    appended_from = harvest ? n_cand : 0;
+
+    /* New pages (WP-faulted since last round) → note into the candidate set. The
+     * injected-drop page (selftest ②/③ teeth) is elided so it never enters. */
+    for (uint64_t i = appended_from; i < tail && n_new < g_hostbuf_cap; i++) {
+        void *host = (void *)(uintptr_t)(g_aent[i] & ~(uint64_t)0xfff);
+        if (g_inject_drop && host == g_inject_drop) {
+            continue;
+        }
+        g_hostbuf[n_new++] = host;
+    }
+    if (n_new) {
+        g_store->ops->note_batch(g_store, g_hostbuf, n_new);
+    }
+    sf_flat_get_candidates(g_store, &cands, &n_after);
+
+    if (!harvest || (g_ahdr->flags & KVM_SF_ARENA_FLAG_ENTFULL) ||
+        g_ahdr->spill != g_last_spill) {
+        whole = true;   /* skip round / arena overflow / a zap lost a D-bit */
+    }
+    g_last_spill = g_ahdr->spill;
+
+    if (!whole) {
+        for (uint64_t i = 0; i < g_ahdr->out_n && nd < g_didx_cap; i++) {
+            uint32_t idx = g_aout[i];
+            if (idx < n_cand && g_inject_drop &&
+                cands[idx].dst == g_inject_drop) {
+                continue;   /* teeth: keep the dropped page out of the plan */
+            }
+            g_didx[nd++] = idx;
+        }
+        for (size_t idx = n_cand; idx < n_after && nd < g_didx_cap; idx++) {
+            g_didx[nd++] = (uint32_t)idx;   /* the new pages just appended */
+        }
+    }
+    if (getenv("SF_HYBRID_DBG")) {
+        fprintf(stderr, "sf-hybrid: round=%zu harvest=%d n_cand=%zu out_n=%llu "
+                "tail=%llu n_new=%zu n_after=%zu nd=%zu whole=%d spill=%llu "
+                "flags=%u\n", g_round, harvest, n_cand,
+                (unsigned long long)g_ahdr->out_n, (unsigned long long)tail,
+                n_new, n_after, nd, whole,
+                (unsigned long long)g_ahdr->spill, g_ahdr->flags);
+    }
+    sf_flat_mark_round(g_store, g_didx, nd, whole);
+}
 
 void sf_track_inject_drop(void *host)
 {
@@ -51,17 +197,33 @@ void sf_track_begin(const SfBlockReg *blocks, size_t n_blocks,
     g_store = store;
 
     if (dbit) {
-        /* NPT D-bit mode (plan 2026-07-14-03): no write-protection at all — the
-         * guest keeps pages writable and hardware sets D on write (exit-free);
-         * the boundary drain harvests + clears D via the sf-kvm ioctl. No global
-         * dirty log, no ring. Batch is sized to every guest page (worst-case all
-         * dirty). blocks give the per-RAMBlock page counts. */
+        /* NPT D-bit mode (plan 2026-07-14-03): pages stay writable, hardware sets
+         * D on write (exit-free); the boundary drain harvests + clears D. Batch
+         * sized to every guest page (worst-case all dirty). */
         size_t psize = qemu_real_host_page_size();
         cap = 0;
         for (size_t b = 0; b < n_blocks; b++) {
             cap += DIV_ROUND_UP(blocks[b].len, psize);
         }
-        g_armed = true;
+        if (sf_kvm_dbit_hybrid()) {
+            /* Variant B needs write-protect dirty logging via the memslot bitmap
+             * (its "new page" alarm + new-page channel). NO stock ring — a ring
+             * would steal mark_page_dirty from the bitmap. Launch QEMU without
+             * dirty-ring-size. */
+            if (!g_armed) {
+                memory_global_dirty_log_start(GLOBAL_DIRTY_MIGRATION, &error_abort);
+            }
+            g_armed = true;
+            sf_track_arena_init(cap);
+            /* Baseline discard: drain any bitmap bits present at arm time so the
+             * first tracked round reflects only post-baseline guest writes. */
+            g_ahdr->n_cand = 0;
+            g_ahdr->evict_limit = 0;
+            (void)sf_kvm_harvest_list();
+            g_last_spill = g_ahdr->spill;
+        } else {
+            g_armed = true;   /* dbit=1 full-scan needs no dirty log */
+        }
     } else {
         (void)blocks;      /* the store holds its own block table (host→idx); the */
         (void)n_blocks;    /* tracker works in host pointers from the ring drain. */
@@ -80,9 +242,10 @@ void sf_track_begin(const SfBlockReg *blocks, size_t n_blocks,
         g_hostbuf = g_renew(void *, g_hostbuf, g_hostbuf_cap);
     }
 
-    /* dbit: discard one harvest to zero every D-bit set during boot/cold-start,
-     * so the first tracked round reflects only post-arm guest writes. */
-    if (dbit) {
+    /* dbit=1 full-scan: discard one harvest to zero every D-bit set during boot/
+     * cold-start, so the first tracked round reflects only post-arm guest writes.
+     * Hybrid already discarded via the arena baseline drain above. */
+    if (dbit && !sf_kvm_dbit_hybrid()) {
         (void)sf_kvm_harvest_dbit(g_hostbuf, g_hostbuf_cap);
     }
 }
@@ -93,7 +256,9 @@ void sf_track_end(void)
     g_store = NULL;
     g_resolve = NULL;
     if (g_armed) {
-        if (!sf_kvm_dbit_mode()) {
+        if (sf_kvm_dbit_hybrid()) {
+            sf_kvm_arena_teardown();   /* unpin; re-armed by the next begin */
+        } else if (!sf_kvm_dbit_mode()) {
             sf_kvm_dirty_ring_set_owned(false);
         }
         g_armed = false;
@@ -105,6 +270,10 @@ void sf_track_drain(void)
     size_t n;
 
     if (!g_store) {
+        return;
+    }
+    if (sf_kvm_dbit_hybrid()) {   /* variant B: arena candidate-list doorbell */
+        sf_track_drain_hybrid();
         return;
     }
     n = sf_kvm_dbit_mode() ? sf_kvm_harvest_dbit(g_hostbuf, g_hostbuf_cap)

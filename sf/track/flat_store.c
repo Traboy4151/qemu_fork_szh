@@ -41,6 +41,18 @@ typedef struct {
     void             *active;        /* set_active hint (fast path == plan_target) */
     SfRestorePlan     out;           /* returned by pointer */
 
+    /* Hybrid (SF_DIRTY_DBIT=2, plan 2026-07-14-03): the candidate set (member/
+     * plan + src cache) persists like BLIND, but each round the tracker's
+     * doorbell hands us the precise dirty subset. plan() then returns a sub-plan
+     * of just those, not the whole union — so we copy `this round`, not `union`,
+     * without paying reprotect/refault (D-bit gives the subset exit-free). */
+    bool              hybrid;
+    size_t           *round_idx;     /* per-round dirty candidate indices */
+    size_t            n_round, cap_round;
+    SfPlanPage       *sub;           /* sub-plan returned when !whole_round */
+    size_t            cap_sub;
+    bool              whole_round;    /* copy the whole candidate set (skip/spill/overflow) */
+
     /* A3/A4 debug trace (SF_DIRTY_TRACE): per steady/in-place round member plus
      * running intersection/union. FULL only (blind's member accumulates, no
      * per-round isolation). Untouched + unallocated unless enabled -> hot path
@@ -95,14 +107,63 @@ static const SfRestorePlan *flat_plan(SfRestoreStore *s, void *target)
         f->plan_target = target;
         f->resolved_upto = 0;
     }
+    /* Resolve every candidate once (persistent src cache across rounds); only
+     * newly-appended candidates hit the resolve fn. */
     for (size_t i = f->resolved_upto; i < f->n; i++) {
         f->plan[i].src = f->resolve(target, f->plan[i].dst, f->user);
     }
     f->resolved_upto = f->n;
+
+    if (f->hybrid && !f->whole_round) {
+        /* Sub-plan: just this round's dirty candidates (src already cached). */
+        if (f->cap_sub < f->n_round) {
+            f->cap_sub = f->n_round ? f->n_round : 1;
+            f->sub = g_renew(SfPlanPage, f->sub, f->cap_sub);
+        }
+        for (size_t k = 0; k < f->n_round; k++) {
+            f->sub[k] = f->plan[f->round_idx[k]];
+        }
+        f->out.pages = f->sub;
+        f->out.n = f->n_round;
+        f->out.unsure_n = 0;   /* every entry is a definite this-round write (D-bit) */
+        return &f->out;
+    }
     f->out.pages = f->plan;
     f->out.n = f->n;
-    f->out.unsure_n = f->pos;   /* [0,pos) carried across a restore; [pos,n) net increment */
+    /* whole set: hybrid whole_round = blind superset (pages may be write-same →
+     * unsure, memcmp-confirmed on save); non-hybrid keeps its pos-split. */
+    f->out.unsure_n = f->hybrid ? f->n : f->pos;
     return &f->out;
+}
+
+/* Hybrid seam (plan 2026-07-14-03): the tracker owns the arena + doorbell and
+ * feeds results back here. get_candidates exposes the current candidate {dst,src}
+ * array (the tracker mirrors dst into the arena); mark_round installs this
+ * round's dirty subset (indices into that array), or requests a whole-set copy. */
+void sf_flat_get_candidates(SfRestoreStore *s, SfPlanPage **pages, size_t *n)
+{
+    FlatStore *f = (FlatStore *)s;
+    *pages = f->plan;
+    *n = f->n;
+}
+
+void sf_flat_mark_round(SfRestoreStore *s, const uint32_t *dirty_idx,
+                        size_t n_dirty, bool whole)
+{
+    FlatStore *f = (FlatStore *)s;
+
+    f->whole_round = whole;
+    f->n_round = 0;
+    if (whole) {
+        return;
+    }
+    if (f->cap_round < n_dirty) {
+        f->cap_round = n_dirty ? n_dirty : 1;
+        f->round_idx = g_renew(size_t, f->round_idx, f->cap_round);
+    }
+    for (size_t i = 0; i < n_dirty; i++) {
+        f->round_idx[f->n_round++] = dirty_idx[i];
+    }
 }
 
 /* A3/A4: fold this steady in-place round's member into the running common
@@ -188,11 +249,15 @@ static size_t flat_after_restore(SfRestoreStore *s, void *target)
         flat_dbg_note(f);      /* A3: fold this round's member before FULL/periodic clear */
     }
     /* NPT D-bit mode (plan 2026-07-14-03): the drain-time harvest already cleared
-     * every D-bit, and pages stay writable — no reprotect. Just drop this round's
-     * plan so the next generation reflects only post-restore guest writes. Policy
-     * (FULL/BLIND/reset_every_n) is a ring-mode concept and does not apply. */
+     * every D-bit, and pages stay writable — no reprotect. Policy (FULL/BLIND/
+     * reset_every_n) is a ring-mode concept and does not apply. */
     if (sf_kvm_dbit_mode()) {
-        flat_clear_generation(f);
+        if (f->hybrid) {
+            /* Variant B: keep the persistent candidate set + src cache; the next
+             * drain rebuilds the per-round dirty sub-plan. Nothing to clear. */
+            return 0;
+        }
+        flat_clear_generation(f);   /* dbit=1 full-scan: FULL-like per-round reset */
         return 0;
     }
     if (f->policy == SF_FLAT_BLIND) {
@@ -260,6 +325,17 @@ static void flat_set_active(SfRestoreStore *s, void *node)
         (void)sf_kvm_reset_ring();
     }
     flat_clear_generation(f);
+    if (f->hybrid) {
+        /* Baseline switch: the candidate set is cleared, but those pages are
+         * still writable (kept so from the old baseline). Re-write-protect every
+         * page so the new baseline's first writes fault into the bitmap alarm —
+         * else they'd take exit-free writes the empty candidate set can't see
+         * (silent stale). Steady in-place restore hits the node==active fast path
+         * above, so this runs only on real switches, not every round. */
+        (void)sf_kvm_reprotect_all();
+        f->n_round = 0;
+        f->whole_round = true;
+    }
     f->active = node;
 }
 
@@ -278,6 +354,8 @@ static void flat_free(SfRestoreStore *s)
     g_free(f->member);
     g_free(f->plan);
     g_free(f->blk_pgbase);
+    g_free(f->round_idx);
+    g_free(f->sub);
     g_free(f->dbg_common);
     g_free(f->dbg_union);
     g_free(f->dbg_prev);
@@ -309,6 +387,8 @@ SfRestoreStore *sf_flat_store_new(const SfBlockReg *blocks, size_t n_blocks,
     f->resolve = resolve;
     f->user = user;
     f->policy = policy;
+    f->hybrid = sf_kvm_dbit_hybrid();   /* SF_DIRTY_DBIT=2: per-round sub-plan */
+    f->whole_round = true;              /* until the first drain populates a round */
     /* SF_RESET_EVERY_N / SF_WARMUP_RESET only meaningful under BLIND
      * (FULL already resets every 1). 0 / unset = off. */
     if (policy == SF_FLAT_BLIND) {
