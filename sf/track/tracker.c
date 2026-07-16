@@ -118,11 +118,22 @@ static void sf_track_drain_hybrid(void)
     if (n_cand > g_acap) {
         n_cand = g_acap;   /* can't exceed total pages; defensive */
     }
-    for (size_t i = 0; i < n_cand; i++) {   /* eviction deferred: no evict flags */
+    for (size_t i = 0; i < n_cand; i++) {
         g_aent[i] = (uint64_t)(uintptr_t)cands[i].dst;
     }
     g_ahdr->n_cand = harvest ? n_cand : 0;  /* skip: bitmap-only, D accumulates */
     g_ahdr->evict_limit = 0;
+    if (harvest) {
+        /* Aging: mark stale candidates with the evict bit — the kernel
+         * write-protects the still-clean ones (re-arming the new-page alarm)
+         * and mark_round drops them from the set. */
+        const uint32_t *stale;
+        size_t n_stale = sf_flat_stale(g_store, &stale);
+        for (size_t k = 0; k < n_stale; k++) {
+            g_aent[stale[k]] |= KVM_SF_ARENA_ENT_EVICT;
+        }
+        g_ahdr->evict_limit = (uint32_t)n_stale;
+    }
     g_ahdr->flags = 0;
     /* diagnostics: bit0 (SF_HARVEST_NOFLUSH=1) skip the post-clear TLB flush,
      * INCORRECT for real runs; bit1 (SF_HARVEST_PREWARM=1) kernel read-sweeps

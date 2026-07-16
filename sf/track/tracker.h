@@ -102,6 +102,9 @@ SfRestoreStore *sf_flat_store_new(const SfBlockReg *blocks, size_t n_blocks,
 void sf_flat_get_candidates(SfRestoreStore *s, SfPlanPage **pages, size_t *n);
 void sf_flat_mark_round(SfRestoreStore *s, const uint32_t *dirty_idx,
                         size_t n_dirty, bool whole);
+/* Aging (implemented 2026-07-16): stale-candidate indices to mark with the
+ * arena evict bit this round; mark_round drops whichever stayed clean. */
+size_t sf_flat_stale(SfRestoreStore *s, const uint32_t **idx);
 
 /* ---- tracker glue (defined in tracker.c at R4; declared here for wiring) ---- */
 /*
