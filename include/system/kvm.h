@@ -665,11 +665,8 @@ size_t sf_kvm_ring_capacity(void);
 size_t sf_kvm_reset_ring(void);   /* reclaim + reprotect; returns #pages reprotected */
 
 /* NPT D-bit dirty mode (plan 2026-07-14-03, sf-kvm patch): exit-free harvest via
- * the KVM_SF_HARVEST_DIRTY ioctl instead of the write-fault ring.
- *  - dbit_mode: any D-bit mode (1 full-scan or 2 hybrid) — no ring, no reprotect.
- *  - dbit_hybrid: variant B (SF_DIRTY_DBIT=2): mmap arena + candidate-list doorbell. */
-bool   sf_kvm_dbit_mode(void);                      /* SF_DIRTY_DBIT=1 or 2 */
-bool   sf_kvm_dbit_hybrid(void);                    /* SF_DIRTY_DBIT=2 */
+ * the KVM_SF_HARVEST_DIRTY ioctl instead of the write-fault ring. Mode selection
+ * lives in the tracker: sf_track_mode() / sf_track_dbit() (sf/track/tracker.h). */
 size_t sf_kvm_harvest_dbit(void **host_out, size_t max);  /* like drain_ring (full scan) */
 
 /* Variant B arena (plan 2026-07-14-03): register a pinned+vmap'd buffer the

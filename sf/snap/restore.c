@@ -310,12 +310,6 @@ static uint8_t *sf_snap_resolve_cb(void *target, void *host, void *user)
     return sf_resolve((SfSnapNode *)target, key);
 }
 
-static SfFlatPolicy sf_snap_flat_policy(void)
-{
-    const char *s = getenv("SF_BLIND");
-    return (s && *s) ? SF_FLAT_BLIND : SF_FLAT_FULL;
-}
-
 void sf_snap_tracker_disarm(void)
 {
     sf_track_end();
@@ -329,7 +323,7 @@ void sf_snap_tracker_disarm(void)
 
 int sf_snap_tracker_arm(SfSnapNode *active, Error **errp)
 {
-    if (!sf_kvm_dirty_ring_enabled() && !sf_kvm_dbit_mode()) {
+    if (!sf_kvm_dirty_ring_enabled() && !sf_track_dbit(sf_track_mode())) {
         error_setg(errp, "KVM dirty ring not enabled "
                    "(need -accel kvm,dirty-ring-size=N, or SF_DIRTY_DBIT=1)");
         return -ENOTSUP;
@@ -343,7 +337,7 @@ int sf_snap_tracker_arm(SfSnapNode *active, Error **errp)
     }
     g_snap_store = sf_flat_store_new(g_snap_blockregs, sf_n_blocks,
                                      sf_snap_resolve_cb, NULL,
-                                     sf_snap_flat_policy());
+                                     sf_track_mode());
     sf_track_begin(g_snap_blockregs, sf_n_blocks, sf_snap_resolve_cb, NULL,
                    g_snap_store);
     sf_track_set_active(active);

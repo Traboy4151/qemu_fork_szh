@@ -86,11 +86,36 @@ struct SfRestoreStore { const SfRestoreStoreOps *ops; };
  *    to reset_every_n (warmup once @K, then every N). Aggregate steady from K+1.
  *  - FULL: after_restore resets + clears; next round ∝ this round's dirty.
  */
-typedef enum { SF_FLAT_FULL, SF_FLAT_BLIND } SfFlatPolicy;
+/*
+ * Dirty-tracking mode = fault scope × discovery (see tools/sf/arch/dirty-tracking.md).
+ * One axis of "how much write-protection"; exit tax decreases top→bottom:
+ *   SF_WP_ALL          reprotect all pages every round, fault-discover     (stock KVM)
+ *   SF_WP_ALL_EVERY_N  reprotect all pages every N rounds, (re-)fault      (stock KVM)
+ *                      N via SF_RESET_EVERY_N (n=1 ≡ WP_ALL, 0/unset = never = pure blind);
+ *                      SF_WARMUP_RESET=K = one-shot full reprotect after K rounds.
+ *   SF_NPT_SCAN        no reprotect, full NPT D-bit scan, precise          (patched KVM)
+ *   SF_WP_COLD         reprotect only cold pages (eviction), NPT arena scan (patched KVM)
+ * Resolved once from SF_DIRTY_DBIT (2→WP_COLD, 1→NPT_SCAN) + SF_BLIND (→WP_ALL_EVERY_N).
+ */
+typedef enum {
+    SF_WP_ALL,
+    SF_WP_ALL_EVERY_N,
+    SF_NPT_SCAN,
+    SF_WP_COLD,
+} SfTrackMode;
+
+SfTrackMode sf_track_mode(void);   /* env-resolved, cached */
+
+/* D-bit backends (WP_COLD/NPT_SCAN): pages stay writable, dirty harvested via the
+ * NPT D-bit ioctls — no dirty ring, no per-round reprotect. */
+static inline bool sf_track_dbit(SfTrackMode m)
+{
+    return m == SF_WP_COLD || m == SF_NPT_SCAN;
+}
 
 SfRestoreStore *sf_flat_store_new(const SfBlockReg *blocks, size_t n_blocks,
                                   SfResolveFn resolve, void *user,
-                                  SfFlatPolicy policy);
+                                  SfTrackMode mode);
 
 /* Hybrid (SF_DIRTY_DBIT=2) tracker↔flat_store seam (plan 2026-07-14-03): the
  * tracker owns the arena + drives the doorbell; flat_store keeps the persistent

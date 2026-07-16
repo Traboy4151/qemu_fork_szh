@@ -1547,28 +1547,8 @@ size_t sf_kvm_drain_ring(void **host_out, size_t max)
     return n;
 }
 
-/* sf NPT D-bit dirty mode (plan 2026-07-14-03): SF_DIRTY_DBIT=1 flips the tracker
- * from the write-fault dirty ring to exit-free NPT D-bit harvesting via the
- * KVM_SF_HARVEST_DIRTY ioctl (needs the sf-kvm patch loaded). Read once. */
-static int sf_kvm_dbit_level(void)
-{
-    static int cached = -1;
-    if (cached < 0) {
-        const char *e = getenv("SF_DIRTY_DBIT");
-        cached = (e && (*e == '1' || *e == '2')) ? (*e - '0') : 0;
-    }
-    return cached;
-}
-
-bool sf_kvm_dbit_mode(void)
-{
-    return sf_kvm_dbit_level() >= 1;
-}
-
-bool sf_kvm_dbit_hybrid(void)
-{
-    return sf_kvm_dbit_level() == 2;
-}
+/* NPT D-bit mode selection now lives in the tracker (sf_track_mode(), track/tracker.c);
+ * this file keeps only the KVM ioctl mechanics below. */
 
 /* Variant B arena (plan 2026-07-14-03): pin+vmap a userspace buffer in KVM so
  * the harvest-list doorbell reads candidates / writes results with no

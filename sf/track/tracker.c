@@ -203,10 +203,28 @@ bool sf_track_active(void)
     return g_armed && g_store;
 }
 
+SfTrackMode sf_track_mode(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        const char *d = getenv("SF_DIRTY_DBIT");
+        if (d && *d == '2') {
+            cached = SF_WP_COLD;
+        } else if (d && *d == '1') {
+            cached = SF_NPT_SCAN;
+        } else {
+            const char *b = getenv("SF_BLIND");
+            cached = (b && *b) ? SF_WP_ALL_EVERY_N : SF_WP_ALL;
+        }
+    }
+    return cached;
+}
+
 void sf_track_begin(const SfBlockReg *blocks, size_t n_blocks,
                     SfResolveFn resolve, void *user, SfRestoreStore *store)
 {
-    bool dbit = sf_kvm_dbit_mode();
+    SfTrackMode mode = sf_track_mode();
+    bool dbit = sf_track_dbit(mode);
     size_t cap;
 
     g_resolve = resolve;
@@ -222,7 +240,7 @@ void sf_track_begin(const SfBlockReg *blocks, size_t n_blocks,
         for (size_t b = 0; b < n_blocks; b++) {
             cap += DIV_ROUND_UP(blocks[b].len, psize);
         }
-        if (sf_kvm_dbit_hybrid()) {
+        if (mode == SF_WP_COLD) {
             /* Variant B needs write-protect dirty logging via the memslot bitmap
              * (its "new page" alarm + new-page channel). NO stock ring — a ring
              * would steal mark_page_dirty from the bitmap. Launch QEMU without
@@ -274,7 +292,7 @@ void sf_track_begin(const SfBlockReg *blocks, size_t n_blocks,
     /* dbit=1 full-scan: discard one harvest to zero every D-bit set during boot/
      * cold-start, so the first tracked round reflects only post-arm guest writes.
      * Hybrid already discarded via the arena baseline drain above. */
-    if (dbit && !sf_kvm_dbit_hybrid()) {
+    if (mode == SF_NPT_SCAN) {
         (void)sf_kvm_harvest_dbit(g_hostbuf, g_hostbuf_cap);
     }
 }
@@ -285,9 +303,10 @@ void sf_track_end(void)
     g_store = NULL;
     g_resolve = NULL;
     if (g_armed) {
-        if (sf_kvm_dbit_hybrid()) {
+        SfTrackMode mode = sf_track_mode();
+        if (mode == SF_WP_COLD) {
             sf_kvm_arena_teardown();   /* unpin; re-armed by the next begin */
-        } else if (!sf_kvm_dbit_mode()) {
+        } else if (!sf_track_dbit(mode)) {
             sf_kvm_dirty_ring_set_owned(false);
         }
         g_armed = false;
@@ -301,12 +320,13 @@ void sf_track_drain(void)
     if (!g_store) {
         return;
     }
-    if (sf_kvm_dbit_hybrid()) {   /* variant B: arena candidate-list doorbell */
+    SfTrackMode mode = sf_track_mode();
+    if (mode == SF_WP_COLD) {   /* variant B: arena candidate-list doorbell */
         sf_track_drain_hybrid();
         return;
     }
-    n = sf_kvm_dbit_mode() ? sf_kvm_harvest_dbit(g_hostbuf, g_hostbuf_cap)
-                           : sf_kvm_drain_ring(g_hostbuf, g_hostbuf_cap);
+    n = sf_track_dbit(mode) ? sf_kvm_harvest_dbit(g_hostbuf, g_hostbuf_cap)
+                            : sf_kvm_drain_ring(g_hostbuf, g_hostbuf_cap);
     if (g_inject_drop) {   /* selftest: elide the injected page from the batch */
         size_t w = 0;
         for (size_t i = 0; i < n; i++) {

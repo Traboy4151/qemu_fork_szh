@@ -3,10 +3,10 @@
  * 2026-07-09-01 C1 + 2026-07-10-02 warmup-reset). A persistent {dst,src} plan
  * + page-index membership bitmap for O(1) dedup. src filled lazily on plan()
  * and cached across rounds.
- * Policies: FULL = after_restore reset_ring+clear every round; BLIND = keep
- * writable (SF_BLIND=1); BLIND+SF_RESET_EVERY_N=N = reprotect+clear every N
- * in-place restores (n=1 ≡ FULL; n=0/unset = pure blind);
- * BLIND+SF_WARMUP_RESET=K = one-shot full-reset after K in-place rounds
+ * Modes (see arch/dirty-tracking.md): WP_ALL = after_restore reset_ring+clear every
+ * round; WP_ALL_EVERY_N = keep writable (SF_BLIND=1); +SF_RESET_EVERY_N=N = reprotect+
+ * clear every N in-place restores (n=1 ≡ WP_ALL; n=0/unset = pure blind);
+ * +SF_WARMUP_RESET=K = one-shot full-reset after K in-place rounds
  * (shed cold-start first-window tax capitalised into blind union; orthogonal
  * to reset_every_n: warmup once, then periodic). Clean-room: no Nyx.
  */
@@ -22,9 +22,9 @@ typedef struct {
     long             *blk_pgbase;    /* prefix page count per block */
     SfResolveFn       resolve;
     void             *user;
-    SfFlatPolicy      policy;
-    /* BLIND only: 0 = pure blind (never reset in-place); N = reset_ring+clear
-     * every N in-place restores (n=1 ≡ FULL). Read once from SF_RESET_EVERY_N. */
+    SfTrackMode       mode;
+    /* WP_ALL_EVERY_N only: 0 = pure blind (never reset in-place); N = reset_ring+clear
+     * every N in-place restores (n=1 ≡ WP_ALL). Read once from SF_RESET_EVERY_N. */
     size_t            reset_every_n;
     size_t            inplace_since_reset; /* in-place after_restore count since clear */
     /* BLIND only: one-shot reset_ring+clear after K in-place rounds
@@ -41,12 +41,11 @@ typedef struct {
     void             *active;        /* set_active hint (fast path == plan_target) */
     SfRestorePlan     out;           /* returned by pointer */
 
-    /* Hybrid (SF_DIRTY_DBIT=2, plan 2026-07-14-03): the candidate set (member/
-     * plan + src cache) persists like BLIND, but each round the tracker's
+    /* SF_WP_COLD (variant B, plan 2026-07-14-03): the candidate set (member/
+     * plan + src cache) persists like WP_ALL_EVERY_N, but each round the tracker's
      * doorbell hands us the precise dirty subset. plan() then returns a sub-plan
      * of just those, not the whole union — so we copy `this round`, not `union`,
      * without paying reprotect/refault (D-bit gives the subset exit-free). */
-    bool              hybrid;
     size_t           *round_idx;     /* per-round dirty candidate indices */
     size_t            n_round, cap_round;
     SfPlanPage       *sub;           /* sub-plan returned when !whole_round */
@@ -132,7 +131,7 @@ static const SfRestorePlan *flat_plan(SfRestoreStore *s, void *target)
     }
     f->resolved_upto = f->n;
 
-    if (f->hybrid && !f->whole_round) {
+    if (f->mode == SF_WP_COLD && !f->whole_round) {
         /* Sub-plan: just this round's dirty candidates (src already cached). */
         if (f->cap_sub < f->n_round) {
             f->cap_sub = f->n_round ? f->n_round : 1;
@@ -148,9 +147,9 @@ static const SfRestorePlan *flat_plan(SfRestoreStore *s, void *target)
     }
     f->out.pages = f->plan;
     f->out.n = f->n;
-    /* whole set: hybrid whole_round = blind superset (pages may be write-same →
-     * unsure, memcmp-confirmed on save); non-hybrid keeps its pos-split. */
-    f->out.unsure_n = f->hybrid ? f->n : f->pos;
+    /* whole set: WP_COLD whole_round = blind superset (pages may be write-same →
+     * unsure, memcmp-confirmed on save); others keep the pos-split. */
+    f->out.unsure_n = (f->mode == SF_WP_COLD) ? f->n : f->pos;
     return &f->out;
 }
 
@@ -174,7 +173,7 @@ size_t sf_flat_stale(SfRestoreStore *s, const uint32_t **idx)
     FlatStore *f = (FlatStore *)s;
 
     f->n_mark = 0;
-    if (!f->hybrid || !f->evict_after) {
+    if (f->mode != SF_WP_COLD || !f->evict_after) {
         return 0;
     }
     for (size_t i = 0; i < f->n && f->n_mark < f->evict_per_round; i++) {
@@ -352,19 +351,19 @@ static size_t flat_after_restore(SfRestoreStore *s, void *target)
     if (f->dbg_on) {
         flat_dbg_note(f);      /* A3: fold this round's member before FULL/periodic clear */
     }
-    /* NPT D-bit mode (plan 2026-07-14-03): the drain-time harvest already cleared
-     * every D-bit, and pages stay writable — no reprotect. Policy (FULL/BLIND/
-     * reset_every_n) is a ring-mode concept and does not apply. */
-    if (sf_kvm_dbit_mode()) {
-        if (f->hybrid) {
+    /* D-bit modes (WP_COLD/NPT_SCAN): the drain-time harvest already cleared every
+     * D-bit, and pages stay writable — no reprotect. The reset_every_n / warmup
+     * levers are WP_ALL_EVERY_N (ring-mode) concepts and do not apply here. */
+    if (sf_track_dbit(f->mode)) {
+        if (f->mode == SF_WP_COLD) {
             /* Variant B: keep the persistent candidate set + src cache; the next
              * drain rebuilds the per-round dirty sub-plan. Nothing to clear. */
             return 0;
         }
-        flat_clear_generation(f);   /* dbit=1 full-scan: FULL-like per-round reset */
+        flat_clear_generation(f);   /* NPT_SCAN full-scan: WP_ALL-like per-round reset */
         return 0;
     }
-    if (f->policy == SF_FLAT_BLIND) {
+    if (f->mode == SF_WP_ALL_EVERY_N) {
         f->inplace_since_reset++;
         /* Warmup-reset @K (plan 2026-07-10-02): one-shot full-reset after K
          * in-place rounds. Rebuilds blind baseline so cold-start first-window
@@ -393,15 +392,15 @@ static size_t flat_after_restore(SfRestoreStore *s, void *target)
         f->pos = f->n;
         return 0;
     }
-    n_reprotect = sf_kvm_reset_ring();  /* FULL: reprotect this round's dirty */
+    n_reprotect = sf_kvm_reset_ring();  /* WP_ALL: reprotect this round's dirty */
     flat_clear_generation(f);           /* next round ∝ this round's dirty */
     return n_reprotect;
 }
 
 static void flat_after_drain(SfRestoreStore *s)
 {
-    (void)s;
-    if (sf_kvm_dbit_mode()) {
+    FlatStore *f = (FlatStore *)s;
+    if (sf_track_dbit(f->mode)) {
         return;   /* D-bit harvest has no ring-full path */
     }
     /* Forced (ring-full): reclaim slots; keep membership (pages still in the set,
@@ -425,11 +424,11 @@ static void flat_set_active(SfRestoreStore *s, void *node)
     /* D-bit mode keeps pages writable (no ring to reprotect); the next drain's
      * harvest naturally re-bases (any dirt relative to the old baseline is at
      * worst over-reported, which the save memcmp / restore rollback absorbs). */
-    if (!sf_kvm_dbit_mode()) {
+    if (!sf_track_dbit(f->mode)) {
         (void)sf_kvm_reset_ring();
     }
     flat_clear_generation(f);
-    if (f->hybrid) {
+    if (f->mode == SF_WP_COLD) {
         /* Baseline switch: the candidate set is cleared, but those pages are
          * still writable (kept so from the old baseline). Re-write-protect every
          * page so the new baseline's first writes fault into the bitmap alarm —
@@ -482,7 +481,7 @@ static const SfRestoreStoreOps flat_ops = {
 
 SfRestoreStore *sf_flat_store_new(const SfBlockReg *blocks, size_t n_blocks,
                                   SfResolveFn resolve, void *user,
-                                  SfFlatPolicy policy)
+                                  SfTrackMode mode)
 {
     size_t psize = qemu_real_host_page_size();
     FlatStore *f = g_new0(FlatStore, 1);
@@ -493,10 +492,9 @@ SfRestoreStore *sf_flat_store_new(const SfBlockReg *blocks, size_t n_blocks,
     f->n_blocks = n_blocks;
     f->resolve = resolve;
     f->user = user;
-    f->policy = policy;
-    f->hybrid = sf_kvm_dbit_hybrid();   /* SF_DIRTY_DBIT=2: per-round sub-plan */
+    f->mode = mode;
     f->whole_round = true;              /* until the first drain populates a round */
-    if (f->hybrid) {
+    if (mode == SF_WP_COLD) {
         /* Aging defaults: evict a candidate clean for >64 rounds, ≤1024 marks
          * per round (refault storm guard). Tunables pending a perf grid;
          * SF_EVICT_AFTER=0 turns eviction off. */
@@ -508,9 +506,9 @@ SfRestoreStore *sf_flat_store_new(const SfBlockReg *blocks, size_t n_blocks,
             f->evict_per_round = 1024;
         }
     }
-    /* SF_RESET_EVERY_N / SF_WARMUP_RESET only meaningful under BLIND
-     * (FULL already resets every 1). 0 / unset = off. */
-    if (policy == SF_FLAT_BLIND) {
+    /* SF_RESET_EVERY_N / SF_WARMUP_RESET only meaningful under WP_ALL_EVERY_N
+     * (WP_ALL already resets every 1). 0 / unset = off. */
+    if (mode == SF_WP_ALL_EVERY_N) {
         const char *ren = getenv("SF_RESET_EVERY_N");
         if (ren && *ren) {
             char *end = NULL;
