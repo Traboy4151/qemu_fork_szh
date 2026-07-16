@@ -163,9 +163,19 @@ static void sf_track_drain_hybrid(void)
     }
     sf_flat_get_candidates(g_store, &cands, &n_after);
 
-    if (!harvest || (g_ahdr->flags & KVM_SF_ARENA_FLAG_ENTFULL) ||
-        g_ahdr->spill != g_last_spill) {
-        whole = true;   /* skip round / arena overflow / a zap lost a D-bit */
+    if (g_ahdr->flags & KVM_SF_ARENA_FLAG_ENTFULL) {
+        /* Structurally unreachable: ent[] is sized to total guest pages and
+         * candidates + new pages are unique (n_cand + n_new <= cap), so tail
+         * never reaches cap. Fail loud rather than silently whole-copy the
+         * *union*, which would miss the dropped new pages (incomplete this-round
+         * rollback = silent stale). If ent[] is ever bounded < total pages,
+         * replace this with a full-RAM whole restore + REPROTECT_ALL. */
+        error_report("sf: arena ENTFULL (cap=%zu = total pages, unreachable) — "
+                     "bounded-arena overflow handling not implemented", g_acap);
+        abort();
+    }
+    if (!harvest || g_ahdr->spill != g_last_spill) {
+        whole = true;   /* skip round / a zap lost a D-bit → whole-copy the union */
     }
     g_last_spill = g_ahdr->spill;
 
