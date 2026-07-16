@@ -79,11 +79,23 @@ SfHwGroup *sf_hw_open(bool guest_only)
         { PERF_TYPE_HARDWARE, PERF_COUNT_HW_CPU_CYCLES },
         { PERF_TYPE_RAW,      SF_EV_DRAM_FILL },
     };
+    /* SF_GUEST_PMC=walk (diagnostic, plan 2026-07-16-01): swap the guest insns
+     * slot for Zen3 ls_tablewalker.dside (0x346) = D-side page-table walks, so
+     * g_insns reads "guest walks" (relabel offline; cycles/dram keep meaning).
+     * Splits the guest DRAM-fill excess into walk vs data traffic. */
+    static const struct { uint32_t type; uint64_t config; } evs_walk[SF_HW_N] = {
+        { PERF_TYPE_RAW,      0x346 },
+        { PERF_TYPE_HARDWARE, PERF_COUNT_HW_CPU_CYCLES },
+        { PERF_TYPE_RAW,      SF_EV_DRAM_FILL },
+    };
+    const bool walk = guest_only && getenv("SF_GUEST_PMC");
     SfHwGroup *g = g_new(SfHwGroup, 1);
     int i, ok = 0;
 
     for (i = 0; i < SF_HW_N; i++) {
-        g->fd[i] = sf_hw_open_one(evs[i].type, evs[i].config, guest_only);
+        g->fd[i] = sf_hw_open_one(walk ? evs_walk[i].type : evs[i].type,
+                                  walk ? evs_walk[i].config : evs[i].config,
+                                  guest_only);
         ok += (g->fd[i] >= 0);
     }
     /* aperf/mperf only on the guest group (vCPU thread, spans the guest run). */

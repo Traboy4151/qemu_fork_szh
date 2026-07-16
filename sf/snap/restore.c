@@ -1086,6 +1086,22 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
      * BLIND: keep pages writable). */
     reprotect_pages = sf_track_after_restore(dst);
 
+    /* SF_RESTORE_DELAY_US (diagnostic, plan 2026-07-16-01): park the vCPU an
+     * extra N us per round with an idle sleep (no CPU, no bandwidth). Equalizes
+     * the guest duty cycle across tracking modes to isolate the emergent
+     * "cheaper host phase => more guests running concurrently => shared-cache
+     * thrash" effect from any per-mode guest mechanism. Measurement only. */
+    {
+        static int delay_us = -1;
+        if (delay_us < 0) {
+            const char *e = getenv("SF_RESTORE_DELAY_US");
+            delay_us = (e && *e) ? atoi(e) : 0;
+        }
+        if (delay_us > 0) {
+            g_usleep(delay_us);
+        }
+    }
+
     if (timing) {
         t_reprotect = sf_now_ns();
         c_reprotect = sf_now_thread_ns();

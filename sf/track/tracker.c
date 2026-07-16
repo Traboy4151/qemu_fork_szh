@@ -124,9 +124,12 @@ static void sf_track_drain_hybrid(void)
     g_ahdr->n_cand = harvest ? n_cand : 0;  /* skip: bitmap-only, D accumulates */
     g_ahdr->evict_limit = 0;
     g_ahdr->flags = 0;
-    /* diagnostic (SF_HARVEST_NOFLUSH=1): tell the kernel to skip the post-clear
-     * TLB flush, to isolate the cold-TLB reload cost. INCORRECT for real runs. */
-    g_ahdr->pad = getenv("SF_HARVEST_NOFLUSH") ? 1 : 0;
+    /* diagnostics: bit0 (SF_HARVEST_NOFLUSH=1) skip the post-clear TLB flush,
+     * INCORRECT for real runs; bit1 (SF_HARVEST_PREWARM=1) kernel read-sweeps
+     * every leaf SPTE so the guest's A/D-assist walks find their NPT lines
+     * cache-hot (plan 2026-07-16-01 isolation). */
+    g_ahdr->pad = (getenv("SF_HARVEST_NOFLUSH") ? 1 : 0) |
+                  (getenv("SF_HARVEST_PREWARM") ? 2 : 0);
 
     if (sf_kvm_harvest_list() < 0) {
         sf_flat_mark_round(g_store, NULL, 0, true);   /* fail-safe: whole set */
@@ -213,7 +216,11 @@ void sf_track_begin(const SfBlockReg *blocks, size_t n_blocks,
              * (its "new page" alarm + new-page channel). NO stock ring — a ring
              * would steal mark_page_dirty from the bitmap. Launch QEMU without
              * dirty-ring-size. */
-            if (!g_armed) {
+            /* SF_HYBRID_NOLOG=1 (diagnostic, plan 2026-07-16-01): run variant B
+             * WITHOUT the memslot bitmap dirty logging — no WP alarm, new pages
+             * are silently lost (INCORRECT for real runs). Isolates the "active
+             * dirty logging" variable from the harvest/arena machinery. */
+            if (!g_armed && !getenv("SF_HYBRID_NOLOG")) {
                 memory_global_dirty_log_start(GLOBAL_DIRTY_MIGRATION, &error_abort);
             }
             g_armed = true;
@@ -225,6 +232,14 @@ void sf_track_begin(const SfBlockReg *blocks, size_t n_blocks,
             (void)sf_kvm_harvest_list();
             g_last_spill = g_ahdr->spill;
         } else {
+            /* SF_DBIT1_LOG=1 (diagnostic, plan 2026-07-16-01): enable memslot
+             * bitmap dirty logging under dbit=1 even though the full scan never
+             * consumes it. Single-variable isolate: dbit1 vs dbit1+log pairs
+             * "dirty logging active" against the same per-round D-clear+flush.
+             * Correct (full scan still sees every D bit; bitmap just accrues). */
+            if (!g_armed && getenv("SF_DBIT1_LOG")) {
+                memory_global_dirty_log_start(GLOBAL_DIRTY_MIGRATION, &error_abort);
+            }
             g_armed = true;   /* dbit=1 full-scan needs no dirty log */
         }
     } else {
