@@ -5280,6 +5280,57 @@ uint64_t sf_kvm_vcpu_stat_sum(const char *name)
     return total;
 }
 
+/* sf diagnostic (SF_MMU_STATS): dump the VM-level MMU page-level counts so we can
+ * see whether guest RAM is hugepage (pages_2m) or split to 4K (pages_4k) under a
+ * given dirty-tracking mode. Answers "is blind actually hugepage?" empirically. */
+void sf_kvm_vm_pagestats_dump(const char *tag)
+{
+    static int vmfd_stats = -1;
+    struct kvm_stats_header hdr;
+    g_autofree struct kvm_stats_desc *desc = NULL;
+    g_autofree uint64_t *data = NULL;
+    size_t descblk, datablk = 0, stride;
+    uint64_t p4k = 0, p2m = 0, p1g = 0, nxs = 0;
+
+    if (!kvm_state) {
+        return;
+    }
+    if (vmfd_stats < 0) {
+        vmfd_stats = kvm_vm_ioctl(kvm_state, KVM_GET_STATS_FD, NULL);
+        if (vmfd_stats < 0) {
+            return;
+        }
+    }
+    if (pread(vmfd_stats, &hdr, sizeof(hdr), 0) != sizeof(hdr)) {
+        return;
+    }
+    descblk = hdr.data_offset - hdr.desc_offset;
+    desc = g_malloc0(descblk);
+    if (pread(vmfd_stats, desc, descblk, hdr.desc_offset) != (ssize_t)descblk) {
+        return;
+    }
+    stride = sizeof(struct kvm_stats_desc) + hdr.name_size;
+    for (unsigned i = 0; i < hdr.num_desc; i++) {
+        struct kvm_stats_desc *d = (void *)((uint8_t *)desc + i * stride);
+        datablk += d->size * sizeof(uint64_t);
+    }
+    data = g_malloc0(datablk);
+    if (pread(vmfd_stats, data, datablk, hdr.data_offset) != (ssize_t)datablk) {
+        return;
+    }
+    for (unsigned i = 0; i < hdr.num_desc; i++) {
+        struct kvm_stats_desc *d = (void *)((uint8_t *)desc + i * stride);
+        uint64_t v = *(uint64_t *)((uint8_t *)data + d->offset);
+        if (!strcmp(d->name, "pages_4k")) { p4k = v; }
+        else if (!strcmp(d->name, "pages_2m")) { p2m = v; }
+        else if (!strcmp(d->name, "pages_1g")) { p1g = v; }
+        else if (!strcmp(d->name, "nx_lpage_splits")) { nxs = v; }
+    }
+    fprintf(stderr, "sf-mmu-stats[%s]: pages_4k=%" PRIu64 " pages_2m=%" PRIu64
+            " pages_1g=%" PRIu64 " nx_lpage_splits=%" PRIu64 "\n",
+            tag ? tag : "", p4k, p2m, p1g, nxs);
+}
+
 static void query_stats_schema(StatsSchemaList **result, StatsTarget target,
                                int stats_fd, Error **errp)
 {

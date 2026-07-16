@@ -1119,6 +1119,9 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
                 hw_guest.insns, hw_guest.cycles, hw_guest.dram_fill,
                 hw_guest.aperf, hw_guest.mperf,
                 hw_rst.dram_fill, hw_rst.l3_fill, hw_rst.ccx_fill);
+        if (getenv("SF_MMU_STATS")) {   /* hugepage vs 4K diagnostic */
+            sf_kvm_vm_pagestats_dump(src == dst ? "inplace" : "cross");
+        }
     }
     monitor_printf(NULL, "sf: restore ok: dst=%u device=%s ram W=%zu\n",
                    dst->id, dst->dev.have ? "replayed" : "SKIPPED", n);
