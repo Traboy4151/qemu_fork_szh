@@ -117,19 +117,10 @@ SfRestoreStore *sf_flat_store_new(const SfBlockReg *blocks, size_t n_blocks,
                                   SfResolveFn resolve, void *user,
                                   SfTrackMode mode);
 
-/* Hybrid (SF_DIRTY_DBIT=2) tracker↔flat_store seam (plan 2026-07-14-03): the
- * tracker owns the arena + drives the doorbell; flat_store keeps the persistent
- * candidate set (member/plan + src cache) and this round's dirty sub-plan.
- *  - get_candidates: current candidate {dst,src} array (tracker mirrors dst into
- *    the arena ent[]);
- *  - mark_round: install this round's dirty subset (indices into that array), or
- *    request a whole-set copy (skip round / zap-spill / arena overflow). */
-void sf_flat_get_candidates(SfRestoreStore *s, SfPlanPage **pages, size_t *n);
-void sf_flat_mark_round(SfRestoreStore *s, const uint32_t *dirty_idx,
-                        size_t n_dirty, bool whole);
-/* Aging (implemented 2026-07-16): stale-candidate indices to mark with the
- * arena evict bit this round; mark_round drops whichever stayed clean. */
-size_t sf_flat_stale(SfRestoreStore *s, const uint32_t **idx);
+/* wp-cold (SF_DIRTY_DBIT=2) is store-less as of Stage A (plan 2026-07-16-03):
+ * the kernel-owned arena is the candidate store, and tracker.c builds the restore
+ * plan from it directly — no flat_store seam. flat_store now serves only the
+ * ring/full-scan modes (WP_ALL / WP_ALL_EVERY_N / NPT_SCAN). */
 
 /* ---- tracker glue (defined in tracker.c at R4; declared here for wiring) ---- */
 /*

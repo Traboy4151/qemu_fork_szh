@@ -335,9 +335,12 @@ int sf_snap_tracker_arm(SfSnapNode *active, Error **errp)
         g_snap_blockregs[i].host = sf_blocks[i].host;
         g_snap_blockregs[i].len  = sf_blocks[i].len;
     }
-    g_snap_store = sf_flat_store_new(g_snap_blockregs, sf_n_blocks,
-                                     sf_snap_resolve_cb, NULL,
-                                     sf_track_mode());
+    /* wp-cold (Stage A) is store-less — the kernel-owned arena IS the candidate
+     * store; the tracker builds the plan from it. The other modes use flat_store
+     * (member/plan + ring/full-scan drain). Resolve is injected either way. */
+    g_snap_store = (sf_track_mode() == SF_WP_COLD) ? NULL :
+                   sf_flat_store_new(g_snap_blockregs, sf_n_blocks,
+                                     sf_snap_resolve_cb, NULL, sf_track_mode());
     sf_track_begin(g_snap_blockregs, sf_n_blocks, sf_snap_resolve_cb, NULL,
                    g_snap_store);
     sf_track_set_active(active);

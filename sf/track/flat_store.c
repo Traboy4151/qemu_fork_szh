@@ -41,32 +41,9 @@ typedef struct {
     void             *active;        /* set_active hint (fast path == plan_target) */
     SfRestorePlan     out;           /* returned by pointer */
 
-    /* SF_WP_COLD (variant B, plan 2026-07-14-03): the candidate set (member/
-     * plan + src cache) persists like WP_ALL_EVERY_N, but each round the tracker's
-     * doorbell hands us the precise dirty subset. plan() then returns a sub-plan
-     * of just those, not the whole union — so we copy `this round`, not `union`,
-     * without paying reprotect/refault (D-bit gives the subset exit-free). */
-    size_t           *round_idx;     /* per-round dirty candidate indices */
-    size_t            n_round, cap_round;
-    SfPlanPage       *sub;           /* sub-plan returned when !whole_round */
-    size_t            cap_sub;
-    bool              whole_round;    /* copy the whole candidate set (skip/spill/overflow) */
-
-    /* Hybrid aging/eviction (plan 2026-07-14-03 design, implemented 2026-07-16):
-     * per-candidate round of last D-bit hit; candidates stale for more than
-     * evict_after rounds get the arena evict bit (kernel write-protects the
-     * clean ones) and are dropped + compacted in mark_round. Rate-limited to
-     * evict_per_round marks per round (WP refault storm guard). Without this
-     * the candidate set only grows (union since baseline) and every doorbell
-     * probes it in full. SF_EVICT_AFTER=0 disables. */
-    uint64_t         *last_dirty;    /* [cap] round of last dirty hit */
-    uint64_t          round_no;
-    size_t            evict_after;   /* SF_EVICT_AFTER (rounds); 0 = off */
-    size_t            evict_per_round; /* SF_EVICT_PER_ROUND cap on marks */
-    uint32_t         *mark;          /* indices marked for evict this round */
-    size_t            n_mark, cap_mark;
-    uint32_t         *remap;         /* scratch old->new index map (compaction) */
-    size_t            cap_remap;
+    /* wp-cold (Stage A) is store-less — its candidate set, aging, and compaction
+     * moved into the kernel-owned arena (sf/track/tracker.c + the kvm patch), so
+     * flat_store no longer carries round_idx/sub/last_dirty/mark/remap. */
 
     /* A3/A4 debug trace (SF_DIRTY_TRACE): per steady/in-place round member plus
      * running intersection/union. FULL only (blind's member accumulates, no
@@ -107,11 +84,9 @@ static void flat_note_batch(SfRestoreStore *s, void *const *host, size_t n)
         if (f->n == f->cap) {
             f->cap = f->cap ? f->cap * 2 : 4096;
             f->plan = g_renew(SfPlanPage, f->plan, f->cap);
-            f->last_dirty = g_renew(uint64_t, f->last_dirty, f->cap);
         }
         f->plan[f->n].dst = host[i];
         f->plan[f->n].src = NULL;   /* resolved lazily in plan() */
-        f->last_dirty[f->n] = f->round_no;   /* noted = definitely dirty now */
         f->n++;
     }
 }
@@ -131,142 +106,10 @@ static const SfRestorePlan *flat_plan(SfRestoreStore *s, void *target)
     }
     f->resolved_upto = f->n;
 
-    if (f->mode == SF_WP_COLD && !f->whole_round) {
-        /* Sub-plan: just this round's dirty candidates (src already cached). */
-        if (f->cap_sub < f->n_round) {
-            f->cap_sub = f->n_round ? f->n_round : 1;
-            f->sub = g_renew(SfPlanPage, f->sub, f->cap_sub);
-        }
-        for (size_t k = 0; k < f->n_round; k++) {
-            f->sub[k] = f->plan[f->round_idx[k]];
-        }
-        f->out.pages = f->sub;
-        f->out.n = f->n_round;
-        f->out.unsure_n = 0;   /* every entry is a definite this-round write (D-bit) */
-        return &f->out;
-    }
     f->out.pages = f->plan;
     f->out.n = f->n;
-    /* whole set: WP_COLD whole_round = blind superset (pages may be write-same →
-     * unsure, memcmp-confirmed on save); others keep the pos-split. */
-    f->out.unsure_n = (f->mode == SF_WP_COLD) ? f->n : f->pos;
+    f->out.unsure_n = f->pos;   /* carried/unsure prefix vs net-increment split */
     return &f->out;
-}
-
-/* Hybrid seam (plan 2026-07-14-03): the tracker owns the arena + doorbell and
- * feeds results back here. get_candidates exposes the current candidate {dst,src}
- * array (the tracker mirrors dst into the arena); mark_round installs this
- * round's dirty subset (indices into that array), or requests a whole-set copy. */
-void sf_flat_get_candidates(SfRestoreStore *s, SfPlanPage **pages, size_t *n)
-{
-    FlatStore *f = (FlatStore *)s;
-    *pages = f->plan;
-    *n = f->n;
-}
-
-/* Candidates whose last D-hit is more than evict_after rounds old, up to
- * evict_per_round of them. The tracker sets their arena evict bit (kernel
- * write-protects the still-clean ones); mark_round drops whichever stayed
- * clean this round. Returns the internal index list via *idx. */
-size_t sf_flat_stale(SfRestoreStore *s, const uint32_t **idx)
-{
-    FlatStore *f = (FlatStore *)s;
-
-    f->n_mark = 0;
-    if (f->mode != SF_WP_COLD || !f->evict_after) {
-        return 0;
-    }
-    for (size_t i = 0; i < f->n && f->n_mark < f->evict_per_round; i++) {
-        if (f->round_no - f->last_dirty[i] > f->evict_after) {
-            if (f->n_mark == f->cap_mark) {
-                f->cap_mark = f->cap_mark ? f->cap_mark * 2 : 1024;
-                f->mark = g_renew(uint32_t, f->mark, f->cap_mark);
-            }
-            f->mark[f->n_mark++] = (uint32_t)i;
-        }
-    }
-    *idx = f->mark;
-    return f->n_mark;
-}
-
-/* Drop the marked candidates that stayed clean this round (the kernel just
- * write-protected them, so a future write re-faults into the bitmap alarm and
- * re-enters — nothing is lost; their content == baseline since their last
- * dirty round already restored them). Compacts plan/member/last_dirty and
- * remaps this round's dirty indices to the compacted array. */
-static void flat_evict_compact(FlatStore *f, const uint32_t *dirty_idx,
-                               size_t n_dirty)
-{
-    size_t w = 0, dropped = 0, resolved_new = 0;
-
-    if (f->cap_remap < f->n) {
-        f->cap_remap = f->n;
-        f->remap = g_renew(uint32_t, f->remap, f->cap_remap);
-    }
-    for (size_t i = 0; i < f->n; i++) {
-        f->remap[i] = 0;
-    }
-    for (size_t m = 0; m < f->n_mark; m++) {
-        uint32_t i = f->mark[m];
-        if (f->last_dirty[i] != f->round_no) {   /* still clean → evicted */
-            f->remap[i] = UINT32_MAX;
-        }
-    }
-    for (size_t i = 0; i < f->n; i++) {
-        if (f->remap[i] == UINT32_MAX) {
-            long idx;
-            if (flat_host_idx(f, f->plan[i].dst, &idx)) {
-                clear_bit(idx, f->member);
-            }
-            dropped++;
-            continue;
-        }
-        f->remap[i] = (uint32_t)w;
-        if (i < f->resolved_upto) {
-            resolved_new++;   /* kept entries keep order → resolved prefix */
-        }
-        f->plan[w] = f->plan[i];
-        f->last_dirty[w] = f->last_dirty[i];
-        w++;
-    }
-    f->n = w;
-    f->resolved_upto = resolved_new;
-    if (f->pos > w) {
-        f->pos = w;
-    }
-    for (size_t i = 0; i < n_dirty; i++) {   /* dirty entries are never dropped */
-        f->round_idx[f->n_round++] = f->remap[dirty_idx[i]];
-    }
-    (void)dropped;
-}
-
-void sf_flat_mark_round(SfRestoreStore *s, const uint32_t *dirty_idx,
-                        size_t n_dirty, bool whole)
-{
-    FlatStore *f = (FlatStore *)s;
-
-    f->round_no++;
-    f->whole_round = whole;
-    f->n_round = 0;
-    if (whole) {
-        f->n_mark = 0;   /* doorbell failed/degraded: keep every candidate */
-        return;
-    }
-    if (f->cap_round < n_dirty) {
-        f->cap_round = n_dirty ? n_dirty : 1;
-        f->round_idx = g_renew(size_t, f->round_idx, f->cap_round);
-    }
-    for (size_t i = 0; i < n_dirty; i++) {
-        f->last_dirty[dirty_idx[i]] = f->round_no;
-    }
-    if (f->n_mark) {
-        flat_evict_compact(f, dirty_idx, n_dirty);   /* fills round_idx remapped */
-        f->n_mark = 0;
-        return;
-    }
-    for (size_t i = 0; i < n_dirty; i++) {
-        f->round_idx[f->n_round++] = dirty_idx[i];
-    }
 }
 
 /* A3/A4: fold this steady in-place round's member into the running common
@@ -351,16 +194,11 @@ static size_t flat_after_restore(SfRestoreStore *s, void *target)
     if (f->dbg_on) {
         flat_dbg_note(f);      /* A3: fold this round's member before FULL/periodic clear */
     }
-    /* D-bit modes (WP_COLD/NPT_SCAN): the drain-time harvest already cleared every
-     * D-bit, and pages stay writable — no reprotect. The reset_every_n / warmup
-     * levers are WP_ALL_EVERY_N (ring-mode) concepts and do not apply here. */
+    /* NPT_SCAN: the drain-time full D-scan already cleared every D-bit and pages
+     * stay writable — no reprotect; just clear the generation (WP_ALL-like per-
+     * round reset). (wp-cold is store-less in Stage A — never reaches flat_store.) */
     if (sf_track_dbit(f->mode)) {
-        if (f->mode == SF_WP_COLD) {
-            /* Variant B: keep the persistent candidate set + src cache; the next
-             * drain rebuilds the per-round dirty sub-plan. Nothing to clear. */
-            return 0;
-        }
-        flat_clear_generation(f);   /* NPT_SCAN full-scan: WP_ALL-like per-round reset */
+        flat_clear_generation(f);
         return 0;
     }
     if (f->mode == SF_WP_ALL_EVERY_N) {
@@ -428,17 +266,6 @@ static void flat_set_active(SfRestoreStore *s, void *node)
         (void)sf_kvm_reset_ring();
     }
     flat_clear_generation(f);
-    if (f->mode == SF_WP_COLD) {
-        /* Baseline switch: the candidate set is cleared, but those pages are
-         * still writable (kept so from the old baseline). Re-write-protect every
-         * page so the new baseline's first writes fault into the bitmap alarm —
-         * else they'd take exit-free writes the empty candidate set can't see
-         * (silent stale). Steady in-place restore hits the node==active fast path
-         * above, so this runs only on real switches, not every round. */
-        (void)sf_kvm_reprotect_all();
-        f->n_round = 0;
-        f->whole_round = true;
-    }
     f->active = node;
 }
 
@@ -457,11 +284,6 @@ static void flat_free(SfRestoreStore *s)
     g_free(f->member);
     g_free(f->plan);
     g_free(f->blk_pgbase);
-    g_free(f->round_idx);
-    g_free(f->sub);
-    g_free(f->last_dirty);
-    g_free(f->mark);
-    g_free(f->remap);
     g_free(f->dbg_common);
     g_free(f->dbg_union);
     g_free(f->dbg_prev);
@@ -493,19 +315,6 @@ SfRestoreStore *sf_flat_store_new(const SfBlockReg *blocks, size_t n_blocks,
     f->resolve = resolve;
     f->user = user;
     f->mode = mode;
-    f->whole_round = true;              /* until the first drain populates a round */
-    if (mode == SF_WP_COLD) {
-        /* Aging defaults: evict a candidate clean for >64 rounds, ≤1024 marks
-         * per round (refault storm guard). Tunables pending a perf grid;
-         * SF_EVICT_AFTER=0 turns eviction off. */
-        const char *ea = getenv("SF_EVICT_AFTER");
-        const char *ep = getenv("SF_EVICT_PER_ROUND");
-        f->evict_after = (ea && *ea) ? strtoul(ea, NULL, 10) : 64;
-        f->evict_per_round = (ep && *ep) ? strtoul(ep, NULL, 10) : 1024;
-        if (!f->evict_per_round) {
-            f->evict_per_round = 1024;
-        }
-    }
     /* SF_RESET_EVERY_N / SF_WARMUP_RESET only meaningful under WP_ALL_EVERY_N
      * (WP_ALL already resets every 1). 0 / unset = off. */
     if (mode == SF_WP_ALL_EVERY_N) {

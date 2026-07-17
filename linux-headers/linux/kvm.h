@@ -582,26 +582,36 @@ struct kvm_sf_arena {
 	__u64 size;	/* in: byte length, multiple of page */
 };
 
-/* sf variant B arena layout (plan 2026-07-14-03): shared kernel/user header at
- * the arena base. ent[]: [0,n_cand) candidates (user-owned), [n_cand,tail) new
- * pages the doorbell appended. ent = host VA | bit0 evict-if-clean. out_idx[]:
- * indices of candidates found dirty this round (kernel-written). */
+/* sf variant B arena layout v2 (plan 2026-07-16-03 Stage A): shared kernel/user
+ * header at the arena base. The KERNEL owns the candidate set — append (new WP-
+ * faulted pages), aging, compaction. Parallel arrays indexed [0,n_cand):
+ *   va[]  (__u64) page-aligned host VA (kernel-owned).
+ *   src[] (__u64) golden source ptr; userspace fills it for the new-page segment
+ *         only, the kernel moves it as an opaque payload when it compacts.
+ * out_idx[] (__u32) = POST-compaction indices of OLD candidates dirty this round.
+ * This round's new pages are the segment [new_start, new_start+new_count) that
+ * userspace fills src[] for + copies (not in out_idx). Kernel-private {sptep,age}
+ * parallel va[] but never enter the arena. */
 struct kvm_sf_arena_hdr {
-	__u32 magic;		/* 'SFA1' = 0x53464131 */
-	__u32 cap;		/* max ent[] entries */
+	__u32 magic;		/* 'SFA2' = 0x53464132 */
+	__u32 cap;		/* max va[]/src[] entries (= total guest pages) */
 	__u32 out_cap;		/* max out_idx[] entries */
-	__u32 evict_limit;	/* in: cap on pages evicted per call */
-	__u64 off_ent;		/* byte offset of ent[] (__u64) */
+	__u32 evict_limit;	/* in: max pages evicted per round (0 = cap) */
+	__u64 off_va;		/* byte offset of va[]  (__u64) */
+	__u64 off_src;		/* byte offset of src[] (__u64) */
 	__u64 off_out;		/* byte offset of out_idx[] (__u32) */
-	__u64 n_cand;		/* in: candidate count */
-	__u64 tail;		/* out: end of appended new region */
-	__u64 out_n;		/* out: dirty-candidate count in out_idx[] */
+	__u64 n_cand;		/* in/out: persistent candidate count (kernel updates) */
+	__u64 round;		/* in: current round number (aging clock) */
+	__u64 aging;		/* in: evict a candidate clean for > aging rounds (0 = off) */
+	__u64 new_start;	/* out: first index of this round's new-page segment */
+	__u64 new_count;	/* out: number of new pages appended this round */
+	__u64 out_n;		/* out: dirty-old-candidate count in out_idx[] */
+	__u64 tail;		/* out: n_cand + new_count before compaction (debug) */
 	__u64 spill;		/* out: kvm->sf_spill snapshot */
-	__u32 flags;		/* out sticky: bit0 ent[] full, bit1 out_idx[] full */
-	__u32 pad;
+	__u32 flags;		/* out sticky: bit0 va[] full, bit1 out_idx[] full */
+	__u32 pad;		/* in: diag bits (bit0 skip-flush, bit1 prewarm) */
 };
-#define KVM_SF_ARENA_MAGIC	0x53464131u
-#define KVM_SF_ARENA_ENT_EVICT	0x1ull
+#define KVM_SF_ARENA_MAGIC	0x53464132u
 #define KVM_SF_ARENA_FLAG_ENTFULL 0x1u
 #define KVM_SF_ARENA_FLAG_OUTFULL 0x2u
 
