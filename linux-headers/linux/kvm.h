@@ -582,9 +582,11 @@ struct kvm_sf_arena {
 	__u64 size;	/* in: byte length, multiple of page */
 };
 
-/* sf variant B arena layout v2 (plan 2026-07-16-03 Stage A): shared kernel/user
- * header at the arena base. The KERNEL owns the candidate set — append (new WP-
- * faulted pages), aging, compaction. Parallel arrays indexed [0,n_cand):
+/* sf variant B arena layout v3 (plan 2026-07-17-01 SFA3): shared kernel/user
+ * header at the arena base. The KERNEL owns the candidate set — append, aging,
+ * compaction. v3: new pages are direct-appended by the kernel fault/host-write
+ * hooks DURING the round (no memslot dirty bitmap, no dirty-logging arming);
+ * the doorbell consumes them as the new segment. Parallel arrays [0,n_cand):
  *   va[]  (__u64) page-aligned host VA (kernel-owned).
  *   src[] (__u64) golden source ptr; userspace fills it for the new-page segment
  *         only, the kernel moves it as an opaque payload when it compacts.
@@ -593,7 +595,7 @@ struct kvm_sf_arena {
  * userspace fills src[] for + copies (not in out_idx). Kernel-private {sptep,age}
  * parallel va[] but never enter the arena. */
 struct kvm_sf_arena_hdr {
-	__u32 magic;		/* 'SFA2' = 0x53464132 */
+	__u32 magic;		/* 'SFA3' = 0x53464133 */
 	__u32 cap;		/* max va[]/src[] entries (= total guest pages) */
 	__u32 out_cap;		/* max out_idx[] entries */
 	__u32 evict_limit;	/* in: max pages evicted per round (0 = cap) */
@@ -608,10 +610,11 @@ struct kvm_sf_arena_hdr {
 	__u64 out_n;		/* out: dirty-old-candidate count in out_idx[] */
 	__u64 tail;		/* out: n_cand + new_count before compaction (debug) */
 	__u64 spill;		/* out: kvm->sf_spill snapshot */
+	__u64 host_marks;	/* out: host-write sink first-seen walks this round (diag/teeth) */
 	__u32 flags;		/* out sticky: bit0 va[] full, bit1 out_idx[] full */
 	__u32 pad;		/* in: diag bits (bit0 skip-flush, bit1 prewarm) */
 };
-#define KVM_SF_ARENA_MAGIC	0x53464132u
+#define KVM_SF_ARENA_MAGIC	0x53464133u
 #define KVM_SF_ARENA_FLAG_ENTFULL 0x1u
 #define KVM_SF_ARENA_FLAG_OUTFULL 0x2u
 

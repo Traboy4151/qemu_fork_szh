@@ -161,12 +161,14 @@ static void sf_track_drain_hybrid(void)
 
     if (getenv("SF_HYBRID_DBG")) {
         fprintf(stderr, "sf-hybrid: round=%zu n_cand=%llu out_n=%llu new_start=%llu "
-                "new_count=%llu tail=%llu whole=%d spill=%llu flags=%u\n", g_round,
+                "new_count=%llu tail=%llu whole=%d spill=%llu host_marks=%llu flags=%u\n",
+                g_round,
                 (unsigned long long)g_ahdr->n_cand, (unsigned long long)g_ahdr->out_n,
                 (unsigned long long)g_ahdr->new_start,
                 (unsigned long long)g_ahdr->new_count,
                 (unsigned long long)g_ahdr->tail, g_wp_whole,
-                (unsigned long long)g_ahdr->spill, g_ahdr->flags);
+                (unsigned long long)g_ahdr->spill,
+                (unsigned long long)g_ahdr->host_marks, g_ahdr->flags);
     }
 }
 
@@ -309,36 +311,17 @@ void sf_track_begin(const SfBlockReg *blocks, size_t n_blocks,
             cap += DIV_ROUND_UP(blocks[b].len, psize);
         }
         if (mode == SF_WP_COLD) {
-            /* Variant B needs write-protect dirty logging via the memslot bitmap
-             * (its "new page" alarm + new-page channel). NO stock ring — a ring
-             * would steal mark_page_dirty from the bitmap. Launch QEMU without
-             * dirty-ring-size. Fail loud rather than silently harvest an empty
-             * bitmap every round (n_new=0 → restore rolls back nothing → silent
-             * stale guest state; the exact regression run.sh's hardcoded
-             * dirty-ring-size once caused). */
-            if (sf_kvm_dirty_ring_enabled()) {
-                error_report("sf: WP_COLD (SF_DIRTY_DBIT=2) is incompatible with a "
-                             "KVM dirty ring — the ring steals mark_page_dirty from "
-                             "the memslot bitmap wp-cold harvests, silently tracking "
-                             "zero pages. Launch QEMU without dirty-ring-size "
-                             "(-accel kvm, no dirty-ring-size=N).");
-                abort();
-            }
-            /* SF_HYBRID_NOLOG=1 (diagnostic, plan 2026-07-16-01): run variant B
-             * WITHOUT the memslot bitmap dirty logging — no WP alarm, new pages
-             * are silently lost (INCORRECT for real runs). Isolates the "active
-             * dirty logging" variable from the harvest/arena machinery. */
-            if (!g_armed && !getenv("SF_HYBRID_NOLOG")) {
-                memory_global_dirty_log_start(GLOBAL_DIRTY_MIGRATION, &error_abort);
-            }
+            /* SFA3 (plan 2026-07-17-01): wp-cold no longer arms stock dirty
+             * logging at all — new pages are direct-appended by the kernel
+             * fault/host-write hooks, so there is no memslot bitmap to feed
+             * and nothing for a dirty ring to steal (the old wp-cold/ring
+             * incompatibility is root-fixed; a ring in the accel just idles). */
             g_armed = true;
             sf_track_arena_init(cap);
-            /* Baseline discard: harvest once (round 0, no aging) to sweep the
-             * bitmap bits present at arm time into the arena, then drop them
-             * (n_cand=0) so the candidate set starts empty — the first tracked
-             * round reflects only post-baseline guest writes. Also seeds the
-             * spill watermark. sf_track_set_active(active) then REPROTECT_ALLs so
-             * those swept pages re-fault as new candidates. */
+            /* Baseline discard: one doorbell to seed the spill watermark and
+             * drop anything appended between arena registration and now
+             * (n_cand=0). sf_track_set_active(active) then REPROTECT_ALLs,
+             * which arms the hooks and defines t=0 for the candidate set. */
             (void)sf_kvm_harvest_list();
             g_ahdr->n_cand = 0;
             g_last_spill = g_ahdr->spill;
