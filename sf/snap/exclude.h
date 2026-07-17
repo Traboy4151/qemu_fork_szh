@@ -42,6 +42,8 @@ bool sf_exclude_get(size_t i, uint64_t *host_start, uint64_t *size,
 /* Backing-file path for a registered buffer: <dir>/bufs/<buf_id>.buf. Caller
  * frees (g_free). The convention is the single source — no manifest path field. */
 char *sf_buf_path(const char *dir, uint32_t buf_id);
+/* Dir the bufs were actually remapped from in this process ("" = none yet). */
+const char *sf_bufs_dir(void);
 
 /*
  * Remap the excluded buffer [host, host+size) onto a named MAP_SHARED file

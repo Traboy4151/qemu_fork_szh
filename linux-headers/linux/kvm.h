@@ -595,7 +595,7 @@ struct kvm_sf_arena {
  * userspace fills src[] for + copies (not in out_idx). Kernel-private {sptep,age}
  * parallel va[] but never enter the arena. */
 struct kvm_sf_arena_hdr {
-	__u32 magic;		/* 'SFA3' = 0x53464133 */
+	__u32 magic;		/* 'SFA4' = 0x53464134 */
 	__u32 cap;		/* max va[]/src[] entries (= total guest pages) */
 	__u32 out_cap;		/* max out_idx[] entries */
 	__u32 evict_limit;	/* in: max pages evicted per round (0 = cap) */
@@ -611,10 +611,12 @@ struct kvm_sf_arena_hdr {
 	__u64 tail;		/* out: n_cand + new_count before compaction (debug) */
 	__u64 spill;		/* out: kvm->sf_spill snapshot */
 	__u64 host_marks;	/* out: host-write sink first-seen walks this round (diag/teeth) */
+	__u64 ignore_gfn;	/* in: single gfn excluded from tracking (~0 = none) —
+				 * the no_restore param page (see uapi comment) */
 	__u32 flags;		/* out sticky: bit0 va[] full, bit1 out_idx[] full */
 	__u32 pad;		/* in: diag bits (bit0 skip-flush, bit1 prewarm) */
 };
-#define KVM_SF_ARENA_MAGIC	0x53464133u
+#define KVM_SF_ARENA_MAGIC	0x53464134u	/* 'SFA4': +ignore_gfn */
 #define KVM_SF_ARENA_FLAG_ENTFULL 0x1u
 #define KVM_SF_ARENA_FLAG_OUTFULL 0x2u
 

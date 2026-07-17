@@ -136,6 +136,17 @@ static int sf_buf_write_all(int fd, const void *buf, size_t len)
     return 0;
 }
 
+/* Directory the bufs were actually remapped from in THIS process (setup run:
+ * workdir; cold-start worker: the resolved base/overlay dir). The tracker's
+ * SF_WB_TEETH needs the real path — sf_config()->private_dir is empty or wrong
+ * in a shared-base worker. Last remap wins: all bufs share one dir per run. */
+static char g_bufs_dir[4096];
+
+const char *sf_bufs_dir(void)
+{
+    return g_bufs_dir;
+}
+
 int sf_buf_remap(uint64_t host, uint64_t size, uint32_t buf_id,
                  const char *dir, bool create, bool map_fixed, Error **errp)
 {
@@ -147,6 +158,7 @@ int sf_buf_remap(uint64_t host, uint64_t size, uint32_t buf_id,
         error_setg(errp, "sf_buf_remap: no workdir for buf %u", buf_id);
         return -1;
     }
+    g_strlcpy(g_bufs_dir, dir, sizeof(g_bufs_dir));
     if (create) {
         bdir = g_build_filename(dir, "bufs", NULL);
         ret = g_mkdir_with_parents(bdir, 0700);

@@ -19,6 +19,8 @@
 #include "system/memory.h"
 #include "system/address-spaces.h"
 #include "sf/track/tracker.h"
+#include "sf/param.h"            /* SF_PARAM_GPA/BUF_ID: the arena ignore_gfn */
+#include "sf/snap/exclude.h"     /* sf_buf_path/sf_bufs_dir: SF_WB_TEETH target */
 
 static SfResolveFn       g_resolve;
 static void             *g_user;
@@ -94,6 +96,12 @@ static void sf_track_arena_init(size_t total_pages)
     g_ahdr->off_src = off_src;
     g_ahdr->off_out = off_out;
     g_ahdr->n_cand = 0;
+    /* The param page is no_restore + (with a workdir) MAP_SHARED file-backed:
+     * writeback legally mkcleans it -> mmu_notifier zaps its NPT leaf. It is
+     * NOT part of the tracking set (restore never copies it), so the kernel
+     * must neither append it as a candidate nor count its zap as spill
+     * (spurious abort). Lockup root-fix, plan 2026-07-17-03. */
+    g_ahdr->ignore_gfn = SF_PARAM_GPA >> 12;
     g_ava = (uint64_t *)((uint8_t *)g_arena + off_va);
     g_asrc = (uint64_t *)((uint8_t *)g_arena + off_src);
     g_aout = (uint32_t *)((uint8_t *)g_arena + off_out);
@@ -143,6 +151,42 @@ static void sf_spill_teeth_maybe(void)
     }
 }
 
+/* SF_WB_TEETH=N (teeth only): right before the Nth doorbell, force writeback of
+ * the param buf file (sync_file_range on bufs/1.buf). This machine-replays the
+ * 2026-07 incident trigger: flusher mkclean of the one MAP_SHARED file-backed
+ * memslot page -> mmu_notifier invalidate -> write mmu_lock + NPT leaf zap.
+ * Post-fix expectation: the run STAYS GREEN (param gfn is ignore_gfn, so no
+ * spill abort; the enforced no-dirty-logging invariant means no lock recursion
+ * is reachable). Pre-fix this aborted whenever the param leaf carried D. */
+static void sf_wb_teeth_maybe(void)
+{
+    static long teeth = -2;   /* -2 = unparsed, -1 = off */
+    if (teeth == -2) {
+        const char *e = getenv("SF_WB_TEETH");
+        teeth = (e && *e) ? (long)strtoul(e, NULL, 10) : -1;
+    }
+    if ((long)g_round == teeth) {
+        const char *dir = sf_bufs_dir();   /* the dir bufs really remapped from */
+        char *path = sf_buf_path(dir, SF_PARAM_BUF_ID);
+        int fd = open(path, O_RDWR);
+        if (fd < 0) {
+            error_report("sf-teeth: WB_TEETH open %s failed: %s", path,
+                         strerror(errno));
+            abort();          /* a tooth that cannot bite must not pass silently */
+        }
+        if (sync_file_range(fd, 0, 0, SYNC_FILE_RANGE_WAIT_BEFORE |
+                            SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER) < 0) {
+            error_report("sf-teeth: WB_TEETH sync_file_range failed: %s",
+                         strerror(errno));
+            abort();
+        }
+        close(fd);
+        fprintf(stderr, "sf-teeth: WB_TEETH round %zu — param buf written back "
+                "(mkclean+zap replayed)\n", g_round);
+        g_free(path);
+    }
+}
+
 static void sf_track_drain_hybrid(void)
 {
     g_round++;
@@ -157,6 +201,7 @@ static void sf_track_drain_hybrid(void)
                   (getenv("SF_HARVEST_PREWARM") ? 2 : 0);
 
     sf_spill_teeth_maybe();
+    sf_wb_teeth_maybe();
 
     if (sf_kvm_harvest_list() < 0) {
         /* Doorbell failed: this round's hook-appended new pages sit in the
