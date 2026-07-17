@@ -143,10 +143,29 @@ static void sf_spill_teeth_maybe(void)
     }
     if ((long)g_round == teeth) {
         size_t psize = qemu_real_host_page_size();
+        uint64_t blocked = 0;
         fprintf(stderr, "sf-teeth: SPILL_TEETH round %zu — zapping %llu candidates\n",
                 g_round, (unsigned long long)g_ahdr->n_cand);
         for (uint64_t i = 0; i < g_ahdr->n_cand; i++) {
-            (void)madvise((void *)(uintptr_t)g_ava[i], psize, MADV_DONTNEED);
+            if (madvise((void *)(uintptr_t)g_ava[i], psize, MADV_DONTNEED) < 0) {
+                blocked++;
+            }
+        }
+        /* SF_MLOCK=1: VM_LOCKED rejects MADV_DONTNEED (EINVAL) — the zap is
+         * structurally impossible, which is mlock doing its documented job
+         * (挡回收/madvise 类 zap;迁移仍不挡). The matrix mlock arm asserts
+         * this line + GREEN instead of the abort. Partial block = teeth bug. */
+        if (blocked == g_ahdr->n_cand && blocked) {
+            fprintf(stderr, "sf-teeth: SPILL_TEETH madvise blocked by mlock "
+                    "(%llu/%llu) — zap impossible, run must stay GREEN\n",
+                    (unsigned long long)blocked,
+                    (unsigned long long)g_ahdr->n_cand);
+        } else if (blocked) {
+            fprintf(stderr, "sf-teeth: SPILL_TEETH partial madvise block "
+                    "(%llu/%llu) — teeth broken\n",
+                    (unsigned long long)blocked,
+                    (unsigned long long)g_ahdr->n_cand);
+            abort();
         }
     }
 }
