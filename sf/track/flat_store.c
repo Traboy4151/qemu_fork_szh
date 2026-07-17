@@ -1,5 +1,5 @@
 /*
- * sf/track/flat_store — first restore-store backend (plan 2026-07-08-03 §4 +
+ * sf/track/flat_store — restore store for the ring / full-scan modes (plan 2026-07-08-03 §4 +
  * 2026-07-09-01 C1 + 2026-07-10-02 warmup-reset). A persistent {dst,src} plan
  * + page-index membership bitmap for O(1) dedup. src filled lazily on plan()
  * and cached across rounds.
@@ -15,8 +15,7 @@
 #include "system/kvm.h"
 #include "sf/track/tracker.h"
 
-typedef struct {
-    SfRestoreStore    base;          /* must be first (cast target) */
+struct FlatStore {
     const SfBlockReg *blocks;        /* borrowed; page-index space */
     size_t            n_blocks;
     long             *blk_pgbase;    /* prefix page count per block */
@@ -52,7 +51,7 @@ typedef struct {
     bool              dbg_on;
     size_t            dbg_rounds;
     unsigned long    *dbg_common, *dbg_union, *dbg_prev;
-} FlatStore;
+};
 
 /* host → dense page-index. ponytail: linear over the few RAMBlocks; if this
  * ever shows up hot, emit page-idx straight from the ring's (slot,offset). */
@@ -71,10 +70,8 @@ static bool flat_host_idx(FlatStore *f, void *host, long *idxp)
     return false;
 }
 
-static void flat_note_batch(SfRestoreStore *s, void *const *host, size_t n)
+void sf_flat_note_batch(FlatStore *f, void *const *host, size_t n)
 {
-    FlatStore *f = (FlatStore *)s;
-
     for (size_t i = 0; i < n; i++) {
         long idx;
         if (!flat_host_idx(f, host[i], &idx) ||
@@ -91,10 +88,8 @@ static void flat_note_batch(SfRestoreStore *s, void *const *host, size_t n)
     }
 }
 
-static const SfRestorePlan *flat_plan(SfRestoreStore *s, void *target)
+const SfRestorePlan *sf_flat_plan(FlatStore *f, void *target)
 {
-    FlatStore *f = (FlatStore *)s;
-
     if (target != f->plan_target) {   /* target changed → re-resolve all */
         f->plan_target = target;
         f->resolved_upto = 0;
@@ -180,9 +175,8 @@ static void flat_clear_generation(FlatStore *f)
     f->inplace_since_reset = 0;
 }
 
-static size_t flat_after_restore(SfRestoreStore *s, void *target)
+size_t sf_flat_after_restore(FlatStore *f, void *target)
 {
-    FlatStore *f = (FlatStore *)s;
     size_t n_reprotect;
 
     if (target != f->active) {
@@ -235,9 +229,8 @@ static size_t flat_after_restore(SfRestoreStore *s, void *target)
     return n_reprotect;
 }
 
-static void flat_after_drain(SfRestoreStore *s)
+void sf_flat_after_drain(FlatStore *f)
 {
-    FlatStore *f = (FlatStore *)s;
     if (sf_track_dbit(f->mode)) {
         return;   /* D-bit harvest has no ring-full path */
     }
@@ -246,10 +239,8 @@ static void flat_after_drain(SfRestoreStore *s)
     (void)sf_kvm_reset_ring();
 }
 
-static void flat_set_active(SfRestoreStore *s, void *node)
+void sf_flat_set_active(FlatStore *f, void *node)
 {
-    FlatStore *f = (FlatStore *)s;
-
     if (node == f->active) {
         return;   /* same baseline, nothing to re-base */
     }
@@ -269,18 +260,16 @@ static void flat_set_active(SfRestoreStore *s, void *node)
     f->active = node;
 }
 
-static void flat_invalidate(SfRestoreStore *s, void *target)
+void sf_flat_invalidate(FlatStore *f, void *target)
 {
-    FlatStore *f = (FlatStore *)s;
     if (f->plan_target == target) {
         f->plan_target = NULL;
         f->resolved_upto = 0;   /* force re-resolve next plan() */
     }
 }
 
-static void flat_free(SfRestoreStore *s)
+void sf_flat_free(FlatStore *f)
 {
-    FlatStore *f = (FlatStore *)s;
     g_free(f->member);
     g_free(f->plan);
     g_free(f->blk_pgbase);
@@ -290,26 +279,13 @@ static void flat_free(SfRestoreStore *s)
     g_free(f);
 }
 
-static const SfRestoreStoreOps flat_ops = {
-    .note_batch    = flat_note_batch,
-    .plan          = flat_plan,
-    .after_restore = flat_after_restore,
-    .after_drain   = flat_after_drain,
-    .set_active    = flat_set_active,
-    .invalidate    = flat_invalidate,
-    .free          = flat_free,
-    .wants_background = false,   /* blind: background reap = reprotect on stock */
-};
-
-SfRestoreStore *sf_flat_store_new(const SfBlockReg *blocks, size_t n_blocks,
-                                  SfResolveFn resolve, void *user,
-                                  SfTrackMode mode)
+FlatStore *sf_flat_store_new(const SfBlockReg *blocks, size_t n_blocks,
+                             SfResolveFn resolve, void *user, SfTrackMode mode)
 {
     size_t psize = qemu_real_host_page_size();
     FlatStore *f = g_new0(FlatStore, 1);
     long base = 0;
 
-    f->base.ops = &flat_ops;
     f->blocks = blocks;
     f->n_blocks = n_blocks;
     f->resolve = resolve;
@@ -352,5 +328,5 @@ SfRestoreStore *sf_flat_store_new(const SfBlockReg *blocks, size_t n_blocks,
         f->dbg_union = bitmap_new(base ? base : 1);
         f->dbg_prev = bitmap_new(base ? base : 1);
     }
-    return &f->base;
+    return f;
 }

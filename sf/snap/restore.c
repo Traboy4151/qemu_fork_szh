@@ -286,7 +286,7 @@ static int sf_root_selfcheck(Monitor *mon)
  * path pages at restore time. Resolve is injected: host → key → sf_resolve, with
  * NO_RESTORE pages resolving to NULL (never rolled back). */
 
-static SfRestoreStore *g_snap_store;
+static FlatStore      *g_snap_store;
 static SfBlockReg     *g_snap_blockregs;   /* borrowed by g_snap_store */
 
 static void sf_snap_set_active_node(SfSnapNode *node)
@@ -314,7 +314,7 @@ void sf_snap_tracker_disarm(void)
 {
     sf_track_end();
     if (g_snap_store) {
-        g_snap_store->ops->free(g_snap_store);
+        sf_flat_free(g_snap_store);
         g_snap_store = NULL;
     }
     g_free(g_snap_blockregs);

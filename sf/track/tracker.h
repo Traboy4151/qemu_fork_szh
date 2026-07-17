@@ -1,8 +1,10 @@
 /*
- * sf/track — restore-set tracker (plan 2026-07-08-03).
- * Three layers: KVM primitives (accel/kvm) / thin tracker glue (tracker.c, R4) /
- * pluggable store strategy (this header's SfRestoreStoreOps; first impl flat_store.c).
- * The store is the ONLY extension point: a new strategy = a new SfRestoreStoreOps.
+ * sf/track — restore-set tracker (plan 2026-07-08-03; devirtualized 2026-07-17).
+ * Three layers: KVM primitives (accel/kvm) / tracker glue (tracker.c) / two
+ * concrete discovery paths the tracker dispatches on by SfTrackMode:
+ *   - wp-cold: the kernel-owned arena IS the candidate store (store-less,
+ *     tracker.c builds the plan straight from it);
+ *   - ring / full-scan modes: the flat store below (member bitmap + plan).
  * Clean-room: no Nyx code.
  */
 #ifndef SF_TRACK_TRACKER_H
@@ -44,36 +46,7 @@ typedef struct {
 } SfRestorePlan;
 
 /*
- * Pluggable strategy (plan §3.3). note_batch is the single funnel (ring drain /
- * ring-full / background all route here). Each hook's when+what is in its name;
- * the store itself calls sf_kvm_reset_ring / sf_kvm_protect at boundaries (the
- * tracker never touches protection).
- */
-typedef struct SfRestoreStore SfRestoreStore;
-
-typedef struct {
-    /* A batch of freshly-dirtied live pages entered the restore set. */
-    void (*note_batch)(SfRestoreStore *, void *const *host, size_t n);
-    /* The {dst,src}[] to roll back for @target (src resolved, cached as it sees fit). */
-    const SfRestorePlan *(*plan)(SfRestoreStore *, void *target);
-    /* After a restore's memcpy: reset/protect + generation bookkeeping per policy.
-     * Returns #pages reprotected this call (0 for pure-blind / cross-defer). */
-    size_t (*after_restore)(SfRestoreStore *, void *target);
-    /* After a forced/background drain (ring-full): reclaim ring slots. */
-    void (*after_drain)(SfRestoreStore *);
-    /* Hint: the expected restore target (target==active ⇒ fast path). */
-    void (*set_active)(SfRestoreStore *, void *node);
-    /* @target's node chain is being torn down: drop any cached src for it. */
-    void (*invalidate)(SfRestoreStore *, void *target);
-    void (*free)(SfRestoreStore *);
-    bool wants_background;   /* register the QEMU background reaper hook? */
-} SfRestoreStoreOps;
-
-/* Impls embed this as their first member so (SfRestoreStore*) ↔ impl casts work. */
-struct SfRestoreStore { const SfRestoreStoreOps *ops; };
-
-/*
- * Flat store (first backend, plan §4): a persistent {dst,src} plan partitioned
+ * Flat store (ring / full-scan modes, plan §4): a persistent {dst,src} plan partitioned
  * by insertion + a page-index membership bitmap for O(1) dedup. src is filled
  * lazily and cached across rounds (only touched pages); this one structure
  * subsumes the old GHashTable src memo + dirty bitmap + HOT set.
@@ -113,14 +86,28 @@ static inline bool sf_track_dbit(SfTrackMode m)
     return m == SF_WP_COLD || m == SF_NPT_SCAN;
 }
 
-SfRestoreStore *sf_flat_store_new(const SfBlockReg *blocks, size_t n_blocks,
-                                  SfResolveFn resolve, void *user,
-                                  SfTrackMode mode);
+/* Flat-store surface (flat_store.c; opaque). wp-cold never touches it — its
+ * candidate set lives in the kernel-owned arena (tracker.c). note_batch is the
+ * dirty funnel (ring drain / full scan); the store calls sf_kvm_reset_ring at
+ * its policy boundaries (the tracker never touches protection). */
+typedef struct FlatStore FlatStore;
 
-/* wp-cold (SF_DIRTY_DBIT=2) is store-less as of Stage A (plan 2026-07-16-03):
- * the kernel-owned arena is the candidate store, and tracker.c builds the restore
- * plan from it directly — no flat_store seam. flat_store now serves only the
- * ring/full-scan modes (WP_ALL / WP_ALL_EVERY_N / NPT_SCAN). */
+FlatStore *sf_flat_store_new(const SfBlockReg *blocks, size_t n_blocks,
+                             SfResolveFn resolve, void *user, SfTrackMode mode);
+/* A batch of freshly-dirtied live pages entered the restore set. */
+void sf_flat_note_batch(FlatStore *f, void *const *host, size_t n);
+/* The {dst,src}[] to roll back for @target (src resolved lazily, cached). */
+const SfRestorePlan *sf_flat_plan(FlatStore *f, void *target);
+/* After a restore's memcpy: reset/protect + generation bookkeeping per mode
+ * policy. Returns #pages reprotected (0 for pure-blind / cross-defer). */
+size_t sf_flat_after_restore(FlatStore *f, void *target);
+/* After a forced/background drain (ring-full): reclaim ring slots. */
+void sf_flat_after_drain(FlatStore *f);
+/* Hint: the expected restore target (target==active ⇒ fast path). */
+void sf_flat_set_active(FlatStore *f, void *node);
+/* @target's node chain is being torn down: drop any cached src for it. */
+void sf_flat_invalidate(FlatStore *f, void *target);
+void sf_flat_free(FlatStore *f);
 
 /* ---- tracker glue (defined in tracker.c at R4; declared here for wiring) ---- */
 /*
@@ -130,15 +117,15 @@ SfRestoreStore *sf_flat_store_new(const SfBlockReg *blocks, size_t n_blocks,
  * after_restore. begin arms KVM dirty tracking + a clean slate; end disarms.
  */
 void sf_track_begin(const SfBlockReg *blocks, size_t n_blocks,
-                    SfResolveFn resolve, void *user, SfRestoreStore *store);
+                    SfResolveFn resolve, void *user, FlatStore *store);
 void sf_track_end(void);
 
-void sf_track_drain(void);                        /* ring → store->note_batch */
-const SfRestorePlan *sf_track_plan(void *target); /* store->plan (live-dirty set) */
+void sf_track_drain(void);                        /* ring/scan → flat note_batch (wp-cold: arena doorbell) */
+const SfRestorePlan *sf_track_plan(void *target); /* live-dirty rollback plan */
 void sf_track_apply(const SfPlanPage *pages, size_t n);  /* memcpy; threads auto by affinity, SF_APPLY_THREADS=1|2 overrides */
 uint64_t sf_track_last_apply_bg_cpu_ns(void); /* bg-thread CPU of last apply (0=single) */
-size_t sf_track_after_restore(void *target);      /* store->after_restore; #reprotect */
-void sf_track_after_drain(void);                  /* store->after_drain (ring-full) */
+size_t sf_track_after_restore(void *target);      /* per-mode reset policy; #reprotect */
+void sf_track_after_drain(void);                  /* ring-full slot reclaim */
 uint8_t *sf_track_resolve(void *target, void *host); /* for the snap layer's path pages */
 void sf_track_set_active(void *node);
 void sf_track_invalidate(void *target);

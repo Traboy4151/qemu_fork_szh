@@ -21,7 +21,7 @@
 
 static SfResolveFn       g_resolve;
 static void             *g_user;
-static SfRestoreStore   *g_store;
+static FlatStore        *g_store;
 static bool              g_armed;
 
 /* Drain scratch: host pages read from the ring in one batch (reused). Sized to
@@ -49,7 +49,6 @@ static size_t                    g_acap;         /* va/src/out capacity = total 
 static uint64_t                  g_last_spill;   /* zap-spill counter watermark */
 static size_t                    g_round;
 static size_t                    g_aging;        /* SF_EVICT_AFTER (rounds); 0 = off */
-static size_t                    g_evict_per_round; /* SF_EVICT_PER_ROUND (WP refault guard) */
 
 /* wp-cold plan builder (Stage A): the tracker owns the wp-cold restore plan,
  * built from the arena each drain and returned by sf_track_plan(). */
@@ -57,7 +56,6 @@ static void                     *g_wp_target;    /* node the arena src[] is reso
 static SfPlanPage               *g_wp_plan;      /* built plan buffer */
 static size_t                    g_wp_plan_cap;
 static SfRestorePlan             g_wp_out;
-static bool                      g_wp_whole;     /* this drain: spill -> whole-candidate copy */
 static void                     *g_wp_active;    /* wp-cold current baseline node (set_active hint) */
 
 static void sf_track_arena_init(size_t total_pages)
@@ -99,20 +97,16 @@ static void sf_track_arena_init(size_t total_pages)
     g_asrc = (uint64_t *)((uint8_t *)g_arena + off_src);
     g_aout = (uint32_t *)((uint8_t *)g_arena + off_out);
 
-    /* Aging defaults match the old flat_store: evict a candidate clean for >64
-     * rounds, <=1024 evictions/round (WP refault-storm guard). SF_EVICT_AFTER=0
-     * turns eviction off. ponytail: SF_HARVEST_EVERY skip-rounds dropped in Stage
-     * A — the kernel sptep cache already makes the per-round candidate scan a
-     * deref, so skipping it to copy the union instead is a net loss; re-add a
-     * kernel skip-harvest flag if a future workload shows otherwise. */
+    /* Aging: evict a candidate clean for >64 rounds; SF_EVICT_AFTER=0 turns
+     * eviction off. The per-round eviction cap (old SF_EVICT_PER_ROUND) is
+     * retired — evict_limit=0 lets the kernel use its cap default. ponytail:
+     * SF_HARVEST_EVERY skip-rounds dropped in Stage A — the kernel sptep cache
+     * already makes the per-round candidate scan a deref, so skipping it to
+     * copy the union instead is a net loss; re-add a kernel skip-harvest flag
+     * if a future workload shows otherwise. */
     {
         const char *ea = getenv("SF_EVICT_AFTER");
-        const char *ep = getenv("SF_EVICT_PER_ROUND");
         g_aging = (ea && *ea) ? strtoul(ea, NULL, 10) : 64;
-        g_evict_per_round = (ep && *ep) ? strtoul(ep, NULL, 10) : 1024;
-        if (!g_evict_per_round) {
-            g_evict_per_round = 1024;
-        }
     }
     g_round = 0;
     g_last_spill = 0;
@@ -124,14 +118,14 @@ static void sf_track_arena_init(size_t total_pages)
  * The kernel probes every old candidate's D-bit, appends this round's new WP-
  * faulted pages, ages+compacts, and hands back out_idx (old scattered dirty) +
  * the [new_start,new_count) segment. sf_wpcold_plan() then builds the restore
- * plan straight from the arena. A zap-spill degrades to a whole-candidate copy
- * (blind superset — always correct). */
+ * plan straight from the arena. Every failure here is fail-loud: an incomplete
+ * dirty set rolled back = silent stale, worse than a crash. */
 static void sf_track_drain_hybrid(void)
 {
     g_round++;
     g_ahdr->round = g_round;
     g_ahdr->aging = g_aging;
-    g_ahdr->evict_limit = (uint32_t)g_evict_per_round;
+    g_ahdr->evict_limit = 0;   /* kernel default: cap (no per-round limit) */
     g_ahdr->flags = 0;
     /* diagnostics: bit0 (SF_HARVEST_NOFLUSH=1) skip the post-clear TLB flush,
      * INCORRECT for real runs; bit1 (SF_HARVEST_PREWARM=1) kernel read-sweeps
@@ -140,8 +134,11 @@ static void sf_track_drain_hybrid(void)
                   (getenv("SF_HARVEST_PREWARM") ? 2 : 0);
 
     if (sf_kvm_harvest_list() < 0) {
-        g_wp_whole = true;   /* ioctl failed: whole-candidate copy (safe superset) */
-        return;
+        /* Doorbell failed: this round's hook-appended new pages sit in the
+         * kernel-side tail and were never compacted into n_cand, so NO
+         * userspace copy (not even the whole candidate set) covers them. */
+        error_report("sf: wp-cold harvest doorbell failed — dirty set unknowable");
+        abort();
     }
 
     if (g_ahdr->flags & KVM_SF_ARENA_FLAG_ENTFULL) {
@@ -154,19 +151,29 @@ static void sf_track_drain_hybrid(void)
                      "bounded-arena overflow handling not implemented", g_acap);
         abort();
     }
-    /* A zap lost a D-bit (spill bumped) → conservatively copy the whole candidate
-     * set this round (out_idx may under-report). */
-    g_wp_whole = (g_ahdr->spill != g_last_spill);
-    g_last_spill = g_ahdr->spill;
+    if (g_ahdr->spill != g_last_spill) {
+        /* A zap ate a dirty leaf's D-bit → out_idx under-reports and the page
+         * is unidentifiable. Fail loud (the old whole-candidate-copy fallback
+         * was never covered by any e2e test — human call 2026-07-17). Unlike
+         * ENTFULL this IS reachable: host compaction/migration can zap guest
+         * RAM even under mlock (mlock stops reclaim, not migration). If long
+         * runs ever hit this, pin harder: SF_MLOCK=1 + THP off +
+         * vm.compact_unevictable_allowed=0. */
+        error_report("sf: wp-cold zap-spill (%llu -> %llu) — a dirty page left "
+                     "tracking; dirty set incomplete",
+                     (unsigned long long)g_last_spill,
+                     (unsigned long long)g_ahdr->spill);
+        abort();
+    }
 
     if (getenv("SF_HYBRID_DBG")) {
         fprintf(stderr, "sf-hybrid: round=%zu n_cand=%llu out_n=%llu new_start=%llu "
-                "new_count=%llu tail=%llu whole=%d spill=%llu host_marks=%llu flags=%u\n",
+                "new_count=%llu tail=%llu spill=%llu host_marks=%llu flags=%u\n",
                 g_round,
                 (unsigned long long)g_ahdr->n_cand, (unsigned long long)g_ahdr->out_n,
                 (unsigned long long)g_ahdr->new_start,
                 (unsigned long long)g_ahdr->new_count,
-                (unsigned long long)g_ahdr->tail, g_wp_whole,
+                (unsigned long long)g_ahdr->tail,
                 (unsigned long long)g_ahdr->spill,
                 (unsigned long long)g_ahdr->host_marks, g_ahdr->flags);
     }
@@ -183,8 +190,7 @@ static inline uint64_t sf_wp_resolve(void *target, uint64_t va)
  * src[] is resolved lazily — all of it when @target changes (cross restore), else
  * just this round's new segment (the persistent src cache the kernel carried over
  * compaction stays valid for a stable target). out_idx = old scattered dirty; the
- * [new_start,new_count) segment = this round's new pages. A spill round copies the
- * whole candidate set instead (out_idx may under-report). */
+ * [new_start,new_count) segment = this round's new pages. */
 static const SfRestorePlan *sf_wpcold_plan(void *target)
 {
     uint64_t n_cand = g_ahdr->n_cand, out_n = g_ahdr->out_n;
@@ -202,46 +208,32 @@ static const SfRestorePlan *sf_wpcold_plan(void *target)
         }
     }
 
-    need = g_wp_whole ? n_cand : (out_n + new_count);
+    need = out_n + new_count;
     if (g_wp_plan_cap < need) {
         g_wp_plan_cap = need ? need : 1;
         g_wp_plan = g_renew(SfPlanPage, g_wp_plan, g_wp_plan_cap);
     }
 
-    if (g_wp_whole) {
-        for (uint64_t i = 0; i < n_cand; i++) {
-            void *dst = (void *)(uintptr_t)g_ava[i];
-            if (g_inject_drop && dst == g_inject_drop) {
-                continue;   /* selftest teeth: keep the dropped page out */
-            }
-            g_wp_plan[k].dst = dst;
-            g_wp_plan[k].src = (uint8_t *)(uintptr_t)g_asrc[i];
-            k++;
+    for (uint64_t j = 0; j < out_n; j++) {
+        uint32_t i = g_aout[j];
+        void *dst = (void *)(uintptr_t)g_ava[i];
+        if (g_inject_drop && dst == g_inject_drop) {
+            continue;   /* selftest teeth: keep the dropped page out */
         }
-        /* whole: pages may be write-same → unsure, memcmp-confirmed on save. */
-        g_wp_out.unsure_n = k;
-    } else {
-        for (uint64_t j = 0; j < out_n; j++) {
-            uint32_t i = g_aout[j];
-            void *dst = (void *)(uintptr_t)g_ava[i];
-            if (g_inject_drop && dst == g_inject_drop) {
-                continue;
-            }
-            g_wp_plan[k].dst = dst;
-            g_wp_plan[k].src = (uint8_t *)(uintptr_t)g_asrc[i];
-            k++;
-        }
-        for (uint64_t i = new_start; i < new_start + new_count; i++) {
-            void *dst = (void *)(uintptr_t)g_ava[i];
-            if (g_inject_drop && dst == g_inject_drop) {
-                continue;
-            }
-            g_wp_plan[k].dst = dst;
-            g_wp_plan[k].src = (uint8_t *)(uintptr_t)g_asrc[i];
-            k++;
-        }
-        g_wp_out.unsure_n = 0;   /* every entry is a definite this-round write (D-bit) */
+        g_wp_plan[k].dst = dst;
+        g_wp_plan[k].src = (uint8_t *)(uintptr_t)g_asrc[i];
+        k++;
     }
+    for (uint64_t i = new_start; i < new_start + new_count; i++) {
+        void *dst = (void *)(uintptr_t)g_ava[i];
+        if (g_inject_drop && dst == g_inject_drop) {
+            continue;
+        }
+        g_wp_plan[k].dst = dst;
+        g_wp_plan[k].src = (uint8_t *)(uintptr_t)g_asrc[i];
+        k++;
+    }
+    g_wp_out.unsure_n = 0;   /* every entry is a definite this-round write (D-bit) */
     g_wp_out.pages = g_wp_plan;
     g_wp_out.n = k;
     return &g_wp_out;
@@ -253,13 +245,18 @@ static const SfRestorePlan *sf_wpcold_plan(void *target)
  * switches (snapshot create / cross restore), not every steady round. */
 static void sf_wpcold_baseline_reset(void)
 {
-    (void)sf_kvm_reprotect_all();
+    if (sf_kvm_reprotect_all() < 0) {
+        /* Failure leaves the kernel hooks DISARMED (bmap NULL): every page
+         * faults back in untracked, the arena stays empty, and each round
+         * rolls back an empty set = systematic silent stale. */
+        error_report("sf: wp-cold REPROTECT_ALL failed — hooks disarmed");
+        abort();
+    }
     g_ahdr->n_cand = 0;
     g_ahdr->new_start = 0;
     g_ahdr->new_count = 0;
     g_ahdr->out_n = 0;
     g_wp_target = NULL;   /* candidate set cleared → src cache invalid */
-    g_wp_whole = false;
 }
 
 void sf_track_inject_drop(void *host)
@@ -291,7 +288,7 @@ SfTrackMode sf_track_mode(void)
 }
 
 void sf_track_begin(const SfBlockReg *blocks, size_t n_blocks,
-                    SfResolveFn resolve, void *user, SfRestoreStore *store)
+                    SfResolveFn resolve, void *user, FlatStore *store)
 {
     SfTrackMode mode = sf_track_mode();
     bool dbit = sf_track_dbit(mode);
@@ -322,7 +319,10 @@ void sf_track_begin(const SfBlockReg *blocks, size_t n_blocks,
              * drop anything appended between arena registration and now
              * (n_cand=0). sf_track_set_active(active) then REPROTECT_ALLs,
              * which arms the hooks and defines t=0 for the candidate set. */
-            (void)sf_kvm_harvest_list();
+            if (sf_kvm_harvest_list() < 0) {
+                error_report("sf: wp-cold baseline doorbell failed");
+                abort();
+            }
             g_ahdr->n_cand = 0;
             g_last_spill = g_ahdr->spill;
         } else {
@@ -349,7 +349,8 @@ void sf_track_begin(const SfBlockReg *blocks, size_t n_blocks,
         sf_kvm_dirty_clean_slate();
     }
 
-    if (g_hostbuf_cap < cap) {
+    /* wp-cold never drains through the host batch (arena doorbell only). */
+    if (mode != SF_WP_COLD && g_hostbuf_cap < cap) {
         g_hostbuf_cap = cap;
         g_hostbuf = g_renew(void *, g_hostbuf, g_hostbuf_cap);
     }
@@ -364,7 +365,7 @@ void sf_track_begin(const SfBlockReg *blocks, size_t n_blocks,
 
 void sf_track_end(void)
 {
-    /* Detach only; the snap layer owns the store's lifetime (frees via ops->free). */
+    /* Detach only; the snap layer owns the store's lifetime (sf_flat_free). */
     g_store = NULL;
     g_resolve = NULL;
     if (g_armed) {
@@ -406,7 +407,7 @@ void sf_track_drain(void)
         }
         n = w;
     }
-    g_store->ops->note_batch(g_store, g_hostbuf, n);
+    sf_flat_note_batch(g_store, g_hostbuf, n);
 }
 
 const SfRestorePlan *sf_track_plan(void *target)
@@ -414,7 +415,7 @@ const SfRestorePlan *sf_track_plan(void *target)
     if (sf_track_mode() == SF_WP_COLD) {
         return sf_wpcold_plan(target);
     }
-    return g_store ? g_store->ops->plan(g_store, target) : NULL;
+    return g_store ? sf_flat_plan(g_store, target) : NULL;
 }
 
 size_t sf_track_after_restore(void *target)
@@ -422,16 +423,13 @@ size_t sf_track_after_restore(void *target)
     if (sf_track_mode() == SF_WP_COLD) {
         return 0;   /* kernel owns the candidate set; nothing to reset in-place */
     }
-    if (g_store) {
-        return g_store->ops->after_restore(g_store, target);
-    }
-    return 0;
+    return g_store ? sf_flat_after_restore(g_store, target) : 0;
 }
 
 void sf_track_after_drain(void)
 {
     if (g_store) {
-        g_store->ops->after_drain(g_store);
+        sf_flat_after_drain(g_store);
     }
 }
 
@@ -452,7 +450,7 @@ void sf_track_set_active(void *node)
         return;
     }
     if (g_store) {
-        g_store->ops->set_active(g_store, node);
+        sf_flat_set_active(g_store, node);
     }
 }
 
@@ -468,7 +466,7 @@ void sf_track_invalidate(void *target)
         return;
     }
     if (g_store) {
-        g_store->ops->invalidate(g_store, target);
+        sf_flat_invalidate(g_store, target);
     }
 }
 

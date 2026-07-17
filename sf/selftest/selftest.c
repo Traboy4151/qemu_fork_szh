@@ -140,26 +140,25 @@ static void sf_selftest_track(Monitor *mon, bool *all_ok)
     char buf[160];
     bool ok, full = true, rebase = true, possplit = true;
 
-    SfRestoreStore *st = sf_flat_store_new(&blk, 1, sf_tst_resolve, &c, SF_WP_ALL_EVERY_N);
-    const SfRestoreStoreOps *o = st->ops;
+    FlatStore *st = sf_flat_store_new(&blk, 1, sf_tst_resolve, &c, SF_WP_ALL_EVERY_N);
 
     void *b1[] = { region + 0*psize, region + 1*psize, region + 0*psize };  /* p0 dup */
-    o->note_batch(st, b1, 3);
-    const SfRestorePlan *p = o->plan(st, tgt);
+    sf_flat_note_batch(st, b1, 3);
+    const SfRestorePlan *p = sf_flat_plan(st, tgt);
     ok = (p->n == 2) && (c.calls == 2) &&
          p->pages[0].dst == region && p->pages[0].src == shadow &&
          p->pages[1].dst == region + psize && p->pages[1].src == shadow + psize;
 
     void *b2[] = { region + 2*psize, region + 1*psize };   /* p2 new, p1 dup */
-    o->note_batch(st, b2, 2);
-    p = o->plan(st, tgt);
+    sf_flat_note_batch(st, b2, 2);
+    p = sf_flat_plan(st, tgt);
     ok = ok && (p->n == 3) && (c.calls == 3) &&            /* only +1 resolve (incremental) */
          p->pages[2].dst == region + 2*psize;
 
-    o->after_restore(st, tgt);      /* BLIND: keep plan, no re-resolve */
-    p = o->plan(st, tgt);
+    sf_flat_after_restore(st, tgt);      /* BLIND: keep plan, no re-resolve */
+    p = sf_flat_plan(st, tgt);
     ok = ok && (p->n == 3) && (c.calls == 3);
-    o->free(st);
+    sf_flat_free(st);
 
     if (!kvm_enabled()) {           /* set_active/after_restore reach sf_kvm_reset_ring */
         /* Re-baseline tooth: switching the active baseline reprotects + clears the
@@ -167,44 +166,41 @@ static void sf_selftest_track(Monitor *mon, bool *all_ok)
          * into the new generation. Without a switch, BLIND keeps (tested above). */
         struct sf_tst_rctx c3 = { region, shadow, 0 };
         st = sf_flat_store_new(&blk, 1, sf_tst_resolve, &c3, SF_WP_ALL_EVERY_N);
-        o = st->ops;
-        o->set_active(st, tgt);
-        o->note_batch(st, b1, 3);
-        bool base2 = (o->plan(st, tgt)->n == 2);
-        o->set_active(st, tgt2);    /* switch baseline → reset + clear */
-        bool base0 = (o->plan(st, tgt)->n == 0);
+        sf_flat_set_active(st, tgt);
+        sf_flat_note_batch(st, b1, 3);
+        bool base2 = (sf_flat_plan(st, tgt)->n == 2);
+        sf_flat_set_active(st, tgt2);    /* switch baseline → reset + clear */
+        bool base0 = (sf_flat_plan(st, tgt)->n == 0);
         rebase = base2 && base0;
-        o->free(st);
+        sf_flat_free(st);
 
         /* pos-split tooth: a fresh generation is all net increment (unsure_n==0);
          * after an in-place restore the kept set is carried (unsure prefix), the
          * next drain's pages are net increment. build_diff memcmps only [0,unsure_n). */
         struct sf_tst_rctx c4 = { region, shadow, 0 };
         st = sf_flat_store_new(&blk, 1, sf_tst_resolve, &c4, SF_WP_ALL_EVERY_N);
-        o = st->ops;
-        o->set_active(st, tgt);
-        o->note_batch(st, b1, 3);                       /* 2 distinct, fresh gen */
-        const SfRestorePlan *pp = o->plan(st, tgt);
+        sf_flat_set_active(st, tgt);
+        sf_flat_note_batch(st, b1, 3);                       /* 2 distinct, fresh gen */
+        const SfRestorePlan *pp = sf_flat_plan(st, tgt);
         bool fresh = (pp->n == 2) && (pp->unsure_n == 0);
-        o->after_restore(st, tgt);                      /* in-place BLIND keep → pos=2 */
-        o->note_batch(st, b2, 2);                       /* p2 new (p1 dup) */
-        pp = o->plan(st, tgt);
+        sf_flat_after_restore(st, tgt);                      /* in-place BLIND keep → pos=2 */
+        sf_flat_note_batch(st, b2, 2);                       /* p2 new (p1 dup) */
+        pp = sf_flat_plan(st, tgt);
         bool carried = (pp->n == 3) && (pp->unsure_n == 2);
         possplit = fresh && carried;
-        o->free(st);
+        sf_flat_free(st);
 
         /* FULL in-place after_restore clears; active must be set so it counts as
          * in-place (a cross target is a no-op, deferred to set_active). */
         struct sf_tst_rctx c2 = { region, shadow, 0 };
         st = sf_flat_store_new(&blk, 1, sf_tst_resolve, &c2, SF_WP_ALL);
-        o = st->ops;
-        o->set_active(st, tgt);
-        o->note_batch(st, b1, 3);
-        bool full1 = (o->plan(st, tgt)->n == 2);
-        o->after_restore(st, tgt);  /* FULL in-place: reset + clear */
-        bool full0 = (o->plan(st, tgt)->n == 0);
+        sf_flat_set_active(st, tgt);
+        sf_flat_note_batch(st, b1, 3);
+        bool full1 = (sf_flat_plan(st, tgt)->n == 2);
+        sf_flat_after_restore(st, tgt);  /* FULL in-place: reset + clear */
+        bool full0 = (sf_flat_plan(st, tgt)->n == 0);
         full = full1 && full0;
-        o->free(st);
+        sf_flat_free(st);
 
         /* C1 reset_every_n tooth: SF_RESET_EVERY_N=2 under BLIND keeps once then
          * clears on the 2nd in-place after_restore (≡ periodic FULL). */
@@ -213,18 +209,17 @@ static void sf_selftest_track(Monitor *mon, bool *all_ok)
             g_setenv("SF_RESET_EVERY_N", "2", 1);
             st = sf_flat_store_new(&blk, 1, sf_tst_resolve, &c5, SF_WP_ALL_EVERY_N);
             g_unsetenv("SF_RESET_EVERY_N");
-            o = st->ops;
-            o->set_active(st, tgt);
-            o->note_batch(st, b1, 3);
-            o->after_restore(st, tgt);   /* 1st: keep, n still 2 */
-            bool keep1 = (o->plan(st, tgt)->n == 2);
-            o->after_restore(st, tgt);   /* 2nd: reset+clear, n→0 */
-            bool cleared = (o->plan(st, tgt)->n == 0);
+            sf_flat_set_active(st, tgt);
+            sf_flat_note_batch(st, b1, 3);
+            sf_flat_after_restore(st, tgt);   /* 1st: keep, n still 2 */
+            bool keep1 = (sf_flat_plan(st, tgt)->n == 2);
+            sf_flat_after_restore(st, tgt);   /* 2nd: reset+clear, n→0 */
+            bool cleared = (sf_flat_plan(st, tgt)->n == 0);
             /* after clear, new notes form a fresh gen */
-            o->note_batch(st, b1, 3);
-            bool fresh2 = (o->plan(st, tgt)->n == 2);
+            sf_flat_note_batch(st, b1, 3);
+            bool fresh2 = (sf_flat_plan(st, tgt)->n == 2);
             full = full && keep1 && cleared && fresh2;
-            o->free(st);
+            sf_flat_free(st);
         }
 
         /* SF_WARMUP_RESET=2: keep once, one-shot clear on 2nd, then pure-blind
@@ -235,18 +230,17 @@ static void sf_selftest_track(Monitor *mon, bool *all_ok)
             g_setenv("SF_WARMUP_RESET", "2", 1);
             st = sf_flat_store_new(&blk, 1, sf_tst_resolve, &c6, SF_WP_ALL_EVERY_N);
             g_unsetenv("SF_WARMUP_RESET");
-            o = st->ops;
-            o->set_active(st, tgt);
-            o->note_batch(st, b1, 3);
-            o->after_restore(st, tgt);   /* 1st: keep */
-            bool wkeep1 = (o->plan(st, tgt)->n == 2);
-            o->after_restore(st, tgt);   /* 2nd: one-shot reset+clear */
-            bool wcleared = (o->plan(st, tgt)->n == 0);
-            o->note_batch(st, b1, 3);
-            o->after_restore(st, tgt);   /* 3rd: pure blind, keep */
-            bool wkeep3 = (o->plan(st, tgt)->n == 2);
+            sf_flat_set_active(st, tgt);
+            sf_flat_note_batch(st, b1, 3);
+            sf_flat_after_restore(st, tgt);   /* 1st: keep */
+            bool wkeep1 = (sf_flat_plan(st, tgt)->n == 2);
+            sf_flat_after_restore(st, tgt);   /* 2nd: one-shot reset+clear */
+            bool wcleared = (sf_flat_plan(st, tgt)->n == 0);
+            sf_flat_note_batch(st, b1, 3);
+            sf_flat_after_restore(st, tgt);   /* 3rd: pure blind, keep */
+            bool wkeep3 = (sf_flat_plan(st, tgt)->n == 2);
             full = full && wkeep1 && wcleared && wkeep3;
-            o->free(st);
+            sf_flat_free(st);
         }
     }
 
