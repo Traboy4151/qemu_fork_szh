@@ -17,6 +17,7 @@
 #include "qemu/thread.h"
 #include "system/kvm.h"
 #include "system/memory.h"
+#include "system/address-spaces.h"
 #include "sf/track/tracker.h"
 
 static SfResolveFn       g_resolve;
@@ -120,6 +121,28 @@ static void sf_track_arena_init(size_t total_pages)
  * the [new_start,new_count) segment. sf_wpcold_plan() then builds the restore
  * plan straight from the arena. Every failure here is fail-loud: an incomplete
  * dirty set rolled back = silent stale, worse than a crash. */
+/* SF_SPILL_TEETH=N (teeth only): right before the Nth doorbell, madvise-zap
+ * every candidate page. In any steady round >=1 candidate is dirty (D set), so
+ * the zap MUST move the spill watermark and the drain MUST abort loudly — a
+ * silent pass here means the zap-spill fail-loud path is broken. Destroys guest
+ * pages (DONTNEED zero-fills), fine: the expected outcome is the abort. */
+static void sf_spill_teeth_maybe(void)
+{
+    static long teeth = -2;   /* -2 = unparsed, -1 = off */
+    if (teeth == -2) {
+        const char *e = getenv("SF_SPILL_TEETH");
+        teeth = (e && *e) ? (long)strtoul(e, NULL, 10) : -1;
+    }
+    if ((long)g_round == teeth) {
+        size_t psize = qemu_real_host_page_size();
+        fprintf(stderr, "sf-teeth: SPILL_TEETH round %zu — zapping %llu candidates\n",
+                g_round, (unsigned long long)g_ahdr->n_cand);
+        for (uint64_t i = 0; i < g_ahdr->n_cand; i++) {
+            (void)madvise((void *)(uintptr_t)g_ava[i], psize, MADV_DONTNEED);
+        }
+    }
+}
+
 static void sf_track_drain_hybrid(void)
 {
     g_round++;
@@ -132,6 +155,8 @@ static void sf_track_drain_hybrid(void)
      * every leaf SPTE (plan 2026-07-16-01 isolation). */
     g_ahdr->pad = (getenv("SF_HARVEST_NOFLUSH") ? 1 : 0) |
                   (getenv("SF_HARVEST_PREWARM") ? 2 : 0);
+
+    sf_spill_teeth_maybe();
 
     if (sf_kvm_harvest_list() < 0) {
         /* Doorbell failed: this round's hook-appended new pages sit in the
@@ -384,11 +409,38 @@ void sf_track_end(void)
     }
 }
 
+/* SF_TRIPWIRE_TEETH=N (teeth only): at the Nth drain, emulate a QEMU-side
+ * (userspace) write to snapshot RAM through the memory API — the path device
+ * models / DMA would take (F13). It must land in invalidate_and_set_dirty and
+ * trip the armed tripwire (default: abort). A silent pass = the userspace-write
+ * guard is not actually armed over the e2e flow. gpa 1MiB = kernel image RAM,
+ * snapshot-semantic, never NO_RESTORE-excluded. */
+static void sf_tripwire_teeth_maybe(void)
+{
+    static long teeth = -2;   /* -2 = unparsed, -1 = off */
+    static size_t drains;
+    if (teeth == -2) {
+        const char *e = getenv("SF_TRIPWIRE_TEETH");
+        teeth = (e && *e) ? (long)strtoul(e, NULL, 10) : -1;
+    }
+    if (teeth < 0) {
+        return;
+    }
+    if ((long)++drains == teeth) {
+        uint64_t junk = 0xabababababababab;
+        fprintf(stderr, "sf-teeth: TRIPWIRE_TEETH drain %zu — host-writing gpa 0x100000\n",
+                drains);
+        (void)address_space_write(&address_space_memory, 0x100000,
+                                  MEMTXATTRS_UNSPECIFIED, &junk, sizeof(junk));
+    }
+}
+
 void sf_track_drain(void)
 {
     size_t n;
     SfTrackMode mode = sf_track_mode();
 
+    sf_tripwire_teeth_maybe();
     if (mode == SF_WP_COLD) {   /* Stage A: store-less arena doorbell */
         sf_track_drain_hybrid();
         return;
