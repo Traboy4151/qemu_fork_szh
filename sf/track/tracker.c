@@ -254,7 +254,18 @@ void sf_track_begin(const SfBlockReg *blocks, size_t n_blocks,
             /* Variant B needs write-protect dirty logging via the memslot bitmap
              * (its "new page" alarm + new-page channel). NO stock ring — a ring
              * would steal mark_page_dirty from the bitmap. Launch QEMU without
-             * dirty-ring-size. */
+             * dirty-ring-size. Fail loud rather than silently harvest an empty
+             * bitmap every round (n_new=0 → restore rolls back nothing → silent
+             * stale guest state; the exact regression run.sh's hardcoded
+             * dirty-ring-size once caused). */
+            if (sf_kvm_dirty_ring_enabled()) {
+                error_report("sf: WP_COLD (SF_DIRTY_DBIT=2) is incompatible with a "
+                             "KVM dirty ring — the ring steals mark_page_dirty from "
+                             "the memslot bitmap wp-cold harvests, silently tracking "
+                             "zero pages. Launch QEMU without dirty-ring-size "
+                             "(-accel kvm, no dirty-ring-size=N).");
+                abort();
+            }
             /* SF_HYBRID_NOLOG=1 (diagnostic, plan 2026-07-16-01): run variant B
              * WITHOUT the memslot bitmap dirty logging — no WP alarm, new pages
              * are silently lost (INCORRECT for real runs). Isolates the "active
