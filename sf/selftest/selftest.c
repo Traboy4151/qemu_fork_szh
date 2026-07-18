@@ -1243,9 +1243,22 @@ static void sf_selftest_ramstore_file(Monitor *mon, bool *all_ok)
         error_free(err);
         goto out;
     }
-    for (uint32_t i = 0; i < n; i++) {
-        w.index[i] = keys[i];
-        memset(w.data + (size_t)i * psize, 0xA0 + i, psize);
+    {
+        uint8_t *tmp = g_malloc(psize);
+
+        for (uint32_t i = 0; i < n; i++) {
+            w.index[i] = keys[i];                  /* staging block (方案Y) */
+            memset(tmp, 0xA0 + i, psize);
+            if (sf_ramstore_pwrite_contig(&w, i, tmp, 1, &err) < 0) {
+                report(mon, all_ok, "F ramstore-file", false,
+                       error_get_pretty(err));
+                error_free(err);
+                g_free(tmp);
+                sf_ramstore_destroy(&w);
+                goto out;
+            }
+        }
+        g_free(tmp);
     }
     if (sf_ramstore_seal(&w, &err) < 0) {
         report(mon, all_ok, "F ramstore-file", false, error_get_pretty(err));

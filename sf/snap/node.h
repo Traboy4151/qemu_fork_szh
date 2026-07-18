@@ -119,6 +119,13 @@ typedef struct SfRamStore {
     void       *map_base;  /* FILE/root contiguous mmap base */
     size_t      map_len;   /* FILE: contiguous mmap length; 0 for ANON */
     char       *path;      /* FILE backing path, for root.ram persist fast path */
+    void       *stage;     /* FILE creator only (方案Y, plan 2026-07-17-03): anon
+                            * hdr+index staging block, pwritten to the file at
+                            * seal. The file itself is mapped PROT_READ+
+                            * MAP_PRIVATE — no shared writable mapping ever
+                            * exists, so writeback of store pages never enters
+                            * mkclean's rmap walk => zero mmu_notifier
+                            * broadcasts into KVM. NULL for open/anon stores. */
 } SfRamStore;
 
 /*
@@ -196,6 +203,15 @@ int   sf_ramstore_lookup(const SfRamStore *s, SfPageKey key);  /* bsearch; -1 if
  * create_file: O_RDWR mmap, writable, caller fills index/data (as for anon).
  * seal: crc32c the payload into hdr, msync, mprotect(PROT_READ) → immutable/shareable.
  * open_file: map an existing sealed file read-only, verifying magic/version/size/crc. */
+/* 方案Y writers (creator-side stores only): data reaches the file via pwrite
+ * from the SOURCE pages — no write mapping. Reads go through the PROT_READ
+ * MAP_PRIVATE view (s->data), valid for pages already written. */
+int   sf_ramstore_pwrite_pages(SfRamStore *s, uint32_t i0,
+                               uint8_t *const *srcs, uint32_t cnt, Error **errp);
+int   sf_ramstore_pwrite_contig(SfRamStore *s, uint32_t i0, const uint8_t *buf,
+                                uint32_t cnt, Error **errp);
+int   sf_rootstore_pwrite(SfRamStore *s, uint64_t off, const void *buf,
+                          uint64_t len, Error **errp);
 int   sf_ramstore_create_file(SfRamStore *s, uint32_t n_pages, const char *path,
                               Error **errp);
 int   sf_ramstore_seal(SfRamStore *s, Error **errp);

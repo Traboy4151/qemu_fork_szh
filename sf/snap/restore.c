@@ -403,10 +403,23 @@ SfSnapNode *sf_snap_ram_root(Error **errp)
         return NULL;
     }
 
-    /* The root backing IS the restore source (sf_resolve's root兜底 reads it). */
+    /* The root backing IS the restore source (sf_resolve's root兜底 reads it).
+     * FILE root (方案Y): pwrite straight from the RAM blocks — no write mapping,
+     * so the full-RAM base build broadcasts zero mmu_notifier invalidates. */
     for (size_t i = 0; i < sf_n_blocks; i++) {
         SfBlockDesc *b = &sf_blocks[i];
-        memcpy(node->ram.data + b->root_off, b->host, b->len);
+
+        if (node->ram.backing == SF_BACKING_FILE) {
+            if (sf_rootstore_pwrite(&node->ram, b->root_off, b->host, b->len,
+                                    &err) < 0) {
+                error_propagate(errp, err);
+                sf_node_destroy(node);
+                sf_blocks_destroy();
+                return NULL;
+            }
+        } else {
+            memcpy(node->ram.data + b->root_off, b->host, b->len);
+        }
     }
 
     if (sf_snap_tracker_arm(node, &err) < 0) {
@@ -545,11 +558,35 @@ SfSnapNode *sf_snap_build_diff(SfSnapNode *parent, SfSnapKind kind, bool activat
         g_free(keys);
         return NULL;
     }
-    for (size_t i = 0; i < nk; i++) {
-        uint8_t *host = sf_key_to_host(keys[i]);
-        node->ram.index[i] = keys[i];
-        if (host) {
-            memcpy(node->ram.data + i * psize, host, psize);
+    if (node->ram.backing == SF_BACKING_FILE) {
+        /* 方案Y: index into the staging block; page payloads pwritev'd in
+         * batches STRAIGHT FROM guest RAM (256 pages/syscall, NULL host = file
+         * zeros) — no write mapping, no per-page write fault, zero notifier. */
+        uint8_t *srcs[256];
+        size_t i = 0;
+
+        while (i < nk) {
+            size_t nb = MIN(nk - i, ARRAY_SIZE(srcs));
+
+            for (size_t j = 0; j < nb; j++) {
+                node->ram.index[i + j] = keys[i + j];
+                srcs[j] = sf_key_to_host(keys[i + j]);
+            }
+            if (sf_ramstore_pwrite_pages(&node->ram, (uint32_t)i, srcs,
+                                         (uint32_t)nb, errp) < 0) {
+                sf_node_destroy(node);
+                g_free(keys);
+                return NULL;
+            }
+            i += nb;
+        }
+    } else {
+        for (size_t i = 0; i < nk; i++) {
+            uint8_t *host = sf_key_to_host(keys[i]);
+            node->ram.index[i] = keys[i];
+            if (host) {
+                memcpy(node->ram.data + i * psize, host, psize);
+            }
         }
     }
     g_free(keys);

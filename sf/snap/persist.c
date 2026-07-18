@@ -365,7 +365,10 @@ static int sf_promote_root_ram(SfSnapNode *root, const char *dir, Error **errp)
 
     ret = sf_rootstore_create_file(&fs, path, errp);
     if (ret == 0) {
-        memcpy(fs.data, root->ram.data, root->ram.map_len);
+        ret = sf_rootstore_pwrite(&fs, 0, root->ram.data, root->ram.map_len,
+                                  errp);   /* 方案Y: no write mapping */
+    }
+    if (ret == 0) {
         ret = sf_rootstore_seal(&fs, errp);
     }
     if (ret == 0) {
@@ -403,13 +406,16 @@ static int sf_promote_node_ram(SfSnapNode *n, const char *dir, Error **errp)
     }
 
     ret = sf_ramstore_create_file(&fs, n->ram.n_pages, path, errp);
-    if (ret == 0) {
-        if (n->ram.n_pages) {
-            memcpy(fs.index, n->ram.index,
-                   (size_t)n->ram.n_pages * sizeof(SfPageKey));
-            memcpy(fs.data, n->ram.data, (size_t)n->ram.n_pages * psize);
+    if (ret == 0 && n->ram.n_pages) {
+        memcpy(fs.index, n->ram.index,
+               (size_t)n->ram.n_pages * sizeof(SfPageKey));   /* staging block */
+        ret = sf_ramstore_pwrite_contig(&fs, 0, n->ram.data, n->ram.n_pages,
+                                        errp);   /* 方案Y: no write mapping */
+        if (ret == 0) {
             sf_promote_copy_bytes += (uint64_t)n->ram.n_pages * psize;
         }
+    }
+    if (ret == 0) {
         ret = sf_ramstore_seal(&fs, errp);
     }
     if (ret == 0) {

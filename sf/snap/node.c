@@ -17,6 +17,57 @@
 #include "system/ramlist.h"
 #include "sf/snap/node.h"
 #include "sf/snap/tripwire.h"   /* disarm on root teardown */
+#if defined(__x86_64__)
+#include <immintrin.h>
+#endif
+
+/*
+ * Store crc over iovecs — stream-identical to iov_crc32c(0, ...), but hardware
+ * SSE4.2 when available (~8 GB/s vs the ~0.4 GB/s byte-table crc32c; a GB-scale
+ * tidb root store costs seconds soft — 人类拍板 2026-07-18:硬件化,open 侧校验
+ * SF_STORE_VERIFY=0 可跳,校验/seal 都打印耗时).
+ */
+#if defined(__x86_64__)
+__attribute__((target("sse4.2")))
+static uint32_t sf_store_crc_sse42(const struct iovec *iov, size_t cnt)
+{
+    uint64_t c = 0;   /* mirror qemu crc32c(0, …): state seeds at 0, final XOR */
+
+    for (size_t i = 0; i < cnt; i++) {
+        const uint8_t *p = iov[i].iov_base;
+        size_t n = iov[i].iov_len;
+
+        for (; n >= 8; p += 8, n -= 8) {
+            uint64_t q;
+            memcpy(&q, p, 8);
+            c = _mm_crc32_u64(c, q);
+        }
+        for (; n; p++, n--) {
+            c = _mm_crc32_u8((uint32_t)c, *p);
+        }
+    }
+    return (uint32_t)c ^ 0xffffffffu;
+}
+#endif
+
+static uint32_t sf_store_crc(const struct iovec *iov, size_t cnt)
+{
+#if defined(__x86_64__)
+    if (__builtin_cpu_supports("sse4.2")) {
+        return sf_store_crc_sse42(iov, cnt);
+    }
+#endif
+    return iov_crc32c(0, iov, cnt);
+}
+
+/* 校验耗时必须可见(人类要求):一行 stderr,带体量与吞吐。 */
+static void sf_store_crc_report(const char *what, const char *path,
+                                uint64_t bytes, int64_t us)
+{
+    fprintf(stderr, "sf-store: %s crc %s: %.0f MB in %.1f ms (%.1f GB/s)\n",
+            what, path ? path : "?", bytes / 1e6, us / 1e3,
+            us ? bytes / 1e3 / us : 0);
+}
 
 SfSnapNode  *sf_active;
 SfBlockDesc *sf_blocks;
@@ -360,10 +411,12 @@ int sf_ramstore_create_anon(SfRamStore *s, uint32_t n_pages)
 void sf_ramstore_destroy(SfRamStore *s)
 {
     if (s->backing == SF_BACKING_FILE) {
-        /* hdr/index/data all point into one contiguous mmap; free it as a whole. */
+        /* open store: hdr/index/data point into the mmap; creator store (方案Y):
+         * hdr/index live in the staging block, data in the read view. */
         if (s->map_base && s->map_len) {
             munmap(s->map_base, s->map_len);
         }
+        g_free(s->stage);
         if (s->fd >= 0) {
             close(s->fd);
         }
@@ -424,7 +477,17 @@ int sf_ramstore_create_file(SfRamStore *s, uint32_t n_pages, const char *path,
         close(fd);
         return -1;
     }
-    base = mmap(NULL, map_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    /*
+     * 方案Y (plan 2026-07-17-03): the file is mapped READ-ONLY + MAP_PRIVATE;
+     * data reaches it via pwrite (sf_ramstore_pwrite_*), hdr+index live in an
+     * anon staging block sealed in with one pwrite. No VM_SHARED mapping ever
+     * exists => writeback mkclean of store pages walks zero shared VMAs =>
+     * zero mmu_notifier broadcasts into KVM (and no per-page write faults on a
+     * fresh mapping). Reads through the private view see pwritten content: we
+     * never write via the mapping, so no CoW ever detaches it from the page
+     * cache. hdr/index for THIS process read from the staging block.
+     */
+    base = mmap(NULL, map_len, PROT_READ, MAP_PRIVATE, fd, 0);
     if (base == MAP_FAILED) {
         error_setg_errno(errp, errno, "sf_ramstore_create_file: mmap");
         close(fd);
@@ -433,7 +496,12 @@ int sf_ramstore_create_file(SfRamStore *s, uint32_t n_pages, const char *path,
     s->fd = fd;
     s->map_len = map_len;
     s->path = g_strdup(path);
-    sf_store_map_ptrs(s, base, n_pages);
+    s->map_base = base;
+    s->stage = g_malloc0(sf_store_data_off(n_pages));
+    s->hdr = (SfStoreHdr *)s->stage;
+    s->index = n_pages ? (SfPageKey *)((uint8_t *)s->stage + sf_store_index_off())
+                       : NULL;
+    s->data = n_pages ? (uint8_t *)base + sf_store_data_off(n_pages) : NULL;
     s->hdr->magic = SF_STORE_MAGIC;
     s->hdr->version = SF_STORE_VERSION;
     s->hdr->n_pages = n_pages;
@@ -442,22 +510,128 @@ int sf_ramstore_create_file(SfRamStore *s, uint32_t n_pages, const char *path,
     return 0;
 }
 
-int sf_ramstore_seal(SfRamStore *s, Error **errp)
+/* One raw pwrite loop under all three writers (short writes + >2G chunking). */
+static int sf_store_pwrite_raw(int fd, uint64_t off, const void *buf, uint64_t len,
+                               const char *who, Error **errp)
 {
-    uint8_t *base = (uint8_t *)s->hdr;
-    size_t off = sizeof(SfStoreHdr);   /* crc covers everything after the hdr */
+    const uint8_t *p = buf;
 
-    if (s->backing != SF_BACKING_FILE || !base) {
-        error_setg(errp, "sf_ramstore_seal: not a file-backed store");
-        return -EINVAL;
+    while (len) {
+        size_t chunk = MIN(len, (uint64_t)1 << 30);
+        ssize_t w = pwrite(fd, p, chunk, (off_t)off);
+
+        if (w < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            error_setg_errno(errp, errno, "%s: pwrite", who);
+            return -1;
+        }
+        p += w; off += w; len -= w;
     }
-    s->hdr->crc32c = crc32c(0, base + off, s->map_len - off);
-    if (msync(base, s->map_len, MS_SYNC) < 0) {
-        error_setg_errno(errp, errno, "sf_ramstore_seal: msync");
+    return 0;
+}
+
+int sf_ramstore_pwrite_pages(SfRamStore *s, uint32_t i0, uint8_t *const *srcs,
+                             uint32_t cnt, Error **errp)
+{
+    static uint8_t *zeros;
+    size_t psize = qemu_real_host_page_size();
+    uint64_t off = sf_store_data_off(s->n_pages) + (uint64_t)i0 * psize;
+    struct iovec iov[256];
+    uint32_t k = 0;
+
+    if (!s->stage) {
+        error_setg(errp, "sf_ramstore_pwrite_pages: not a creator file store");
         return -1;
     }
-    if (mprotect(base, s->map_len, PROT_READ) < 0) {
-        error_setg_errno(errp, errno, "sf_ramstore_seal: mprotect RO");
+    if (!zeros) {
+        zeros = g_malloc0(psize);   /* NULL src = key without RAM host: file zeros */
+    }
+    while (k < cnt) {
+        uint32_t nb = MIN(cnt - k, (uint32_t)ARRAY_SIZE(iov));
+
+        for (uint32_t j = 0; j < nb; j++) {
+            iov[j].iov_base = srcs[k + j] ? srcs[k + j] : zeros;
+            iov[j].iov_len = psize;
+        }
+        for (uint32_t done = 0; done < nb; ) {
+            ssize_t w = pwritev(s->fd, iov + done, nb - done, (off_t)off);
+
+            if (w < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                error_setg_errno(errp, errno, "sf_ramstore_pwrite_pages: pwritev");
+                return -1;
+            }
+            /* Whole-page multiples only (page-sized iovecs; short writes land on
+             * page boundaries for regular files — anything else is fail-loud). */
+            if ((size_t)w % psize) {
+                error_setg(errp, "sf_ramstore_pwrite_pages: torn pwritev (%zd)", w);
+                return -1;
+            }
+            done += (uint32_t)((size_t)w / psize);
+            off += (uint64_t)w;
+        }
+        k += nb;
+    }
+    return 0;
+}
+
+int sf_ramstore_pwrite_contig(SfRamStore *s, uint32_t i0, const uint8_t *buf,
+                              uint32_t cnt, Error **errp)
+{
+    size_t psize = qemu_real_host_page_size();
+
+    if (!s->stage) {
+        error_setg(errp, "sf_ramstore_pwrite_contig: not a creator file store");
+        return -1;
+    }
+    return sf_store_pwrite_raw(s->fd,
+                               sf_store_data_off(s->n_pages) + (uint64_t)i0 * psize,
+                               buf, (uint64_t)cnt * psize,
+                               "sf_ramstore_pwrite_contig", errp);
+}
+
+int sf_rootstore_pwrite(SfRamStore *s, uint64_t off, const void *buf,
+                        uint64_t len, Error **errp)
+{
+    if (s->backing != SF_BACKING_FILE || s->fd < 0) {
+        error_setg(errp, "sf_rootstore_pwrite: not a file-backed root store");
+        return -1;
+    }
+    return sf_store_pwrite_raw(s->fd, off, buf, len, "sf_rootstore_pwrite", errp);
+}
+
+int sf_ramstore_seal(SfRamStore *s, Error **errp)
+{
+    size_t off = sizeof(SfStoreHdr);   /* crc covers everything after the hdr */
+    size_t data_off = sf_store_data_off(s->n_pages);
+
+    if (s->backing != SF_BACKING_FILE || !s->stage) {
+        error_setg(errp, "sf_ramstore_seal: not a creator file store");
+        return -EINVAL;
+    }
+    /* crc streams staging (index+pad, zeros match the never-written file pad)
+     * then the data region via the read view (pages hot from our own pwrites);
+     * byte-identical to the old contiguous [off, map_len) pass. One iov stream,
+     * NOT two chained crc32c() calls — crc32c() final-XORs its return, so a
+     * naive chain corrupts the stream (caught by selftest F). */
+    struct iovec iov[2] = {
+        { .iov_base = (uint8_t *)s->stage + off, .iov_len = data_off - off },
+        { .iov_base = s->data,                   .iov_len = s->map_len - data_off },
+    };
+    int64_t t0 = g_get_monotonic_time();
+    s->hdr->crc32c = sf_store_crc(iov, s->n_pages ? 2 : 1);
+    sf_store_crc_report("seal", s->path, s->map_len - off,
+                        g_get_monotonic_time() - t0);
+    if (sf_store_pwrite_raw(s->fd, 0, s->stage, data_off,
+                            "sf_ramstore_seal", errp) < 0) {
+        return -1;
+    }
+    if (fdatasync(s->fd) < 0) {   /* durability: was msync on the shared map */
+        error_setg_errno(errp, errno, "sf_ramstore_seal: fdatasync");
         return -1;
     }
     return 0;
@@ -487,8 +661,8 @@ int sf_ramstore_open_file(SfRamStore *s, const char *path, Error **errp)
         close(fd);
         return -1;
     }
-    base = mmap(NULL, st.st_size, PROT_READ, MAP_SHARED, fd, 0);
-    if (base == MAP_FAILED) {
+    base = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (base == MAP_FAILED) {   /* private: mkclean skips non-shared VMAs (方案Y) */
         error_setg_errno(errp, errno, "sf_ramstore_open_file: mmap");
         close(fd);
         return -1;
@@ -504,13 +678,23 @@ int sf_ramstore_open_file(SfRamStore *s, const char *path, Error **errp)
         close(fd);
         return -1;
     }
-    crc = crc32c(0, (uint8_t *)base + off, want - off);
-    if (crc != hdr->crc32c) {
-        error_setg(errp, "sf_ramstore_open_file: crc mismatch (%08x vs %08x)",
-                   crc, hdr->crc32c);
-        munmap(base, st.st_size);
-        close(fd);
-        return -1;
+    /* SF_STORE_VERIFY=0 跳过 crc 校验(magic/version/size 检查保留)——测试期默认
+     * 全验;跳过档给延迟敏感的量产跑(人类拍板 2026-07-18)。 */
+    const char *v = getenv("SF_STORE_VERIFY");
+    if (!v || strcmp(v, "0") != 0) {
+        struct iovec iov = { .iov_base = (uint8_t *)base + off,
+                             .iov_len = want - off };
+        int64_t t0 = g_get_monotonic_time();
+        crc = sf_store_crc(&iov, 1);
+        sf_store_crc_report("verify", path, want - off,
+                            g_get_monotonic_time() - t0);
+        if (crc != hdr->crc32c) {
+            error_setg(errp, "sf_ramstore_open_file: crc mismatch (%08x vs %08x)",
+                       crc, hdr->crc32c);
+            munmap(base, st.st_size);
+            close(fd);
+            return -1;
+        }
     }
     s->fd = fd;
     s->map_len = want;
@@ -553,7 +737,9 @@ int sf_rootstore_create_file(SfRamStore *s, const char *path, Error **errp)
         close(fd);
         return -1;
     }
-    base = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    /* 方案Y: read-only private view; writes go via sf_rootstore_pwrite (no
+     * shared writable mapping => zero mkclean/mmu_notifier broadcasts). */
+    base = mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd, 0);
     if (base == MAP_FAILED) {
         error_setg_errno(errp, errno, "sf_rootstore_create_file: mmap");
         close(fd);
@@ -587,8 +773,8 @@ int sf_rootstore_open_file(SfRamStore *s, const char *path, Error **errp)
         close(fd);
         return -1;
     }
-    base = mmap(NULL, len, PROT_READ, MAP_SHARED, fd, 0);
-    if (base == MAP_FAILED) {
+    base = mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (base == MAP_FAILED) {   /* private: mkclean skips non-shared VMAs (方案Y) */
         error_setg_errno(errp, errno, "sf_rootstore_open_file: mmap");
         close(fd);
         return -1;
@@ -607,12 +793,8 @@ int sf_rootstore_seal(SfRamStore *s, Error **errp)
         error_setg(errp, "sf_rootstore_seal: not a file-backed root store");
         return -EINVAL;
     }
-    if (msync(s->map_base, s->map_len, MS_SYNC) < 0) {
-        error_setg_errno(errp, errno, "sf_rootstore_seal: msync");
-        return -1;
-    }
-    if (mprotect(s->map_base, s->map_len, PROT_READ) < 0) {
-        error_setg_errno(errp, errno, "sf_rootstore_seal: mprotect RO");
+    if (s->fd < 0 || fdatasync(s->fd) < 0) {   /* 方案Y: was msync on shared map */
+        error_setg_errno(errp, errno, "sf_rootstore_seal: fdatasync");
         return -1;
     }
     return 0;
