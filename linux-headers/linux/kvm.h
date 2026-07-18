@@ -609,14 +609,16 @@ struct kvm_sf_arena_hdr {
 	__u64 new_count;	/* out: number of new pages appended this round */
 	__u64 out_n;		/* out: dirty-old-candidate count in out_idx[] */
 	__u64 tail;		/* out: n_cand + new_count before compaction (debug) */
-	__u64 spill;		/* out: kvm->sf_spill snapshot */
+	__u64 spill;		/* out: kvm->sf_spill snapshot (diagnostic since SFA5:
+				 * lost writes re-enter via the round-bitmap channel,
+				 * no longer an abort trigger) */
 	__u64 host_marks;	/* out: host-write sink first-seen walks this round (diag/teeth) */
 	__u64 ignore_gfn;	/* in: single gfn excluded from tracking (~0 = none) —
 				 * the no_restore param page (see uapi comment) */
 	__u32 flags;		/* out sticky: bit0 va[] full, bit1 out_idx[] full */
 	__u32 pad;		/* in: diag bits (bit0 skip-flush, bit1 prewarm) */
 };
-#define KVM_SF_ARENA_MAGIC	0x53464134u	/* 'SFA4': +ignore_gfn */
+#define KVM_SF_ARENA_MAGIC	0x53464135u	/* 'SFA5': leafless candidates + dual-channel harvest */
 #define KVM_SF_ARENA_FLAG_ENTFULL 0x1u
 #define KVM_SF_ARENA_FLAG_OUTFULL 0x2u
 

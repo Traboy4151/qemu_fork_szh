@@ -49,7 +49,6 @@ static uint64_t                 *g_ava;          /* arena va[]  (candidate host 
 static uint64_t                 *g_asrc;         /* arena src[] (golden ptrs; we fill) */
 static uint32_t                 *g_aout;         /* arena out_idx[] (dirty old candidates) */
 static size_t                    g_acap;         /* va/src/out capacity = total guest pages */
-static uint64_t                  g_last_spill;   /* zap-spill counter watermark */
 static size_t                    g_round;
 static size_t                    g_aging;        /* SF_EVICT_AFTER (rounds); 0 = off */
 
@@ -118,7 +117,6 @@ static void sf_track_arena_init(size_t total_pages)
         g_aging = (ea && *ea) ? strtoul(ea, NULL, 10) : 64;
     }
     g_round = 0;
-    g_last_spill = 0;
     g_wp_target = NULL;
 }
 
@@ -129,11 +127,23 @@ static void sf_track_arena_init(size_t total_pages)
  * the [new_start,new_count) segment. sf_wpcold_plan() then builds the restore
  * plan straight from the arena. Every failure here is fail-loud: an incomplete
  * dirty set rolled back = silent stale, worse than a crash. */
-/* SF_SPILL_TEETH=N (teeth only): right before the Nth doorbell, madvise-zap
- * every candidate page. In any steady round >=1 candidate is dirty (D set), so
- * the zap MUST move the spill watermark and the drain MUST abort loudly — a
- * silent pass here means the zap-spill fail-loud path is broken. Destroys guest
- * pages (DONTNEED zero-fills), fine: the expected outcome is the abort. */
+/* SF_SPILL_TEETH=N (teeth only): right before the Nth doorbell, zap every
+ * candidate's NPT leaf with an mprotect flip (RO -> RW back) — the mmu_notifier
+ * invalidate fires and KVM drops the leaves, but the page CONTENT survives,
+ * exactly like the real host-side zap sources (reclaim swap-out, file-page
+ * drop, migration, writeback mkclean all preserve the bytes). The pre-SFA5
+ * tooth used MADV_DONTNEED, which zero-fills — fine when the expected outcome
+ * was an abort, but a content-destroying "zap" models no real threat and would
+ * corrupt clean candidates now that the run continues. SFA5 expectation (plan
+ * 2026-07-19-01): the kernel zap hook re-records every lost dirty D-bit in the
+ * round bitmap, the harvest reports those (now leafless) candidates DIRTY, the
+ * restore repairs them from cached src, and the run ends GREEN fp-consistent —
+ * the gate asserts the tooth line + GREEN, not an abort.
+ * SF_MLOCK=1 arm: first assert mlock's documented madvise-class protection on
+ * ONE candidate page (MADV_DONTNEED must be rejected; probing all pages would
+ * destroy content if the assertion ever failed silently). mprotect-class zaps
+ * are NOT blocked by mlock, so the flip below exercises the record path in
+ * that arm too. */
 static void sf_spill_teeth_maybe(void)
 {
     static long teeth = -2;   /* -2 = unparsed, -1 = off */
@@ -141,31 +151,30 @@ static void sf_spill_teeth_maybe(void)
         const char *e = getenv("SF_SPILL_TEETH");
         teeth = (e && *e) ? (long)strtoul(e, NULL, 10) : -1;
     }
-    if ((long)g_round == teeth) {
+    if ((long)g_round == teeth && g_ahdr->n_cand) {
         size_t psize = qemu_real_host_page_size();
-        uint64_t blocked = 0;
-        fprintf(stderr, "sf-teeth: SPILL_TEETH round %zu — zapping %llu candidates\n",
-                g_round, (unsigned long long)g_ahdr->n_cand);
-        for (uint64_t i = 0; i < g_ahdr->n_cand; i++) {
-            if (madvise((void *)(uintptr_t)g_ava[i], psize, MADV_DONTNEED) < 0) {
-                blocked++;
+        const char *ml = getenv("SF_MLOCK");
+        if (ml && *ml == '1') {
+            if (madvise((void *)(uintptr_t)g_ava[0], psize, MADV_DONTNEED) < 0) {
+                fprintf(stderr, "sf-teeth: SPILL_TEETH madvise blocked by mlock "
+                        "— madvise-class zap impossible, proceeding to mprotect zap\n");
+            } else {
+                fprintf(stderr, "sf-teeth: SPILL_TEETH mlock FAILED to block "
+                        "madvise — protection broken\n");
+                abort();
             }
         }
-        /* SF_MLOCK=1: VM_LOCKED rejects MADV_DONTNEED (EINVAL) — the zap is
-         * structurally impossible, which is mlock doing its documented job
-         * (挡回收/madvise 类 zap;迁移仍不挡). The matrix mlock arm asserts
-         * this line + GREEN instead of the abort. Partial block = teeth bug. */
-        if (blocked == g_ahdr->n_cand && blocked) {
-            fprintf(stderr, "sf-teeth: SPILL_TEETH madvise blocked by mlock "
-                    "(%llu/%llu) — zap impossible, run must stay GREEN\n",
-                    (unsigned long long)blocked,
-                    (unsigned long long)g_ahdr->n_cand);
-        } else if (blocked) {
-            fprintf(stderr, "sf-teeth: SPILL_TEETH partial madvise block "
-                    "(%llu/%llu) — teeth broken\n",
-                    (unsigned long long)blocked,
-                    (unsigned long long)g_ahdr->n_cand);
-            abort();
+        fprintf(stderr, "sf-teeth: SPILL_TEETH round %zu — mprotect-zapping "
+                "%llu candidates (content-preserving leaf loss)\n",
+                g_round, (unsigned long long)g_ahdr->n_cand);
+        for (uint64_t i = 0; i < g_ahdr->n_cand; i++) {
+            void *p = (void *)(uintptr_t)g_ava[i];
+            if (mprotect(p, psize, PROT_READ) ||
+                mprotect(p, psize, PROT_READ | PROT_WRITE)) {
+                fprintf(stderr, "sf-teeth: SPILL_TEETH mprotect failed: %s\n",
+                        strerror(errno));
+                abort();   /* a tooth that cannot bite must not pass silently */
+            }
         }
     }
 }
@@ -240,20 +249,13 @@ static void sf_track_drain_hybrid(void)
                      "bounded-arena overflow handling not implemented", g_acap);
         abort();
     }
-    if (g_ahdr->spill != g_last_spill) {
-        /* A zap ate a dirty leaf's D-bit → out_idx under-reports and the page
-         * is unidentifiable. Fail loud (the old whole-candidate-copy fallback
-         * was never covered by any e2e test — human call 2026-07-17). Unlike
-         * ENTFULL this IS reachable: host compaction/migration can zap guest
-         * RAM even under mlock (mlock stops reclaim, not migration). If long
-         * runs ever hit this, pin harder: SF_MLOCK=1 + THP off +
-         * vm.compact_unevictable_allowed=0. */
-        error_report("sf: wp-cold zap-spill (%llu -> %llu) — a dirty page left "
-                     "tracking; dirty set incomplete",
-                     (unsigned long long)g_last_spill,
-                     (unsigned long long)g_ahdr->spill);
-        abort();
-    }
+    /* SFA5 (plan 2026-07-19-01): zap-spill no longer aborts. A host-side zap
+     * of a dirty leaf re-records the lost write in the kernel's round bitmap;
+     * the harvest reports the (now leafless) candidate DIRTY through that
+     * channel and the plan below restores it from its cached src — graceful
+     * degradation instead of killing long runs on legal host memory
+     * management (reclaim/compaction/migration). spill stays visible in the
+     * DBG line as the sptep-cache invalidation diagnostic. */
 
     if (getenv("SF_HYBRID_DBG")) {
         fprintf(stderr, "sf-hybrid: round=%zu n_cand=%llu out_n=%llu new_start=%llu "
@@ -404,16 +406,15 @@ void sf_track_begin(const SfBlockReg *blocks, size_t n_blocks,
              * incompatibility is root-fixed; a ring in the accel just idles). */
             g_armed = true;
             sf_track_arena_init(cap);
-            /* Baseline discard: one doorbell to seed the spill watermark and
-             * drop anything appended between arena registration and now
-             * (n_cand=0). sf_track_set_active(active) then REPROTECT_ALLs,
-             * which arms the hooks and defines t=0 for the candidate set. */
+            /* Baseline discard: one doorbell to drop anything appended between
+             * arena registration and now (n_cand=0). sf_track_set_active(active)
+             * then REPROTECT_ALLs, which arms the hooks and defines t=0 for the
+             * candidate set. */
             if (sf_kvm_harvest_list() < 0) {
                 error_report("sf: wp-cold baseline doorbell failed");
                 abort();
             }
             g_ahdr->n_cand = 0;
-            g_last_spill = g_ahdr->spill;
         } else {
             /* SF_DBIT1_LOG=1 (diagnostic, plan 2026-07-16-01): enable memslot
              * bitmap dirty logging under dbit=1 even though the full scan never
