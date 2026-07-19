@@ -1473,6 +1473,8 @@ struct kvm_enc_region {
 #define KVM_SF_ARENA_TEARDOWN        _IO(KVMIO, 0xeb)
 #define KVM_SF_HARVEST_LIST          _IO(KVMIO, 0xe9)
 #define KVM_SF_REPROTECT_ALL         _IO(KVMIO, 0xec)
+/* sf guest TSC freeze (plan 2026-07-03-03) */
+#define KVM_SF_TSC_FREEZE            _IO(KVMIO, 0xed)
 
 /* Available with KVM_CAP_HYPERV_CPUID (vcpu) / KVM_CAP_SYS_HYPERV_CPUID (system) */
 #define KVM_GET_SUPPORTED_HV_CPUID _IOWR(KVMIO, 0xc1, struct kvm_cpuid2)

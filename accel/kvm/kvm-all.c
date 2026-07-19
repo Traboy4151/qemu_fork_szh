@@ -3820,6 +3820,20 @@ void kvm_cpu_synchronize_post_init(CPUState *cpu)
          */
         run_on_cpu(cpu, do_kvm_cpu_synchronize_post_init, RUN_ON_CPU_NULL);
     }
+
+    /* sf (plan 2026-07-03-03): arm per-VM guest-TSC freeze once, after the vCPU
+     * exists (kernel requires created_vcpus<=1). SF_FREEZE=1 => guest TSC only
+     * advances in guest mode; unset => stock. Fail-loud if requested but the
+     * sf-kvm patch isn't loaded — a silently-unfrozen run defeats the point. */
+    const char *sf_freeze = getenv("SF_FREEZE");
+    if (cpu == first_cpu && sf_freeze && atoi(sf_freeze) != 0) {
+        int r = kvm_vm_ioctl(kvm_state, KVM_SF_TSC_FREEZE, 0);
+        if (r) {
+            error_report("sf: KVM_SF_TSC_FREEZE failed: %s (sf-kvm freeze patch loaded? single-vCPU?)",
+                         strerror(-r));
+            exit(1);
+        }
+    }
 }
 
 static void do_kvm_cpu_synchronize_pre_loadvm(CPUState *cpu, run_on_cpu_data arg)
