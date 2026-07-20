@@ -118,6 +118,9 @@ static uint64_t sf_restore_last_guest_active_cpu_ns;
 static uint64_t sf_restore_last_pf_taken;
 static uint64_t sf_restore_last_pf_taken_cyc;   /* sf pf-timing: whole NPF handler TSC cyc */
 static uint64_t sf_restore_last_pf_fast_cyc;    /* sf pf-timing: fast_page_fault TSC cyc */
+static uint64_t sf_restore_last_exit_all_cyc;   /* sf exit-timing: all svm exit handlers */
+static uint64_t sf_restore_last_exit_npf_cyc;   /* sf exit-timing: NPF exit class */
+static uint64_t sf_restore_last_exit_io_cyc;    /* sf exit-timing: IOIO(PIO) exit class */
 static uint64_t sf_restore_last_halt_wait_ns;
 static uint64_t sf_restore_last_halt_poll_ns;
 static uint64_t sf_restore_last_guest_time_ns;
@@ -994,6 +997,7 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
     uint64_t c_reprotect = 0, ram_bg_cpu = 0;  /* ram_bg_cpu = bg apply thread CPU */
     uint64_t guest_active_wall_us = 0, guest_active_cpu_us = 0, pf_taken = 0;
     uint64_t pf_taken_cyc = 0, pf_fast_cyc = 0;  /* sf pf-timing (raw TSC cyc window delta) */
+    uint64_t exit_all_cyc = 0, exit_npf_cyc = 0, exit_io_cyc = 0;  /* sf exit-timing (per-class) */
     uint64_t halt_wait_us = 0, halt_poll_us = 0, guest_only_cpu_us = 0;
     SfRestoreSrcStat src_stat = {0};
     SfHwCounts hw_guest = {0}, hw_rst = {0};   /* guest-run + restore-memcpy deltas */
@@ -1023,6 +1027,9 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
         uint64_t pf_now = sf_kvm_vcpu_stat_sum("pf_taken");
         uint64_t pf_cyc_now = sf_kvm_vcpu_stat_sum("pf_taken_cyc");
         uint64_t pf_fast_now = sf_kvm_vcpu_stat_sum("pf_fast_cyc");
+        uint64_t exit_all_now = sf_kvm_vcpu_stat_sum("exit_all_cyc");
+        uint64_t exit_npf_now = sf_kvm_vcpu_stat_sum("exit_npf_cyc");
+        uint64_t exit_io_now = sf_kvm_vcpu_stat_sum("exit_io_cyc");
         uint64_t halt_now = sf_kvm_vcpu_stat_sum("halt_wait_ns");
         uint64_t poll_now = sf_kvm_vcpu_stat_sum("halt_poll_success_ns")
                           + sf_kvm_vcpu_stat_sum("halt_poll_fail_ns");
@@ -1038,6 +1045,9 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
             pf_taken = pf_now - sf_restore_last_pf_taken;
             pf_taken_cyc = pf_cyc_now - sf_restore_last_pf_taken_cyc;
             pf_fast_cyc = pf_fast_now - sf_restore_last_pf_fast_cyc;
+            exit_all_cyc = exit_all_now - sf_restore_last_exit_all_cyc;
+            exit_npf_cyc = exit_npf_now - sf_restore_last_exit_npf_cyc;
+            exit_io_cyc = exit_io_now - sf_restore_last_exit_io_cyc;
             halt_wait_us = (halt_now - sf_restore_last_halt_wait_ns) / 1000;
             halt_poll_us = (poll_now - sf_restore_last_halt_poll_ns) / 1000;
             guest_only_cpu_us = (gtime_now - sf_restore_last_guest_time_ns) / 1000;
@@ -1049,6 +1059,9 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
         sf_restore_last_pf_taken = pf_now;
         sf_restore_last_pf_taken_cyc = pf_cyc_now;
         sf_restore_last_pf_fast_cyc = pf_fast_now;
+        sf_restore_last_exit_all_cyc = exit_all_now;
+        sf_restore_last_exit_npf_cyc = exit_npf_now;
+        sf_restore_last_exit_io_cyc = exit_io_now;
         sf_restore_last_halt_wait_ns = halt_now;
         sf_restore_last_halt_poll_ns = poll_now;
         sf_restore_last_guest_time_ns = gtime_now;
@@ -1159,6 +1172,7 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
                 "guest_active_wall=%" PRIu64 "us guest_active_cpu=%" PRIu64 "us "
                 "pf_taken=%" PRIu64 " "
                 "pf_taken_cyc=%" PRIu64 " pf_fast_cyc=%" PRIu64 " "
+                "exit_all_cyc=%" PRIu64 " exit_npf_cyc=%" PRIu64 " exit_io_cyc=%" PRIu64 " "
                 "halt_wait=%" PRIu64 "us halt_poll=%" PRIu64 "us "
                 "guest_only_cpu=%" PRIu64 "us "
                 "g_insns=%" PRIu64 " g_cycles=%" PRIu64 " g_dram=%" PRIu64 " "
@@ -1176,6 +1190,7 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
                 src_stat.root, src_stat.shared, src_stat.private, src_stat.null_src,
                 guest_active_wall_us, guest_active_cpu_us, pf_taken,
                 pf_taken_cyc, pf_fast_cyc,
+                exit_all_cyc, exit_npf_cyc, exit_io_cyc,
                 halt_wait_us, halt_poll_us, guest_only_cpu_us,
                 hw_guest.insns, hw_guest.cycles, hw_guest.dram_fill,
                 hw_guest.aperf, hw_guest.mperf,
