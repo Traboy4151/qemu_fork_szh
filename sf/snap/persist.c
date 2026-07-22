@@ -505,7 +505,7 @@ int sf_snap_promote(SfSnapNode *node, const char *dir, const char *common_ref,
         snprintf(dname, sizeof(dname), "nodes/%u.dev", node->id);
     }
     /* Write + fsync the device stream BEFORE the commit point (sf_persist_dev
-     * fsyncs). Ordering: durable .ram (seal msync) + durable .dev, THEN the log
+     * fsyncs). Ordering: durable .ram (seal fdatasync) + durable .dev, THEN the log
      * append. A crash before the append leaves an orphan .dev/.ram the log never
      * references (harmless); a crash after it finds both data files already on
      * disk. */

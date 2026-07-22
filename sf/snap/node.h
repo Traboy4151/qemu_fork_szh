@@ -201,7 +201,11 @@ int   sf_ramstore_lookup(const SfRamStore *s, SfPageKey key);  /* bsearch; -1 if
 /* FILE backing (T6 persistence, plan 07 §2). Layout == on-disk == in-mmap:
  *   [hdr][index n_pages×key][pad→page][data n_pages×page]  (data page-aligned).
  * create_file: O_RDWR mmap, writable, caller fills index/data (as for anon).
- * seal: crc32c the payload into hdr, msync, mprotect(PROT_READ) → immutable/shareable.
+ * seal: crc32c the payload into hdr, pwrite the hdr, fdatasync → immutable/shareable.
+ *   ⚠ NOT msync+mprotect (that was the pre-方案Y shared writable map). Y maps
+ *   PROT_READ MAP_PRIVATE from the start and writes via pwrite, so there are no
+ *   shared dirty pages to msync and no write mapping to revoke. Docs/plans from
+ *   2026-07-06/07 still say "msync+mprotect" — they are historical, not current.
  * open_file: map an existing sealed file read-only, verifying magic/version/size/crc. */
 /* 方案Y writers (creator-side stores only): data reaches the file via pwrite
  * from the SOURCE pages — no write mapping. Reads go through the PROT_READ
