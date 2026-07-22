@@ -350,7 +350,7 @@ bool sf_gate_boundary_cmd(const SfCtlCmd *cmd)
          * one pass (skips promote's 2nd copy). Works on the ROOT too: that path
          * promotes the already-file-backed RAM (zero-copy seal) plus its manifest
          * header / root.dev / nodes.log record. It used to ignore persist_dir on
-         * root and reply success anyway — fixed, see sf_snap_save. */
+         * root and reply success anyway — fixed, see sf_snap_save_root. */
         const SfConfig *c = sf_config();
         const char *dir = c->private_dir;
         const char *common_ref = (c->common_dir[0] && strcmp(c->common_dir, dir))
@@ -362,7 +362,7 @@ bool sf_gate_boundary_cmd(const SfCtlCmd *cmd)
         /* Same guard as plain `s`. The old extra `|| !sf_active` was what made `S`
          * root-only-rejecting: before the root exists there IS no active node, so
          * the very first durable snapshot could never be taken and callers had to
-         * do `s` + a separate `P`. sf_snap_save picks ROOT vs RUN off sf_active. */
+         * do `s` + a separate `P`. The caller picks save_root vs save_diff off sf_active. */
         if (!ok) {
             sf_control_reply(SF_ST_ERROR, SF_ERR_INVALID_STATE);
             return false;

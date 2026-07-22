@@ -113,7 +113,7 @@ bool sf_cp_execute_and_reply(uint32_t val)
         if (take_bql) { bql_lock(); }
         sf_checkpoint_snapshot();
         if (take_bql) { bql_unlock(); }
-        /* Reply = the just-created node id (sf_active was updated in sf_snap_save;
+        /* Reply = the just-created node id (sf_active was updated in the save;
          * also baked into %rax before the capture). The driver learns the id it
          * must later restore to. */
         g_sf_cp_reply = sf_active ? sf_active->id : 0;

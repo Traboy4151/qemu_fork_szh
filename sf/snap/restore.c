@@ -396,7 +396,7 @@ SfSnapNode *sf_snap_ram_root(Error **errp)
         return NULL;
     }
 
-    node = sf_node_new(NULL, SF_SNAP_ROOT);
+    node = sf_node_new(NULL);
     if (root_dir && *root_dir) {
         if (g_mkdir_with_parents(root_dir, 0700) < 0) {
             error_setg_errno(errp, errno, "sf_snap_ram_root: mkdir %s", root_dir);
@@ -467,7 +467,7 @@ SfSnapNode *sf_snap_ram_root(Error **errp)
  * the tracked baseline (host-controlled). Does NOT set the global sf_active (the
  * caller decides — production save does, after device capture; selftest controls it).
  */
-SfSnapNode *sf_snap_build_diff(SfSnapNode *parent, SfSnapKind kind, bool activate,
+SfSnapNode *sf_snap_build_diff(SfSnapNode *parent, bool activate,
                                const char *persist_dir,
                                SfSnapDiffTiming *timing_out, Error **errp)
 {
@@ -555,7 +555,7 @@ SfSnapNode *sf_snap_build_diff(SfSnapNode *parent, SfSnapKind kind, bool activat
      * store is created FILE-backed straight in nodes/<id>.ram, so pages are copied
      * host→file once here and a later sf_snap_promote seals it in place (no second
      * copy — memcpy②). @persist_dir NULL = anon store (plain `s`). */
-    node = sf_node_new(parent, kind);
+    node = sf_node_new(parent);
     int rc;
     if (persist_dir) {
         char name[40];
@@ -872,8 +872,8 @@ static int sf_snap_dev_capture(SfSnapNode *node, bool keep_stream)
     return 0;
 }
 
-int sf_snap_save(SfSnapKind kind, const char *persist_dir,
-                 const char *common_ref, Error **errp)
+int sf_snap_save_root(const char *persist_dir,
+                      const char *common_ref, Error **errp)
 {
     Error *err = NULL;
     SfSnapNode *node;
@@ -888,8 +888,6 @@ int sf_snap_save(SfSnapKind kind, const char *persist_dir,
      * E covers cross-sibling restore. delete() still protects the active node
      * and its ancestors.
      */
-
-    if (kind == SF_SNAP_ROOT) {
         if (timing) { ta = sf_now_ns(); }
         node = sf_snap_ram_root(&err);
         if (!node) {
@@ -901,11 +899,11 @@ int sf_snap_save(SfSnapKind kind, const char *persist_dir,
             sf_node_destroy(node);   /* root teardown disarms the tracker */
             sf_blocks_destroy();
             sf_active = NULL;
-            error_setg(errp, "sf_snap_save: hot-profile guard failed");
+            error_setg(errp, "sf_snap_save_root: hot-profile guard failed");
             return -EIO;
         }
         if (sf_timing() && sf_root_selfcheck(NULL) < 0) {
-            error_setg(errp, "sf_snap_save: root selfcheck failed");
+            error_setg(errp, "sf_snap_save_root: root selfcheck failed");
             return -EIO;
         }
         /* Op `S` on the root. SF_ROOT_DIR already put the RAM in <dir>/root.ram,
@@ -938,11 +936,19 @@ int sf_snap_save(SfSnapKind kind, const char *persist_dir,
                        node->dev.tables.n_mblocks, node->dev.tables.n_gets,
                        node->dev.tables.n_posts);
         return 0;
-    }
+}
 
-    /* ---- non-root: eager diff save ---- */
+/* Diff save: hangs a dirty-page diff off the active node. */
+int sf_snap_save_diff(const char *persist_dir,
+                      const char *common_ref, Error **errp)
+{
+    Error *err = NULL;
+    SfSnapNode *node;
+    bool timing = sf_timing();
+    uint64_t tb = 0, tc = 0;
+
     if (!sf_active) {
-        error_setg(errp, "sf_snap_save: no active node (build root first)");
+        error_setg(errp, "sf_snap_save_diff: no active node (build root first)");
         return -EINVAL;
     }
     /* T0 (plan -04 §2 step 0): capture the boundary TSC before collect. The
@@ -951,7 +957,7 @@ int sf_snap_save(SfSnapKind kind, const char *persist_dir,
     uint64_t t0_tsc = (kvm_enabled() && current_cpu) ? sf_kvm_read_tsc(current_cpu) : 0;
 
     SfSnapDiffTiming diff_t = {0};
-    node = sf_snap_build_diff(sf_active, kind, true, persist_dir,
+    node = sf_snap_build_diff(sf_active, true, persist_dir,
                               timing ? &diff_t : NULL, &err);
     if (!node) {
         error_propagate(errp, err);
@@ -963,7 +969,7 @@ int sf_snap_save(SfSnapKind kind, const char *persist_dir,
      * needed to re-preparse this node after a later host promote/cold-start. */
     if (sf_snap_dev_capture(node, true) < 0) {
         sf_node_destroy(node);
-        error_setg(errp, "sf_snap_save: hot-profile guard failed");
+        error_setg(errp, "sf_snap_save_root: hot-profile guard failed");
         return -EIO;
     }
     sf_snap_set_active_node(node);
@@ -989,7 +995,7 @@ int sf_snap_save(SfSnapKind kind, const char *persist_dir,
     }
     monitor_printf(NULL, "sf: snapshot ok: %s id=%u diff=%u pages; device %s "
                    "(mblocks=%zu gets=%zu posts=%zu)\n",
-                   node->kind == SF_SNAP_DIFF ? "run" : "layer", node->id,
+                   node->parent ? "diff" : "root", node->id,
                    node->ram.n_pages, node->dev.have ? "ok" : "SKIPPED",
                    node->dev.tables.n_mblocks, node->dev.tables.n_gets,
                    node->dev.tables.n_posts);
@@ -1312,8 +1318,8 @@ static void sf_snap_tree_rec(Monitor *mon, SfSnapNode *n)
 {
     SfSnapNode *child;
 
-    monitor_printf(mon, "sf: node id=%u kind=%d state=%d depth=%u dev=%s%s\n",
-                   n->id, n->kind, n->state, n->depth,
+    monitor_printf(mon, "sf: node id=%u %s state=%d depth=%u dev=%s%s\n",
+                   n->id, n->parent ? "diff" : "root", n->state, n->depth,
                    n->dev.have ? "yes" : "no",
                    (n == sf_active) ? " (ACTIVE)" : "");
     QLIST_FOREACH(child, &n->children, sibling) {

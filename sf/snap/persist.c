@@ -43,7 +43,7 @@ uint64_t sf_promote_copy_bytes;
  * its nodes.log line is appended (snapshot-tree.md §5.2), otherwise a crash after
  * the (fsync'd) log append but before the .dev pages hit disk would leave the log
  * referencing a lost/short .dev → hard load failure. No-op when the node has no
- * stream (RUN, or capture failed): no file is written, the record's dev_len stays
+ * stream (a diff whose capture was dropped, or capture failed): no file is written, the record's dev_len stays
  * 0, and load treats it as absent. Integrity is the record's dev_crc
  * (sf_dev_crc), recomputed by sf_node_record_line — no out param here. */
 static int sf_persist_dev(const char *dir, const char *name,
@@ -107,21 +107,22 @@ static void sf_manifest_put_blocks(QDict *man)
  * on-disk contract shared by sf_snap_persist (full-tree sequential write) and
  * sf_snap_promote (one-line append = commit point) — snapshot-tree.md §5.1.
  *
- * Line = "<id> <parent> <kind> <depth> <kvm_tsc> <dev_len> <dev_crc> <crc08x>\n"
- * where <crc> = crc32c over the payload bytes (the 7 fields up to the last
- * space). parent is the full composite id, or -1 for the root. A crash can
+ * Line = "<id> <parent> <depth> <kvm_tsc> <dev_len> <dev_crc> <crc08x>\n"
+ * where <crc> = crc32c over the payload bytes (the 6 fields up to the last
+ * space). parent is the full composite id, or -1 for the root — and it is also
+ * what distinguishes root from diff, so there is no kind column. A crash can
  * truncate the final line; load verifies each line's crc and drops a残缺 tail.
  */
 #define SF_NODE_LOG_NAME "nodes.log"
 
-/* Format the 7-field payload (no crc, no newline) into @buf; return its length. */
+/* Format the 6-field payload (no crc, no newline) into @buf; return its length. */
 static int sf_node_record_payload(const SfSnapNode *n, char *buf, size_t bufsz)
 {
     return snprintf(buf, bufsz,
-                    "%u %lld %d %u %" PRIu64 " %" PRIu64 " %u",
+                    "%u %lld %u %" PRIu64 " %" PRIu64 " %u",
                     n->id,
                     (long long)(n->parent ? (int64_t)n->parent->id : -1LL),
-                    (int)n->kind, n->depth,
+                    n->depth,
                     (uint64_t)n->kvm.tsc,
                     /* dev_len is the presence signal (load keys on it, not crc):
                      * both fields track stream != NULL together so a real stream
@@ -524,8 +525,7 @@ int sf_snap_promote(SfSnapNode *node, const char *dir, const char *common_ref,
 /* Parsed node record (one nodes.log line). Mirrors sf_node_record_payload. */
 typedef struct SfNodeRec {
     uint32_t id;
-    int64_t  parent;     /* -1 for root */
-    int      kind;
+    int64_t  parent;     /* -1 for root; also the root-vs-diff discriminator */
     uint32_t depth;
     uint64_t tsc;
     uint64_t dev_len;
@@ -563,20 +563,19 @@ static int sf_node_record_parse(const char *line, size_t len, SfNodeRec *rec,
     got = crc32c(0, (const uint8_t *)copy, (size_t)(p - copy));
     *crc_ok = (want == got);
 
-    /* Truncate at the separating space so g_strsplit yields exactly the 7
+    /* Truncate at the separating space so g_strsplit yields exactly the 6
      * payload fields. */
     *p = '\0';
-    tok = g_strsplit_set(copy, " ", 7);
-    if (!tok || g_strv_length(tok) != 7) {
+    tok = g_strsplit_set(copy, " ", 6);
+    if (!tok || g_strv_length(tok) != 6) {
         goto out;
     }
     rec->id      = (uint32_t)g_ascii_strtoull(tok[0], NULL, 10);
     rec->parent  = (int64_t)g_ascii_strtoll(tok[1], NULL, 10);
-    rec->kind    = (int)g_ascii_strtoll(tok[2], NULL, 10);
-    rec->depth   = (uint32_t)g_ascii_strtoull(tok[3], NULL, 10);
-    rec->tsc     = (uint64_t)g_ascii_strtoull(tok[4], NULL, 10);
-    rec->dev_len = (uint64_t)g_ascii_strtoull(tok[5], NULL, 10);
-    rec->dev_crc = (uint32_t)g_ascii_strtoull(tok[6], NULL, 10);
+    rec->depth   = (uint32_t)g_ascii_strtoull(tok[2], NULL, 10);
+    rec->tsc     = (uint64_t)g_ascii_strtoull(tok[3], NULL, 10);
+    rec->dev_len = (uint64_t)g_ascii_strtoull(tok[4], NULL, 10);
+    rec->dev_crc = (uint32_t)g_ascii_strtoull(tok[5], NULL, 10);
     ret = 0;
 out:
     g_strfreev(tok);
@@ -591,7 +590,6 @@ static SfSnapNode *sf_load_node_rec(const SfNodeRec *rec, GHashTable *byid,
 
     n->id = rec->id;
     sf_node_observe_id(n->id);
-    n->kind = (SfSnapKind)rec->kind;
     n->depth = rec->depth;
     n->kvm.tsc = rec->tsc;
     n->state = SF_SNAP_PERSISTED;

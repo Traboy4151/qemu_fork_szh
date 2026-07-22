@@ -232,8 +232,8 @@ static int sf_do_snapshot(const char *persist_dir, const char *common_ref)
     }
     /* save() builds a child of the active node (plan -04 §2): the first
      * CHECKPOINT builds root, subsequent ones build RUN diff layers on top. */
-    SfSnapKind kind = sf_active ? SF_SNAP_DIFF : SF_SNAP_ROOT;
-    ok = (sf_snap_save(kind, persist_dir, common_ref, &err) == 0);
+    ok = (sf_active ? sf_snap_save_diff(persist_dir, common_ref, &err)
+                    : sf_snap_save_root(persist_dir, common_ref, &err)) == 0;
     if (!ok) {
         fprintf(stderr, "sf-cp: snapshot FAILED: %s\n", error_get_pretty(err));
         error_free(err);
@@ -250,7 +250,7 @@ static int sf_do_snapshot(const char *persist_dir, const char *common_ref)
     }
     fprintf(stderr, "sf-cp: snapshot ok (id=%u %s%s)\n",
             sf_active ? sf_active->id : 0,
-            sf_active && sf_active->kind == SF_SNAP_ROOT ? "root" : "layer",
+            sf_active && !sf_active->parent ? "root" : "layer",
             persist_dir ? " persisted" : "");
     return 0;
 }

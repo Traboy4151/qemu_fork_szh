@@ -62,17 +62,12 @@ typedef uint64_t SfPageKey;
  */
 #define SF_NODE_IS_COMMON(n)  (SF_ID_WORKER((n)->id) == 0u)
 
-/* The engine only ever needs root vs non-root (full capture vs diff). The old
- * CLEAN/SCHEMA/PREFIX values were application-layer labels that leaked in here
- * and were never set on any production path — deleted. Layer names are the
- * application's own convention (its driver remembers which id is which layer).
- * NOTE: the numeric value of RUN changed (4 -> 1); it is serialized into
- * nodes.log, so bases written by older builds are not loadable. That is fine —
- * a base is a throwaway artifact rebuilt per run. */
-typedef enum {
-    SF_SNAP_ROOT = 0,
-    SF_SNAP_DIFF,
-} SfSnapKind;
+/* No node "kind" field: root vs diff is exactly parent == NULL, so storing it —
+ * in memory and again in nodes.log — was redundant state that could disagree
+ * with the tree. Application-layer layer names (clean/schema/prefix) never
+ * belonged here either; that is the driver's own convention, keyed by node id.
+ * NOTE: nodes.log lost its kind column, so bases written by older builds are not
+ * loadable. Fine — a base is a throwaway artifact rebuilt per run. */
 
 typedef enum {
     SF_SNAP_OPEN = 0,     /* just created, process-private */
@@ -165,7 +160,6 @@ typedef struct SfSnapNode {
     struct SfSnapNode    *parent;   /* root's parent = NULL */
     QLIST_HEAD(, SfSnapNode) children;
     QLIST_ENTRY(SfSnapNode) sibling;
-    SfSnapKind            kind;
     SfSnapState           state;
     SfRamStore            ram;
     SfDevCapture          dev;
@@ -179,7 +173,7 @@ extern SfBlockDesc *sf_blocks;
 extern size_t       sf_n_blocks;
 
 /* ---- Node tree lifecycle ---- */
-SfSnapNode *sf_node_new(SfSnapNode *parent, SfSnapKind kind);
+SfSnapNode *sf_node_new(SfSnapNode *parent);   /* root ⟺ parent == NULL */
 void        sf_node_destroy(SfSnapNode *node);   /* whole subtree, post-order */
 SfSnapNode *sf_node_find(uint32_t id);
 SfSnapNode *sf_node_lca(SfSnapNode *a, SfSnapNode *b);
@@ -252,8 +246,14 @@ uint8_t *sf_resolve(SfSnapNode *dst, SfPageKey key);
 /* @persist_dir != NULL (op `S`, non-root only) builds the diff straight into its
  * file store and promotes it (durable in one pass, skipping promote's second copy);
  * @common_ref threads through to that promote. NULL/NULL = plain in-RAM `s`. */
-int   sf_snap_save(SfSnapKind kind, const char *persist_dir,
-                   const char *common_ref, Error **errp);
+/* Two distinct actions, not one function with a discriminator: building the root
+ * DROPS any existing tree and re-shadows all of RAM, while a diff hangs off the
+ * active node. Callers know which one they mean (the production path picks by
+ * `sf_active ? diff : root`); a node's own root-ness is just parent == NULL. */
+int   sf_snap_save_root(const char *persist_dir,
+                        const char *common_ref, Error **errp);
+int   sf_snap_save_diff(const char *persist_dir,
+                        const char *common_ref, Error **errp);
 /* @debug is an optional device-replay skip-knob (HMP debug=/terminal SF_CP_SKIP);
  * NULL for a normal restore. */
 int   sf_snap_restore(uint32_t dst_id, const SfReplayDebug *debug, Error **errp);
@@ -280,7 +280,7 @@ typedef struct {
     uint64_t rebase_ns;
 } SfSnapDiffTiming;
 
-SfSnapNode *sf_snap_build_diff(SfSnapNode *parent, SfSnapKind kind, bool activate,
+SfSnapNode *sf_snap_build_diff(SfSnapNode *parent, bool activate,
                                const char *persist_dir,
                                SfSnapDiffTiming *timing_out, Error **errp);
                                /* collect ∪ HOT → non-root diff node (RAM only);

@@ -154,7 +154,7 @@ uint32_t sf_node_peek_next_id(void)
 
 /* ---- Node tree ---- */
 
-SfSnapNode *sf_node_new(SfSnapNode *parent, SfSnapKind kind)
+SfSnapNode *sf_node_new(SfSnapNode *parent)
 {
     SfSnapNode *n = g_new0(SfSnapNode, 1);
     sf_id_init_once();
@@ -174,7 +174,6 @@ SfSnapNode *sf_node_new(SfSnapNode *parent, SfSnapKind kind)
     }
     n->parent = parent;
     n->depth = parent ? parent->depth + 1 : 0;
-    n->kind = kind;
     n->state = SF_SNAP_OPEN;
     QLIST_INIT(&n->children);
     n->ram.fd = -1;
