@@ -53,6 +53,18 @@ static uint64_t sf_now_ns(void)
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
+/* Absolute wall clock (epoch us). Puts every worker process's per-round samples
+ * and the host-side perf/amd_df timelines on ONE axis: the relative axis rebuilt
+ * by accumulating restore+gaw per worker cannot cancel cold-start launch skew
+ * (~3.3s across C=64), which biases any steady-window cut. MONOTONIC would align
+ * workers but not the runner's epoch-ms marks (timeline.jsonl / perf_t0.ms).
+ * us not ns: the row parser stores f64, and epoch ns exceeds its 53-bit mantissa. */
+static uint64_t sf_now_real_us(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000;
+}
 /* Thread CPU clock: advances only while this thread is on-CPU. Concurrent
  * oversubscription: wall includes preemption; thread-cputime is the cost
  * attribution mirror of guest_active_cpu (see arch/perf-metrics.md §1). */
@@ -993,6 +1005,7 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
      * stay wall-only: short ioctl paths, not the bandwidth/contention story. */
     uint64_t t0 = 0, t1 = 0, t2 = 0, t3 = 0, t4 = 0;
     uint64_t c0 = 0, c1 = 0, c2 = 0, c3 = 0, c4 = 0;
+    uint64_t t_start_us = 0;   /* this round's restore start, absolute (epoch us) */
     uint64_t t_cpusync = 0, t_tsc = 0, t_reprotect = 0;  /* cpusync/tsc = accum durations */
     uint64_t c_reprotect = 0, ram_bg_cpu = 0;  /* ram_bg_cpu = bg apply thread CPU */
     uint64_t guest_active_wall_us = 0, guest_active_cpu_us = 0, pf_taken = 0;
@@ -1006,6 +1019,7 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
     if (timing) {
         t0 = sf_now_ns();
         c0 = sf_now_thread_ns();
+        t_start_us = sf_now_real_us();
         /* perf_event_open(pid=0) binds to the *calling* thread. Open only once we
          * are on a vCPU thread (current_cpu set): cold-start's boot restore runs on
          * the main/init thread — opening there would bind the counters to a thread
@@ -1162,7 +1176,8 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
         t_reprotect = sf_now_ns();
         c_reprotect = sf_now_thread_ns();
         fprintf(stderr,
-                "sf-time: restore dst=%u kind=%s plan=%.1fus plan_cpu=%.1fus "
+                "sf-time: restore dst=%u kind=%s t_start=%" PRIu64 "us "
+                "plan=%.1fus plan_cpu=%.1fus "
                 "drain=%.1fus resolve=%.1fus "
                 "device=%.1fus ram=%.1fus ram_cpu=%.1fus "
                 "cpusync=%.1fus tsc_refreeze=%.1fus "
@@ -1178,7 +1193,7 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
                 "g_insns=%" PRIu64 " g_cycles=%" PRIu64 " g_dram=%" PRIu64 " "
                 "a_aperf=%" PRIu64 " a_mperf=%" PRIu64 " "
                 "r_dram=%" PRIu64 " r_l3=%" PRIu64 " r_ccx=%" PRIu64 "\n",
-                dst->id, src == dst ? "inplace" : "cross",
+                dst->id, src == dst ? "inplace" : "cross", t_start_us,
                 (t1 - t0) / 1000.0, (c1 - c0) / 1000.0,
                 (t_drain - t_pre) / 1000.0, (t1 - t_drain) / 1000.0,
                 (t2 - t1) / 1000.0,
