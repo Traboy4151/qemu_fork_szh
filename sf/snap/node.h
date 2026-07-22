@@ -72,7 +72,6 @@ typedef enum {
 
 typedef enum {
     SF_SNAP_OPEN = 0,     /* just created, process-private */
-    SF_SNAP_SEALED,       /* immutable; PROT_READ; shareable across workers */
     SF_SNAP_PERSISTED,    /* file-mapped, manifest-recorded */
 } SfSnapState;
 
