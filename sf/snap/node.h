@@ -62,11 +62,15 @@ typedef uint64_t SfPageKey;
  */
 #define SF_NODE_IS_COMMON(n)  (SF_ID_WORKER((n)->id) == 0u)
 
+/* The engine only ever needs root vs non-root (full capture vs diff). The old
+ * CLEAN/SCHEMA/PREFIX values were application-layer labels that leaked in here
+ * and were never set on any production path — deleted. Layer names are the
+ * application's own convention (its driver remembers which id is which layer).
+ * NOTE: the numeric value of RUN changed (4 -> 1); it is serialized into
+ * nodes.log, so bases written by older builds are not loadable. That is fine —
+ * a base is a throwaway artifact rebuilt per run. */
 typedef enum {
     SF_SNAP_ROOT = 0,
-    SF_SNAP_CLEAN,
-    SF_SNAP_SCHEMA,
-    SF_SNAP_PREFIX,
     SF_SNAP_RUN,
 } SfSnapKind;
 
