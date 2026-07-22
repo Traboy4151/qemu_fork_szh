@@ -989,7 +989,7 @@ int sf_snap_save(SfSnapKind kind, const char *persist_dir,
     }
     monitor_printf(NULL, "sf: snapshot ok: %s id=%u diff=%u pages; device %s "
                    "(mblocks=%zu gets=%zu posts=%zu)\n",
-                   node->kind == SF_SNAP_RUN ? "run" : "layer", node->id,
+                   node->kind == SF_SNAP_DIFF ? "run" : "layer", node->id,
                    node->ram.n_pages, node->dev.have ? "ok" : "SKIPPED",
                    node->dev.tables.n_mblocks, node->dev.tables.n_gets,
                    node->dev.tables.n_posts);

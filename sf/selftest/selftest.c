@@ -733,7 +733,7 @@ static void sf_selftest_tsc(Monitor *mon, bool *all_ok)
 static SfSnapNode *sf_make_layer(Monitor *mon, bool *all_ok)
 {
     Error *err = NULL;
-    SfSnapNode *n = sf_snap_build_diff(sf_active, SF_SNAP_RUN, true, NULL, NULL, &err);
+    SfSnapNode *n = sf_snap_build_diff(sf_active, SF_SNAP_DIFF, true, NULL, NULL, &err);
     if (!n) {
         monitor_printf(mon, "sf: selftest[snap] build_diff FAILED: %s\n",
                        error_get_pretty(err));
@@ -1980,7 +1980,7 @@ static void sf_selftest_durable_snapshot(Monitor *mon, bool *all_ok)
 
     /* Reference s+P: anon diff, then promote copies the whole diff (memcpy②). */
     sf_run_guest_ms(20);
-    n_sp = sf_snap_build_diff(sf_active, SF_SNAP_RUN, true, NULL, NULL, &err);
+    n_sp = sf_snap_build_diff(sf_active, SF_SNAP_DIFF, true, NULL, NULL, &err);
     if (!n_sp) {
         report(mon, all_ok, "S durable-snapshot s+P build", false, error_get_pretty(err));
         error_free(err); goto out;
@@ -1996,7 +1996,7 @@ static void sf_selftest_durable_snapshot(Monitor *mon, bool *all_ok)
     /* Durable S: build straight into the file store, then promote seals in place. */
     sf_run_guest_ms(20);
     v_ref = sf_rd32(SF_ST_BASE);
-    n_s = sf_snap_build_diff(sf_active, SF_SNAP_RUN, true, dir, NULL, &err);
+    n_s = sf_snap_build_diff(sf_active, SF_SNAP_DIFF, true, dir, NULL, &err);
     if (!n_s) {
         report(mon, all_ok, "S durable-snapshot S build", false, error_get_pretty(err));
         error_free(err); goto out;
@@ -2154,10 +2154,10 @@ static void sf_selftest_compound_id(Monitor *mon, bool *all_ok)
 
     sf_node_set_worker_id(0);
     r0 = sf_node_new(NULL, SF_SNAP_ROOT);     /* reserved id 0 */
-    c0 = sf_node_new(r0, SF_SNAP_RUN);        /* SF_ID(0, 1) */
+    c0 = sf_node_new(r0, SF_SNAP_DIFF);        /* SF_ID(0, 1) */
     sf_node_set_worker_id(7);
     r1 = sf_node_new(NULL, SF_SNAP_ROOT);     /* still reserved id 0 */
-    c1 = sf_node_new(r1, SF_SNAP_RUN);        /* SF_ID(7, 0) */
+    c1 = sf_node_new(r1, SF_SNAP_DIFF);        /* SF_ID(7, 0) */
     i_r0 = r0->id; i_c0 = c0->id; i_r1 = r1->id; i_c1 = c1->id;
 
     ok = i_r0 == SF_ROOT_ID && i_c0 == SF_ID(0, 1) &&

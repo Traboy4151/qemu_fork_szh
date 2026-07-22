@@ -71,7 +71,7 @@ typedef uint64_t SfPageKey;
  * a base is a throwaway artifact rebuilt per run. */
 typedef enum {
     SF_SNAP_ROOT = 0,
-    SF_SNAP_RUN,
+    SF_SNAP_DIFF,
 } SfSnapKind;
 
 typedef enum {
