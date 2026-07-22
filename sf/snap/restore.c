@@ -988,7 +988,7 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
     size_t n;
     size_t reprotect_pages = 0;
     bool timing = sf_timing();
-    /* Wall buckets (throughput). Thread-CPU siblings for plan/ram/reprotect/total
+    /* Wall buckets (throughput). Thread-CPU siblings for plan/ram/reprotect/restore
      * (cost attribution under preemption — plan 09-03 A1). device/cpusync/tsc
      * stay wall-only: short ioctl paths, not the bandwidth/contention story. */
     uint64_t t0 = 0, t1 = 0, t2 = 0, t3 = 0, t4 = 0;
@@ -1108,7 +1108,7 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
         t3 = sf_now_ns();
         c3 = sf_now_thread_ns();
         /* bg apply thread's CPU for this apply (0 if single-thread); folded into
-         * ram_cpu AND total_cpu so both count all apply threads, not just caller. */
+         * ram_cpu AND restore_cpu so both count all apply threads, not just caller. */
         ram_bg_cpu = sf_track_last_apply_bg_cpu_ns();
         /* A2: outside ram bucket — does not pollute ram/ram_cpu. */
         sf_src_stat_for_restore(dst, src, plan, &src_stat);
@@ -1167,7 +1167,7 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
                 "device=%.1fus ram=%.1fus ram_cpu=%.1fus "
                 "cpusync=%.1fus tsc_refreeze=%.1fus "
                 "reprotect=%.1fus reprotect_cpu=%.1fus "
-                "total=%.1fus total_cpu=%.1fus (W=%zu) reprotect_pages=%zu "
+                "restore=%.1fus restore_cpu=%.1fus (W=%zu) reprotect_pages=%zu "
                 "src_root=%zu src_shared=%zu src_private=%zu src_null=%zu "
                 "guest_active_wall=%" PRIu64 "us guest_active_cpu=%" PRIu64 "us "
                 "pf_taken=%" PRIu64 " "
