@@ -1957,15 +1957,25 @@ static void sf_selftest_durable_snapshot(Monitor *mon, bool *all_ok)
         return;
     }
 
+    /* Root via `S` itself (sf_snap_save with a persist_dir) — NOT s + a separate
+     * P. That path used to ignore persist_dir and still return success, leaving
+     * the root out of the file store; every later durable snapshot then failed
+     * its "parent is persisted" check. Teeth: if the root does not actually land,
+     * the two promotes below fail with "parent 0 is not persisted", and the
+     * PERSISTED assertion right here fails first. */
     setenv("SF_ROOT_DIR", dir, 1);
-    if (!sf_snap_root(mon)) { unsetenv("SF_ROOT_DIR"); *all_ok = false; goto out; }
-    unsetenv("SF_ROOT_DIR");
-    root = sf_active;
-    /* Persist the root so promote's persisted-ancestor invariant holds below. */
-    if (sf_snap_persist(root, dir, NULL, &err) < 0) {
-        report(mon, all_ok, "S durable-snapshot persist-root", false,
+    if (sf_snap_save(SF_SNAP_ROOT, dir, NULL, &err) < 0) {
+        unsetenv("SF_ROOT_DIR");
+        report(mon, all_ok, "S durable-snapshot root-via-S", false,
                error_get_pretty(err));
         error_free(err); goto out;
+    }
+    unsetenv("SF_ROOT_DIR");
+    root = sf_active;
+    if (!root || root->state != SF_SNAP_PERSISTED) {
+        report(mon, all_ok, "S durable-snapshot root-via-S", false,
+               "root not PERSISTED after S");
+        goto out;
     }
 
     /* Reference s+P: anon diff, then promote copies the whole diff (memcpy②). */

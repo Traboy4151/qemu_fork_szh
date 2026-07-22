@@ -346,8 +346,11 @@ bool sf_gate_boundary_cmd(const SfCtlCmd *cmd)
     }
 
     case SF_CTL_SNAPSHOT_PERSIST: {
-        /* Durable snapshot: build the diff straight into private_dir + promote in one
-         * pass (skips promote's 2nd copy). Non-root only — needs an active base. */
+        /* Durable snapshot: build the node straight into private_dir + promote in
+         * one pass (skips promote's 2nd copy). Works on the ROOT too: that path
+         * promotes the already-file-backed RAM (zero-copy seal) plus its manifest
+         * header / root.dev / nodes.log record. It used to ignore persist_dir on
+         * root and reply success anyway — fixed, see sf_snap_save. */
         const SfConfig *c = sf_config();
         const char *dir = c->private_dir;
         const char *common_ref = (c->common_dir[0] && strcmp(c->common_dir, dir))
@@ -356,7 +359,11 @@ bool sf_gate_boundary_cmd(const SfCtlCmd *cmd)
         qemu_mutex_lock(&sf_gate_mtx);
         bool ok = sf_gate_snapshot_ok_locked();
         qemu_mutex_unlock(&sf_gate_mtx);
-        if (!ok || !sf_active) {
+        /* Same guard as plain `s`. The old extra `|| !sf_active` was what made `S`
+         * root-only-rejecting: before the root exists there IS no active node, so
+         * the very first durable snapshot could never be taken and callers had to
+         * do `s` + a separate `P`. sf_snap_save picks ROOT vs RUN off sf_active. */
+        if (!ok) {
             sf_control_reply(SF_ST_ERROR, SF_ERR_INVALID_STATE);
             return false;
         }

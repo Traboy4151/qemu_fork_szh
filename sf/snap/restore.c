@@ -909,6 +909,17 @@ int sf_snap_save(SfSnapKind kind, const char *persist_dir,
             error_setg(errp, "sf_snap_save: root selfcheck failed");
             return -EIO;
         }
+        /* Op `S` on the root. SF_ROOT_DIR already put the RAM in <dir>/root.ram,
+         * but the NODE is not in the file store yet: no manifest header, no
+         * root.dev, no nodes.log record, state != PERSISTED — so a cold-start
+         * worker cannot load it, and a `S` on the next layer fails its
+         * "parent is persisted" check. This path used to IGNORE persist_dir and
+         * still reply success (a silent no-op behind a success reply). Promote
+         * here so root behaves like every other layer: one op, one landing. */
+        if (persist_dir &&
+            sf_snap_promote(node, persist_dir, common_ref, errp) < 0) {
+            return -EIO;
+        }
         if (timing) {
             tc = sf_now_ns();
             size_t mbytes = 0;
