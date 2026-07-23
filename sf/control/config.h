@@ -1,6 +1,6 @@
 /*
  * sf/control/config — host-control startup configuration (M3 control-plane v2).
- * Design: research/plans/2026-07-11-04-host-control-v2-binary-pipe-common-private.md §2.1.
+ * Design: tools/sf/arch/control-channel.md «传输:一条双向 chardev + 定长帧» 起。
  *
  * The high-speed pipe (channel.c/gate.c) carries only the hot per-boundary verbs
  * with no dir argument. The low-frequency, set-once configuration — snapshot

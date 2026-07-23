@@ -1315,7 +1315,7 @@ bool vmstate_check_only_migratable(const VMStateDescription *vmsd);
 
 /*
  * sf/ (M0-S spike, DP-C1) — expose vmstate internals for the pre-parse replay
- * engine. See research/plans/2026-07-04-02-m0s-restore-spike-design.md.
+ * engine. 为什么可以这样删减:tools/sf/arch/restore.md «stock loadvm 到 sf hot restore 的删减矩阵»。
  * un-static'd from migration/vmstate.c; iterator implemented in migration/savevm.c.
  */
 int vmstate_n_elems(void *opaque, const VMStateField *field);

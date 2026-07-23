@@ -1,7 +1,7 @@
 /*
  * sf/snap/node — multi-level snapshot tree: node lifecycle, block registry,
  * page-key<->host, ramstore, owner resolution. Impl truth:
- *   research/plans/2026-07-06-04-m3-core-engine-impl.md (§1 数据结构, §3 resolve).
+ *   tools/sf/arch/snapshot-tree.md «进程内树模型»(结构与 resolve 的当前契约).
  *
  * Clean-room: no QEMU-Nyx code.
  */
