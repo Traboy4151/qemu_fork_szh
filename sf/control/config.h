@@ -6,7 +6,7 @@
  * with no dir argument. The low-frequency, set-once configuration — snapshot
  * dirs, resume timeout, gate mode, whether/where to cold-start at boot — lives
  * here, read from the environment at machine_init_done (the same env idiom as
- * SF_ROOT_DIR/SF_CP_SKIP; the experiment wrapper sets these before launch). A
+ * SF_ROOT_BACKING/SF_CP_SKIP; the experiment wrapper sets these before launch). A
  * debug HMP (sf_config) can change them at runtime for flexibility.
  *
  * Env keys (all optional):

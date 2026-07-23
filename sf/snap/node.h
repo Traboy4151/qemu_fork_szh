@@ -40,7 +40,7 @@ typedef uint64_t SfPageKey;
  * reserved id 0 (worker 0, local 0); a non-root node built by worker W gets
  * worker_id = W. Multi-worker trees branched off the same base then never
  * collide, and a controller-side treelib can merge them without renumbering
- * (snapshot-tree.md §6 id 契约). Bit split 8/24 → 256 workers × 16M locals.
+ * (snapshot-tree.md «跨 worker» 的 id 复合段). Bit split 8/24 → 256 workers × 16M locals.
  */
 #define SF_ID_WORKER_BITS 8
 #define SF_ID_LOCAL_BITS  24
@@ -269,7 +269,12 @@ void  sf_snap_tracker_disarm(void);
  * Production save/restore wrap these with device capture (T4) + clock tail.
  * Exposed so the RAM diff/delta mechanics are testable under pc KVM (where the
  * microvm hot-profile guard refuses the full preparse). */
-SfSnapNode *sf_snap_ram_root(Error **errp);   /* root backing + blocks + root node, sets sf_active */
+SfSnapNode *sf_snap_ram_root(const char *root_dir, Error **errp);
+                              /* root backing + blocks + root node, sets sf_active.
+                               * root_dir NULL = anonymous; else file-backed at
+                               * <root_dir>/root.ram. Production passes
+                               * sf_root_backing_dir(). */
+const char *sf_root_backing_dir(void);   /* SF_ROOT_BACKING policy; exits on a bad combo */
 
 /* Optional out-params for SF_TIME bucket split of build_diff (plan/memcmp/save/rebase).
  * Pass NULL when not timing. See arch/perf-metrics.md §2. */

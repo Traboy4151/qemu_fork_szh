@@ -21,6 +21,7 @@
 #include "qemu/osdep.h"
 #include "qapi/error.h"
 #include "qemu/thread.h"
+#include "qemu/error-report.h"
 #include "monitor/monitor.h"
 #include "system/runstate.h"
 #include "system/hw_accel.h"
@@ -37,6 +38,7 @@
 #include "sf/snap/node.h"
 #include "sf/snap/exclude.h"
 #include "sf/snap/persist.h"   /* sf_snap_promote (op `S` durable snapshot) */
+#include "sf/control/config.h" /* sf_config: private_dir = the root backing dir */
 #include "sf/snap/tripwire.h"
 #include "sf/perf/hwcounters.h"   /* per-round guest/host hw counters (SF_TIME) */
 #include "sf/sf.h"          /* sf_skip_tsc declaration (defined here) */
@@ -342,7 +344,7 @@ int sf_snap_tracker_arm(SfSnapNode *active, Error **errp)
 {
     if (!sf_kvm_dirty_ring_enabled() && !sf_track_dbit(sf_track_mode())) {
         error_setg(errp, "KVM dirty ring not enabled "
-                   "(need -accel kvm,dirty-ring-size=N, or SF_DIRTY_DBIT=1)");
+                   "(need -accel kvm,dirty-ring-size=N, or SF_DIRTY_TRACKING=npt-scan)");
         return -ENOTSUP;
     }
     sf_snap_tracker_disarm();   /* idempotent: drop any prior session */
@@ -370,16 +372,58 @@ int sf_snap_tracker_arm(SfSnapNode *active, Error **errp)
  * microvm hot-profile guard refuses the full preparse. */
 
 /*
+ * Where production puts the root's RAM. SF_ROOT_BACKING picks the *kind* of
+ * backing; the path is not separately configurable — it is always
+ * <private_dir>/root.ram, since a root that outlives the process is only useful
+ * where cold-start and the N-worker share look for it (snapshot-tree.md
+ * «root file-backed + seal»).
+ *
+ *   file (default)  root RAM pwrite'd into <private_dir>/root.ram from creation
+ *   anon            anonymous root backing; persist then costs one O(RAM) write
+ *
+ * anon is reachable, just slow — it is the debug path, not a fallback: with
+ * `file` selected and no private_dir there is nothing to fall back *to*, so this
+ * stops rather than quietly producing a snapshot no worker can cold-start from.
+ * Called once at startup (sf_cp_machine_done) so that stop happens before the
+ * guest runs, and again at each root save.
+ */
+const char *sf_root_backing_dir(void)
+{
+    const char *b = getenv("SF_ROOT_BACKING");
+
+    if (b && !strcmp(b, "anon")) {
+        return NULL;
+    }
+    if (b && *b && strcmp(b, "file")) {
+        error_report("sf: SF_ROOT_BACKING=%s is not a backing kind (file | anon)", b);
+        exit(1);
+    }
+    if (!sf_config()->private_dir[0]) {
+        error_report("sf: SF_ROOT_BACKING=file (the default) needs SF_PRIVATE_DIR — "
+                     "the root RAM lands in <private_dir>/root.ram.");
+        error_report("sf:   set SF_PRIVATE_DIR, or ask for SF_ROOT_BACKING=anon "
+                     "explicitly (debug only: persist then costs a full-RAM write).");
+        exit(1);
+    }
+    return sf_config()->private_dir;
+}
+
+/*
  * RAM-only root: full-shadow the live RAM into the root backing, arm the restore
  * tracker over the block registry, set sf_active. No device preparse, no
  * hot-profile guard. The selftest and the production ROOT save both build on this
  * (production adds preparse+guard+kvm.tsc).
+ *
+ * @root_dir NULL ⇒ anonymous root backing; otherwise the root RAM is file-backed
+ * at <root_dir>/root.ram from creation. Passed in rather than read from the
+ * environment so the caller's policy is visible at the call site: production
+ * resolves it from SF_ROOT_BACKING + the configured private_dir (sf_snap_root),
+ * the selftest passes a temp dir or NULL per case.
  */
-SfSnapNode *sf_snap_ram_root(Error **errp)
+SfSnapNode *sf_snap_ram_root(const char *root_dir, Error **errp)
 {
     Error *err = NULL;
     SfSnapNode *node;
-    const char *root_dir = getenv("SF_ROOT_DIR");
     char *root_path = NULL;
 
     /* Drop any previous tree + tracker (root teardown disarms the tracker). */
@@ -889,7 +933,7 @@ int sf_snap_save_root(const char *persist_dir,
      * and its ancestors.
      */
         if (timing) { ta = sf_now_ns(); }
-        node = sf_snap_ram_root(&err);
+        node = sf_snap_ram_root(sf_root_backing_dir(), &err);
         if (!node) {
             error_propagate(errp, err);
             return -EIO;
@@ -906,7 +950,7 @@ int sf_snap_save_root(const char *persist_dir,
             error_setg(errp, "sf_snap_save_root: root selfcheck failed");
             return -EIO;
         }
-        /* Op `S` on the root. SF_ROOT_DIR already put the RAM in <dir>/root.ram,
+        /* Op `S` on the root. SF_ROOT_BACKING=file already put the RAM in <dir>/root.ram,
          * but the NODE is not in the file store yet: no manifest header, no
          * root.dev, no nodes.log record, state != PERSISTED — so a cold-start
          * worker cannot load it, and a `S` on the next layer fails its

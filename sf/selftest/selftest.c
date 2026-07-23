@@ -12,7 +12,7 @@
  * RAM cases drive the real KVM path: stop -> snapshot -> run the guest briefly
  * -> stop -> collect+restore -> verify. Host writes to guest RAM don't fault
  * through KVM, so a running vcpu is the only way to populate the dirty ring —
- * hence the coupling to the sf-rig dirty workload (ARCHITECTURE.md §6).
+ * hence the coupling to the dirty workload (tools/sf/test/guest/dirty.S; arch/build.md).
  *
  * Clean-room: no QEMU-Nyx code.
  */
@@ -42,13 +42,14 @@
 #include "sf/vmstate_replay/preparse.h"
 #include "sf/vmstate_replay/replay.h"
 #include "sf/snap/node.h"
+#include "sf/control/config.h"   /* sf_config_set: point private_dir at a temp dir */
 #include "sf/snap/exclude.h"
 #include "sf/snap/tripwire.h"
 #include "sf/snap/persist.h"
 #include "sf/snap/cold.h"
 #include "sf/selftest/selftest.h"
 
-/* Must match the sf-rig dirty workload (ARCHITECTURE.md §6): a spin loop that
+/* Must match the dirty workload (tools/sf/test/guest/dirty.S): a spin loop that
  * writes an incrementing counter into the first word of each of NPAGES pages
  * from BASE. 4096 pages > a 1024-entry ring -> exercises the ring-full path. */
 #define SF_ST_BASE      0x300000
@@ -82,7 +83,7 @@ static void sf_run_guest_ms(unsigned ms)
 
 /* Harness precheck (防呆): does the guest actively dirty the watched pages?
  * Pure read/run/read — no snapshot, no dirty tracking, leaves no state behind.
- * Tells "guest runs the sf-rig dirty workload (dirty.elf)" from "idle guest",
+ * Tells "guest runs the dirty workload (dirty.elf)" from "idle guest",
  * so the dirty-dependent cases can abort with a clear message instead of a
  * screen of false RED when someone points sf_selftest at the wrong guest. */
 static bool sf_st_guest_dirties(unsigned ms)
@@ -390,7 +391,7 @@ static uint32_t sf_snapshot_and_dirty(uint32_t *exp, uint32_t npages,
 {
     uint32_t changed = 0;
 
-    if (!sf_snap_ram_root(errp)) {
+    if (!sf_snap_ram_root(NULL, errp)) {
         return UINT32_MAX;
     }
     for (uint32_t i = 0; i < npages; i++) {
@@ -606,7 +607,7 @@ static void sf_selftest_cpu(Monitor *mon, bool *all_ok)
         error_free(err);
         return;
     }
-    if (!sf_snap_ram_root(&err)) {
+    if (!sf_snap_ram_root(NULL, &err)) {
         report(mon, all_ok, "6 cpu-state", false, error_get_pretty(err));
         error_free(err);
         sf_replay_tables_destroy(&t);
@@ -682,7 +683,7 @@ static void sf_selftest_tsc(Monitor *mon, bool *all_ok)
         error_free(err);
         return;
     }
-    if (!sf_snap_ram_root(&err)) {
+    if (!sf_snap_ram_root(NULL, &err)) {
         report(mon, all_ok, "7 tsc-freeze", false, error_get_pretty(err));
         error_free(err);
         sf_replay_tables_destroy(&t);
@@ -745,10 +746,12 @@ static SfSnapNode *sf_make_layer(Monitor *mon, bool *all_ok)
     return n;
 }
 
-static bool sf_snap_root(Monitor *mon)
+/* @root_dir NULL = anonymous root (most cases); a temp dir = file-backed, for
+ * the persist/cold-start cases that need a root.ram on disk. */
+static bool sf_snap_root(Monitor *mon, const char *root_dir)
 {
     Error *err = NULL;
-    SfSnapNode *r = sf_snap_ram_root(&err);
+    SfSnapNode *r = sf_snap_ram_root(root_dir, &err);
     if (!r) {
         monitor_printf(mon, "sf: selftest[snap] ram_root FAILED: %s\n",
                        error_get_pretty(err));
@@ -771,7 +774,7 @@ static void sf_selftest_snap(Monitor *mon, bool *all_ok)
 
     /* ---- Case A: cross-layer resolve + same-layer loop + resolve teeth ---- */
     {
-        if (!sf_snap_root(mon)) { *all_ok = false; return; }
+        if (!sf_snap_root(mon, NULL)) { *all_ok = false; return; }
         uint32_t v0 = sf_rd32(SF_ST_BASE);
         sf_run_guest_ms(20);
         uint32_t v1 = sf_rd32(SF_ST_BASE);
@@ -815,7 +818,7 @@ static void sf_selftest_snap(Monitor *mon, bool *all_ok)
 
     /* ---- Case B: save-integrity teeth (drop a diff page) ---- */
     {
-        if (!sf_snap_root(mon)) { *all_ok = false; return; }
+        if (!sf_snap_root(mon, NULL)) { *all_ok = false; return; }
         uint32_t v0 = sf_rd32(SF_ST_BASE);
         void *host0 = sf_gpa_to_host(SF_ST_BASE);
         /* Drop P0 from every drain (incl. ring-full auto-drains during the run)
@@ -839,7 +842,7 @@ static void sf_selftest_snap(Monitor *mon, bool *all_ok)
 
     /* ---- Case C: multi-level undo (chain → root) ---- */
     {
-        if (!sf_snap_root(mon)) { *all_ok = false; return; }
+        if (!sf_snap_root(mon, NULL)) { *all_ok = false; return; }
         uint32_t v0 = sf_rd32(SF_ST_BASE);
         sf_run_guest_ms(20); sf_make_layer(mon, all_ok);
         sf_run_guest_ms(20); sf_make_layer(mon, all_ok);
@@ -863,7 +866,7 @@ static void sf_selftest_snap(Monitor *mon, bool *all_ok)
 
     /* ---- Case E (T8): tree fork + cross-sibling restore + resolve teeth ---- */
     {
-        if (!sf_snap_root(mon)) { *all_ok = false; return; }
+        if (!sf_snap_root(mon, NULL)) { *all_ok = false; return; }
         uint32_t v0 = sf_rd32(SF_ST_BASE);
         sf_run_guest_ms(20);
         uint32_t v1 = sf_rd32(SF_ST_BASE);
@@ -919,7 +922,7 @@ static void sf_selftest_tripwire(Monitor *mon, bool *all_ok)
 
     /* ---- (a) excluded page: host write does NOT trip; restore keeps host val ---- */
     {
-        if (!sf_snap_root(mon)) { *all_ok = false; return; }
+        if (!sf_snap_root(mon, NULL)) { *all_ok = false; return; }
         v0 = sf_rd32(SF_ST_BASE);
         sf_exclude_clear();
         sf_exclude_add((uint64_t)(uintptr_t)host0, SF_ST_PAGE, 1);
@@ -939,7 +942,7 @@ static void sf_selftest_tripwire(Monitor *mon, bool *all_ok)
 
     /* ---- (b) host write to snapshot RAM trips;摘钩子 → 静默通过(牙齿) ---- */
     {
-        if (!sf_snap_root(mon)) { *all_ok = false; return; }
+        if (!sf_snap_root(mon, NULL)) { *all_ok = false; return; }
         sf_exclude_clear();   /* P0 NOT excluded now */
         sf_tripwire_reset_count();
         cpu_physical_memory_write(SF_ST_BASE, &h, sizeof(h));
@@ -961,7 +964,7 @@ static void sf_selftest_tripwire(Monitor *mon, bool *all_ok)
     /* ---- (c) exclude registered mid-chain: old diff has the page, restore
      *      still must NOT roll it back (接入点 2 牙齿) ---- */
     {
-        if (!sf_snap_root(mon)) { *all_ok = false; return; }
+        if (!sf_snap_root(mon, NULL)) { *all_ok = false; return; }
         v0 = sf_rd32(SF_ST_BASE);
         sf_run_guest_ms(20);
         uint32_t v1 = sf_rd32(SF_ST_BASE);
@@ -1002,7 +1005,7 @@ bool sf_r3_spike_run(Monitor *mon, hwaddr gpa)
     }
 
     /* Start dirty logging so the post-remap guest write is trackable. */
-    if (!sf_snap_ram_root(&err)) {
+    if (!sf_snap_ram_root(NULL, &err)) {
         monitor_printf(mon, "sf-r3: snapshot failed: %s\n", error_get_pretty(err));
         error_free(err);
         return false;
@@ -1158,7 +1161,7 @@ bool sf_remap_all_run(Monitor *mon)
 
     /* Enable KVM dirty logging so post-remap writes are tracked. The memslot's
      * userspace address is unchanged (MAP_FIXED keeps it); KVM logs by GPA. */
-    if (!sf_snap_ram_root(&err)) {
+    if (!sf_snap_ram_root(NULL, &err)) {
         monitor_printf(mon, "sf-remap-all: snapshot failed: %s\n",
                        error_get_pretty(err));
         error_free(err);
@@ -1381,13 +1384,10 @@ static void sf_selftest_persist(Monitor *mon, bool *all_ok)
     dir = g_dir_make_tmp("sf-persist-XXXXXX", NULL);
     if (!dir) { report(mon, all_ok, "G persist", false, "g_dir_make_tmp failed"); return; }
 
-    setenv("SF_ROOT_DIR", dir, 1);
-    if (!sf_snap_root(mon)) {
-        unsetenv("SF_ROOT_DIR");
+    if (!sf_snap_root(mon, dir)) {
         *all_ok = false;
         goto out;
     }
-    unsetenv("SF_ROOT_DIR");
 
     sf_run_guest_ms(20); L1 = sf_make_layer(mon, all_ok);
     sf_run_guest_ms(20); L2 = sf_make_layer(mon, all_ok);
@@ -1507,9 +1507,7 @@ static void sf_selftest_persist(Monitor *mon, bool *all_ok)
             uint32_t b_id = 0, c_id = 0, vB = 0, vC = 0;
             bool prom_ok = true, cold_b = false, cold_c = false, fok = true;
             do {
-                setenv("SF_ROOT_DIR", fdir, 1);
-                bool rok = sf_snap_root(mon);
-                unsetenv("SF_ROOT_DIR");
+                bool rok = sf_snap_root(mon, fdir);
                 if (!rok) { *all_ok = false; fok = false; break; }
                 sf_run_guest_ms(20);
                 fA = sf_make_layer(mon, all_ok);
@@ -1563,7 +1561,7 @@ static void sf_selftest_persist(Monitor *mon, bool *all_ok)
     }
 
     /* G 崩溃尾行丢弃: 往 nodes.log 追加半行(无换行)模拟 crash mid-append,load
-     * 必须丢弃残缺尾行、其余节点完好(snapshot-tree.md §5.2)。 */
+     * 必须丢弃残缺尾行、其余节点完好(snapshot-tree.md «promote:私有子树的渐进落盘»)。 */
     {
         char *cdir = g_dir_make_tmp("sf-crash-XXXXXX", NULL);
         if (!cdir) {
@@ -1574,9 +1572,7 @@ static void sf_selftest_persist(Monitor *mon, bool *all_ok)
             bool cok = true, dropped = false;
             size_t cn = 0;
             do {
-                setenv("SF_ROOT_DIR", cdir, 1);
-                bool rok = sf_snap_root(mon);
-                unsetenv("SF_ROOT_DIR");
+                bool rok = sf_snap_root(mon, cdir);
                 if (!rok) { *all_ok = false; cok = false; break; }
                 sf_run_guest_ms(20); cL1 = sf_make_layer(mon, all_ok);
                 if (!cL1) { cok = false; break; }
@@ -1652,13 +1648,10 @@ static void sf_selftest_cold_start(Monitor *mon, bool *all_ok)
         return;
     }
 
-    setenv("SF_ROOT_DIR", dir, 1);
-    if (!sf_snap_root(mon)) {
-        unsetenv("SF_ROOT_DIR");
+    if (!sf_snap_root(mon, dir)) {
         *all_ok = false;
         goto out;
     }
-    unsetenv("SF_ROOT_DIR");
 
     sf_run_guest_ms(20);
     v1 = sf_rd32(SF_ST_BASE);
@@ -1786,13 +1779,10 @@ static void sf_selftest_cold_start_twodir(Monitor *mon, bool *all_ok)
         goto out;
     }
 
-    setenv("SF_ROOT_DIR", cdir, 1);
-    if (!sf_snap_root(mon)) {
-        unsetenv("SF_ROOT_DIR");
+    if (!sf_snap_root(mon, cdir)) {
         *all_ok = false;
         goto out;
     }
-    unsetenv("SF_ROOT_DIR");
 
     /* Common base: worker 0 (default). root + one common diff layer C1. */
     sf_run_guest_ms(20);
@@ -1963,14 +1953,21 @@ static void sf_selftest_durable_snapshot(Monitor *mon, bool *all_ok)
      * its "parent is persisted" check. Teeth: if the root does not actually land,
      * the two promotes below fail with "parent 0 is not persisted", and the
      * PERSISTED assertion right here fails first. */
-    setenv("SF_ROOT_DIR", dir, 1);
-    if (sf_snap_save_root(dir, NULL, &err) < 0) {
-        unsetenv("SF_ROOT_DIR");
+    /* This one goes through the production path, which takes its root backing
+     * dir from the live config (SF_ROOT_BACKING=file ⇒ <private_dir>/root.ram),
+     * so point private_dir at the temp dir for the duration. */
+    if (sf_config_set("private_dir", dir, &err) < 0) {
         report(mon, all_ok, "S durable-snapshot root-via-S", false,
                error_get_pretty(err));
         error_free(err); goto out;
     }
-    unsetenv("SF_ROOT_DIR");
+    if (sf_snap_save_root(dir, NULL, &err) < 0) {
+        sf_config_set("private_dir", "", NULL);
+        report(mon, all_ok, "S durable-snapshot root-via-S", false,
+               error_get_pretty(err));
+        error_free(err); goto out;
+    }
+    sf_config_set("private_dir", "", NULL);
     root = sf_active;
     if (!root || root->state != SF_SNAP_PERSISTED) {
         report(mon, all_ok, "S durable-snapshot root-via-S", false,
@@ -2139,7 +2136,7 @@ out:
     g_free(S);
 }
 
-/* Compound id (worker_id, local_id) encoding — snapshot-tree.md §6 id 契约.
+/* Compound id (worker_id, local_id) encoding — snapshot-tree.md «跨 worker» id 契约.
  * Pure allocator check, no RAM/KVM, runs before any active tree exists: root is
  * the reserved id 0 regardless of the worker slot; a non-root node carries the
  * injected worker_id in the high bits and a per-worker local_id in the low bits;
@@ -2185,12 +2182,12 @@ bool sf_selftest_all(Monitor *mon, Error **errp)
     sf_tripwire_set_mode(false);
     sf_tripwire_reset_count();
 
-    /* Compound-id encoding (snapshot-tree.md §6): pure allocator check, runs
+    /* Compound-id encoding (snapshot-tree.md «跨 worker»): pure allocator check, runs
      * before any active tree exists and needs no accel. */
     sf_selftest_compound_id(mon, &all_ok);
 
     /* Harness guard (防呆): the RAM/resolve/save/persist/cold-start cases below
-     * need a guest actively dirtying SF_ST_BASE — the sf-rig dirty.elf workload.
+     * need a guest actively dirtying SF_ST_BASE — the dirty.elf workload.
      * Under KVM+dirty-ring an idle guest dirties 0 pages, so those cases would
      * ALL go RED for a harness reason (wrong guest), not a real bug — misleading.
      * Detect it once and abort with a pointer to the runner instead. A real
@@ -2201,8 +2198,8 @@ bool sf_selftest_all(Monitor *mon, Error **errp)
         && !sf_st_guest_dirties(30)) {
         monitor_printf(mon, "sf: selftest: ABORT — KVM dirty ring is on but the "
                        "guest dirtied 0 pages at 0x%x in 30ms. The RAM/resolve/"
-                       "save/persist cases need the sf-rig dirty workload; run via "
-                       "tools/sf-rig/microvm/sf-selftest.sh (binds dirty.elf). "
+                       "save/persist cases need the dirty workload; run via "
+                       "`make dirty-selftest` in tools/sf/test (binds dirty.elf). "
                        "Refusing to emit misleading RED.\n", SF_ST_BASE);
         return false;
     }

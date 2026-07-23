@@ -4,7 +4,7 @@
  * + page-index membership bitmap for O(1) dedup. src filled lazily on plan()
  * and cached across rounds.
  * Modes (see arch/dirty-tracking.md): WP_ALL = after_restore reset_ring+clear every
- * round; WP_ALL_EVERY_N = keep writable (SF_BLIND=1); +SF_RESET_EVERY_N=N = reprotect+
+ * round; wp-all-every-n = keep writable; its mandatory SF_RESET_EVERY_N=N = reprotect+
  * clear every N in-place restores (n=1 ≡ WP_ALL; n=0/unset = pure blind);
  * +SF_WARMUP_RESET=K = one-shot full-reset after K in-place rounds
  * (shed cold-start first-window tax capitalised into blind union; orthogonal

@@ -36,7 +36,7 @@ static size_t  g_hostbuf_cap;
  * saw, so it never enters the store's restore set. */
 static void   *g_inject_drop;
 
-/* ---- Hybrid (SF_DIRTY_DBIT=2) arena state, Stage A (plan 2026-07-16-03) -----
+/* ---- Hybrid (wp-cold) arena state, Stage A (plan 2026-07-16-03) ------------
  * The arena is the SINGLE candidate store (SFA2): the KERNEL owns append/aging/
  * compaction. The tracker sets round/aging + fires the doorbell, then builds the
  * restore plan straight from the arena (out_idx = old scattered dirty; the
@@ -361,21 +361,88 @@ bool sf_track_active(void)
     return g_armed && (g_store || sf_track_mode() == SF_WP_COLD);
 }
 
+static const struct { const char *name; SfTrackMode mode; } sf_track_names[] = {
+    { "wp-cold",        SF_WP_COLD        },
+    { "wp-all-every-n", SF_WP_ALL_EVERY_N },
+    { "npt-scan",       SF_NPT_SCAN       },
+    { "wp-all",         SF_WP_ALL         },
+};
+
+const char *sf_track_mode_name(SfTrackMode m)
+{
+    for (size_t i = 0; i < ARRAY_SIZE(sf_track_names); i++) {
+        if (sf_track_names[i].mode == m) {
+            return sf_track_names[i].name;
+        }
+    }
+    return "?";
+}
+
 SfTrackMode sf_track_mode(void)
 {
     static int cached = -1;
-    if (cached < 0) {
-        const char *d = getenv("SF_DIRTY_DBIT");
-        if (d && *d == '2') {
-            cached = SF_WP_COLD;
-        } else if (d && *d == '1') {
-            cached = SF_NPT_SCAN;
-        } else {
-            const char *b = getenv("SF_BLIND");
-            cached = (b && *b) ? SF_WP_ALL_EVERY_N : SF_WP_ALL;
+
+    if (cached >= 0) {
+        return cached;
+    }
+    const char *s = getenv("SF_DIRTY_TRACKING");
+    if (!s || !*s) {
+        cached = SF_WP_COLD;                 /* default; sf_track_validate() gates it */
+        return cached;
+    }
+    for (size_t i = 0; i < ARRAY_SIZE(sf_track_names); i++) {
+        if (!strcmp(s, sf_track_names[i].name)) {
+            cached = sf_track_names[i].mode;
+            return cached;
         }
     }
-    return cached;
+    error_report("sf: SF_DIRTY_TRACKING=%s is not a mode. One of: "
+                 "wp-cold (default) | wp-all-every-n | npt-scan | wp-all", s);
+    exit(1);
+}
+
+void sf_track_validate(void)
+{
+    SfTrackMode mode = sf_track_mode();
+
+    if (mode == SF_WP_ALL_EVERY_N && !getenv("SF_RESET_EVERY_N")) {
+        error_report("sf: SF_DIRTY_TRACKING=wp-all-every-n needs SF_RESET_EVERY_N=<N> "
+                     "(reprotect every N in-place restores). Pure blind never "
+                     "reprotects and its W drifts, so there is no safe default.");
+        exit(1);
+    }
+
+    /* Only the D-bit backends need anything of the host. */
+    if (!sf_track_dbit(mode)) {
+        return;
+    }
+    if (!kvm_enabled()) {
+        error_report("sf: SF_DIRTY_TRACKING=%s is a KVM ioctl path; under TCG there "
+                     "is no D-bit to harvest.", sf_track_mode_name(mode));
+        error_report("sf:   under TCG select SF_DIRTY_TRACKING=wp-all "
+                     "(what the selftest's TCG pass does).");
+        exit(1);
+    }
+
+    int cap = kvm_check_extension(kvm_state, KVM_CAP_SF_NPT_DBIT);
+    if ((cap & (KVM_SF_CAP_PRESENT | KVM_SF_CAP_TDP_MMU | KVM_SF_CAP_AD_BITS)) ==
+        (KVM_SF_CAP_PRESENT | KVM_SF_CAP_TDP_MMU | KVM_SF_CAP_AD_BITS)) {
+        return;
+    }
+
+    /* Report which prerequisite is missing, then stop. Degrading to a stock-KVM
+     * mode would silently swap the measurement's meaning (blind's W is a union
+     * over rounds, not this round's dirty set), so the choice stays the human's. */
+    const char *why =
+        !(cap & KVM_SF_CAP_PRESENT) ? "the sf KVM patch is not loaded"
+        : !(cap & KVM_SF_CAP_TDP_MMU) ? "the TDP MMU is off (boot with kvm.tdp_mmu=1)"
+        : "no usable hardware A/D bits (AMD NPT only)";
+    error_report("sf: SF_DIRTY_TRACKING=%s needs the patched kernel, but %s "
+                 "(KVM_CAP_SF_NPT_DBIT=0x%x).", sf_track_mode_name(mode), why, cap);
+    error_report("sf:   fix it  -> vendor/linux/sf-kvm-npt-dbit/build-and-load.sh");
+    error_report("sf:   or run stock KVM explicitly, e.g. "
+                 "SF_DIRTY_TRACKING=wp-all-every-n SF_RESET_EVERY_N=8");
+    exit(1);
 }
 
 void sf_track_begin(const SfBlockReg *blocks, size_t n_blocks,

@@ -1,7 +1,7 @@
 /*
  * sf/ — stalefuzz fresh-backend restore engine.
  * HMP + terminal entry points. Thin glue over the snap layer (sf/snap/) which
- * owns the multi-level snapshot tree; RAM mechanism stays in sf/dirty/, device
+ * owns the multi-level snapshot tree; RAM mechanism stays in sf/track/, device
  * replay in sf/vmstate_replay/. See ../ARCHITECTURE.md (vendor/qemu/) + sf/snap/node.h.
  *
  * Clean-room: does NOT include or copy QEMU-Nyx code; Nyx is read only as
@@ -176,7 +176,7 @@ void hmp_sf_config(Monitor *mon, const QDict *qdict)
 
 /* R3 spike (plan 2026-07-06-07 §3): research-only — verify EPT rebuild after a
  * MAP_PRIVATE|MAP_FIXED remap of a guest RAM page. Run under KVM with a guest
- * that writes @gpa (e.g. `sf_r3_spike 0x300000` with the sf-rig dirty workload).
+ * that writes @gpa (e.g. `sf_r3_spike 0x300000` with the dirty.elf workload).
  * A process crash means the mmu-notifier did NOT fire (R3 fails). */
 void hmp_sf_r3_spike(Monitor *mon, const QDict *qdict)
 {
@@ -191,7 +191,7 @@ void hmp_sf_r3_spike(Monitor *mon, const QDict *qdict)
 /* R3-full (plan 2026-07-06-07 §3): whole-RAM scale-up of the R3 spike — remap
  * every guest RAM block to a dump file (MAP_PRIVATE|MAP_FIXED), the Nyx
  * shadow_memory.c:299-306 cold-start loop. Run under KVM + dirty ring with the
- * sf-rig dirty workload. Destructive (leaves guest RAM file-mapped); research. */
+ * dirty.elf workload. Destructive (leaves guest RAM file-mapped); research. */
 void hmp_sf_remap_all(Monitor *mon, const QDict *qdict)
 {
     sf_remap_all_run(mon);

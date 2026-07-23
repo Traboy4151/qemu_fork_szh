@@ -40,7 +40,7 @@ uint64_t sf_promote_copy_bytes;
 
 /* Write a device stream (方案 B) to <dir>/<name> and fsync it. The fsync is the
  * commit-point ordering guarantee for promote: the .dev must be durable BEFORE
- * its nodes.log line is appended (snapshot-tree.md §5.2), otherwise a crash after
+ * its nodes.log line is appended (snapshot-tree.md «promote:私有子树的渐进落盘»), otherwise a crash after
  * the (fsync'd) log append but before the .dev pages hit disk would leave the log
  * referencing a lost/short .dev → hard load failure. No-op when the node has no
  * stream (a diff whose capture was dropped, or capture failed): no file is written, the record's dev_len stays
@@ -105,7 +105,7 @@ static void sf_manifest_put_blocks(QDict *man)
  * NOT in manifest.json. manifest.json keeps only the tree-level header
  * (version/page_size/blocks/root_ram_len/exclude). The record is the single
  * on-disk contract shared by sf_snap_persist (full-tree sequential write) and
- * sf_snap_promote (one-line append = commit point) — snapshot-tree.md §5.1.
+ * sf_snap_promote (one-line append = commit point) — snapshot-tree.md «root file-backed + seal».
  *
  * Line = "<id> <parent> <depth> <kvm_tsc> <dev_len> <dev_crc> <crc08x>\n"
  * where <crc> = crc32c over the payload bytes (the 6 fields up to the last
@@ -308,7 +308,7 @@ int sf_snap_persist_prepare(const char *dir, const char *common_ref, Error **err
  * Replaces the old whole-tree truncate-and-rewrite: snapshot nodes are immutable, so
  * re-serializing already-persisted nodes was pure waste, and the two paths' divergent
  * bookkeeping forced the "don't mix persist/promote in one workdir" rule
- * (snapshot-tree.md §4). One mechanism now — promote — so that rule is gone. */
+ * (snapshot-tree.md «磁盘格式为什么这么定»). One mechanism now — promote — so that rule is gone. */
 int sf_snap_persist(SfSnapNode *root, const char *dir,
                     const char *common_ref, Error **errp)
 {
@@ -750,7 +750,7 @@ out:
  * complete line (terminated by '\n') must pass crc — a crc failure there is hard
  * corruption. The bytes after the final '\n' are a possibly-truncated tail: if
  * empty, fine; if it parses and crcs, accept it; if not, drop it (a crash wrote
- * a half line — snapshot-tree.md §5.1/§5.2). Parent records precede their
+ * a half line — snapshot-tree.md «root file-backed + seal» / «promote»). Parent records precede their
  * children in the log (enforced by promote's PERSISTED-ancestor invariant and
  * persist's pre-order walk), so file order is loadable.
  *

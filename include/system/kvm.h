@@ -611,7 +611,7 @@ void kvm_vcpufd_remove_change_notifier(NotifierWithReturn *n);
  * sf/ (M0-S dirty-page engine, Task 6) — minimal hooks for the stalefuzz
  * restore engine to collect KVM-dirtied guest pages. Implemented in
  * accel/kvm/kvm-all.c (needs the static reap machinery + KVMSlot layout).
- * Clean-room: no Nyx code; the engine that consumes these lives in sf/dirty/.
+ * Clean-room: no Nyx code; the engine that consumes these lives in sf/track/.
  */
 
 /* Callback given each currently-dirty guest page's host address. */

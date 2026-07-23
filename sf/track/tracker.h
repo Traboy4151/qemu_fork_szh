@@ -50,25 +50,30 @@ typedef struct {
  * by insertion + a page-index membership bitmap for O(1) dedup. src is filled
  * lazily and cached across rounds (only touched pages); this one structure
  * subsumes the old GHashTable src memo + dirty bitmap + HOT set.
- *  - BLIND (ALL_HOT): after_restore keeps pages writable (no reset); plan grows
+ *  - wp-all-every-n: after_restore keeps pages writable (no reset); plan grows
  *    to the active layer's footprint, drain goes ~empty in steady state.
- *    SF_RESET_EVERY_N=N (BLIND only): every N in-place restores, reset_ring+clear
- *    (n=1 ≡ FULL; n=0/unset = pure blind). Bounds long-run W drift (random spikes).
- *    SF_WARMUP_RESET=K (BLIND only): one-shot reset_ring+clear after K in-place
- *    rounds (shed cold-start first-window tax); then policy continues. Orthogonal
- *    to reset_every_n (warmup once @K, then every N). Aggregate steady from K+1.
+ *    SF_RESET_EVERY_N=N (this mode only, mandatory): every N in-place restores,
+ *    reset_ring+clear (n=1 ≡ FULL). Bounds long-run W drift (random spikes).
+ *    Required rather than defaulted because pure blind (never resetting) drifts
+ *    badly enough that it is not a defensible default (human call, 2026-07-23).
+ *    SF_WARMUP_RESET=K (this mode only): one-shot reset_ring+clear after K
+ *    in-place rounds (shed cold-start first-window tax); then policy continues.
+ *    Orthogonal to reset_every_n (warmup once @K, then every N). Steady from K+1.
  *  - FULL: after_restore resets + clears; next round ∝ this round's dirty.
  */
 /*
  * Dirty-tracking mode = fault scope × discovery (see tools/sf/arch/dirty-tracking.md).
  * One axis of "how much write-protection"; exit tax decreases top→bottom:
- *   SF_WP_ALL          reprotect all pages every round, fault-discover     (stock KVM)
- *   SF_WP_ALL_EVERY_N  reprotect all pages every N rounds, (re-)fault      (stock KVM)
- *                      N via SF_RESET_EVERY_N (n=1 ≡ WP_ALL, 0/unset = never = pure blind);
- *                      SF_WARMUP_RESET=K = one-shot full reprotect after K rounds.
- *   SF_NPT_SCAN        no reprotect, full NPT D-bit scan, precise          (patched KVM)
- *   SF_WP_COLD         reprotect only cold pages (eviction), NPT arena scan (patched KVM)
- * Resolved once from SF_DIRTY_DBIT (2→WP_COLD, 1→NPT_SCAN) + SF_BLIND (→WP_ALL_EVERY_N).
+ *   wp-all          reprotect all pages every round, fault-discover     (stock KVM)
+ *   wp-all-every-n  reprotect all pages every N rounds, (re-)fault      (stock KVM)
+ *                   N via SF_RESET_EVERY_N (mandatory; n=1 ≡ wp-all);
+ *                   SF_WARMUP_RESET=K = one-shot full reprotect after K rounds.
+ *   npt-scan        no reprotect, full NPT D-bit scan, precise          (patched KVM)
+ *   wp-cold         reprotect only cold pages (eviction), NPT arena scan (patched KVM)
+ *
+ * Selected by SF_DIRTY_TRACKING=<one of the four names above>, default wp-cold.
+ * wp-all is wp-all-every-n's n=1 case semantically; it stays a separate mode
+ * because it rides the KVM dirty ring directly and is the smallest code path.
  */
 typedef enum {
     SF_WP_ALL,
@@ -78,6 +83,17 @@ typedef enum {
 } SfTrackMode;
 
 SfTrackMode sf_track_mode(void);   /* env-resolved, cached */
+const char *sf_track_mode_name(SfTrackMode m);
+
+/*
+ * Check the selected mode against what this host can actually do, and exit(1)
+ * with a copy-pasteable command if it can't. Called once from machine_init_done
+ * — before any guest instruction — so a misconfigured run dies at startup
+ * rather than producing numbers under a mode nobody asked for. Never degrades
+ * silently: blind's W is a union, so falling back to it would quietly change
+ * what the measurement means.
+ */
+void sf_track_validate(void);
 
 /* D-bit backends (WP_COLD/NPT_SCAN): pages stay writable, dirty harvested via the
  * NPT D-bit ioctls — no dirty ring, no per-round reprotect. */

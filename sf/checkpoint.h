@@ -1,7 +1,7 @@
 /*
  * sf/checkpoint — guest→host CHECKPOINT channel ABI.
  *
- * Shared conceptually with the guest probe (tools/sf-rig/microvm/probe.c keeps
+ * Shared conceptually with the guest probe (tools/sf/test/initramfs/guest-src/probe.c keeps
  * its own copy of these constants — keep them in sync).
  */
 #ifndef SF_CHECKPOINT_H

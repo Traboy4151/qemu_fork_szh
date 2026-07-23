@@ -3,7 +3,7 @@
  * 2026-07-05-03-restore-semantics-implementation-progress.md §CHECKPOINT 通道
  * + 2026-07-07-m3-control-channel.md §5 slice 7).
  *
- * Terminal coherence mechanism (ARCHITECTURE.md §4.4/§5): snapshot AND restore
+ * Terminal coherence mechanism (tools/sf/arch/clock.md «CHECKPOINT 边界»): snapshot AND restore
  * execute on the vcpu thread at an I/O-exit boundary — the guest is naturally
  * quiescent there (single vCPU, out of KVM_RUN, BQL held), so no vm_stop crutch.
  *
@@ -41,6 +41,7 @@
 #include "sf/kvm_tsc.h"        /* sf_kvm_put_rax (outl reply in %rax, Nyx-style) */
 #include "sf/snap/node.h"      /* sf_active */
 #include "sf/param.h"          /* sf_param_setup / sf_param_stamp_header */
+#include "sf/track/tracker.h"  /* sf_track_validate: gate the mode at startup */
 
 /* sf_cp reply readback for the standalone (TCG) path: snapshot/restore/cold-start
  * all return the node id now (baked into %rax before capture), so g_sf_cp_reply
@@ -224,6 +225,11 @@ static void sf_cp_machine_done(Notifier *n, void *unused)
     /* Read startup config first: sf_control_init()->sf_gate_init() seeds gate
      * mode + resume timeout from it, and the boot cold-start below reads it. */
     sf_config_load();
+
+    /* Gate the dirty-tracking mode here — kvm_state is up, no guest instruction
+     * has run yet, so an unsupported mode dies at startup instead of yielding
+     * numbers under a mode nobody selected. */
+    sf_track_validate();
 
     memory_region_init_io(&sf_cp_io, NULL, &sf_cp_ops, NULL,
                           "sf-checkpoint", SF_CP_PORT_SIZE);

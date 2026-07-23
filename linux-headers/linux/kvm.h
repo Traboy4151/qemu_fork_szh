@@ -1014,6 +1014,14 @@ struct kvm_enable_cap {
 #define KVM_CAP_X86_APIC_BUS_CYCLES_NS 237
 #define KVM_CAP_X86_GUEST_MODE 238
 #define KVM_CAP_ARM_WRITABLE_IMP_ID_REGS 239
+
+/* sf wp-cold prerequisites (plan 2026-07-23). Bitmask from
+ * KVM_CHECK_EXTENSION(KVM_CAP_SF_NPT_DBIT) on /dev/kvm; 0 = stock KVM.
+ * Mirrors vendor/linux/sf-kvm-npt-dbit/sf-kvm.patch — keep in sync. */
+#define KVM_CAP_SF_NPT_DBIT 0x5f00
+#define KVM_SF_CAP_PRESENT	(1u << 0)	/* sf patch loaded */
+#define KVM_SF_CAP_TDP_MMU	(1u << 1)	/* tdp_mmu_enabled */
+#define KVM_SF_CAP_AD_BITS	(1u << 2)	/* hw A/D bits + AMD NPT */
 #define KVM_CAP_ARM_EL2 240
 #define KVM_CAP_ARM_EL2_E2H0 241
 #define KVM_CAP_RISCV_MP_STATE_RESET 242

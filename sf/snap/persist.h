@@ -7,7 +7,7 @@
  *   <dir>/nodes.log         append-only node log, one record per line:
  *                           id(parent composite)/parent/kind/depth/kvm_tsc/
  *                           dev_len/dev_crc + trailing crc32c; load drops a
- *                           truncated tail line (snapshot-tree.md §5.1).
+ *                           truncated tail line (snapshot-tree.md «root file-backed + seal»).
  *   <dir>/root.ram          root full-RAM shadow, raw block-order平铺(no hdr)
  *   <dir>/root.dev          root device stream (stock vmstate; 方案 B), if kept
  *   <dir>/nodes/<id>.ram    each non-root diff store (SfRamStore FILE format)
@@ -47,7 +47,7 @@ extern uint64_t sf_promote_copy_bytes;
  * node's RAM store is switched to file backing, its device stream is written,
  * then exactly one record is appended to nodes.log (the commit point). The log
  * is never rewritten, so sibling branches promoted before/after are preserved
- * (snapshot-tree.md §5.1). Root promote also writes the manifest.json header.
+ * (snapshot-tree.md «root file-backed + seal»). Root promote also writes the manifest.json header.
  * @common_ref != NULL = two-dir promote into a worker's private_dir: a common
  * ancestor's prefix is assumed present read-only in common_dir and not
  * re-validated here (plan 04 §2.2). NULL = single-dir (verify the full prefix). */
