@@ -407,8 +407,8 @@ void sf_track_validate(void)
 
     if (mode == SF_WP_ALL_EVERY_N && !getenv("SF_RESET_EVERY_N")) {
         error_report("sf: SF_DIRTY_TRACKING=wp-all-every-n needs SF_RESET_EVERY_N=<N> "
-                     "(reprotect every N in-place restores). Pure blind never "
-                     "reprotects and its W drifts, so there is no safe default.");
+                     "(reprotect every N in-place restores; N=0 = pure blind). "
+                     "Pure blind's W drifts, so it has to be asked for, not defaulted.");
         exit(1);
     }
 

@@ -53,9 +53,10 @@ typedef struct {
  *  - wp-all-every-n: after_restore keeps pages writable (no reset); plan grows
  *    to the active layer's footprint, drain goes ~empty in steady state.
  *    SF_RESET_EVERY_N=N (this mode only, mandatory): every N in-place restores,
- *    reset_ring+clear (n=1 ≡ FULL). Bounds long-run W drift (random spikes).
- *    Required rather than defaulted because pure blind (never resetting) drifts
- *    badly enough that it is not a defensible default (human call, 2026-07-23).
+ *    reset_ring+clear (n=1 ≡ FULL, n=0 = never = pure blind). Bounds long-run W
+ *    drift (random spikes). Required rather than defaulted because pure blind
+ *    drifts badly enough not to be a defensible default (human call 2026-07-23)
+ *    — N=0 stays reachable, it just has to be asked for.
  *    SF_WARMUP_RESET=K (this mode only): one-shot reset_ring+clear after K
  *    in-place rounds (shed cold-start first-window tax); then policy continues.
  *    Orthogonal to reset_every_n (warmup once @K, then every N). Steady from K+1.
