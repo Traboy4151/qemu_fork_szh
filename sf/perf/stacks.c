@@ -1,0 +1,137 @@
+/*
+ * sf/perf/stacks — guest stack sampler sink. See stacks.h. Clean-room.
+ */
+#include "qemu/osdep.h"
+#include <linux/kvm.h>
+#include "qemu/error-report.h"
+#include "qemu/timer.h"
+#include "system/kvm.h"
+#include "system/system.h"   /* qemu_add_exit_notifier: final drain */
+#include "sf/perf/stacks.h"
+
+#define SF_STACK_BATCH 4096    /* samples drained per ioctl (~2.3 MB) */
+
+static int                        g_fd = -1;
+static QEMUTimer                 *g_timer;
+static int64_t                    g_period_ms;
+static struct kvm_sf_stack_sample *g_batch;
+static uint64_t                   g_written;
+
+static void sf_stacks_drain(void)
+{
+    for (;;) {
+        struct kvm_sf_stack_harvest h = {
+            .buf = (uint64_t)(uintptr_t)g_batch,
+            .cap = SF_STACK_BATCH,
+        };
+        ssize_t want;
+        int r = kvm_vm_ioctl(kvm_state, KVM_SF_STACK_HARVEST, &h);
+
+        if (r < 0) {
+            error_report("sf-stacks: harvest failed: %s", strerror(-r));
+            return;
+        }
+        if (!h.count) {
+            return;
+        }
+        want = (ssize_t)h.count * sizeof(*g_batch);
+        if (write(g_fd, g_batch, want) != want) {
+            /* Losing samples silently would make a thin stack look like a real
+             * measurement. Stop the sampler instead. */
+            error_report("sf-stacks: short write, disarming: %s", strerror(errno));
+            g_fd = -1;
+            return;
+        }
+        g_written += h.count;
+        if (h.count < SF_STACK_BATCH) {
+            return;
+        }
+    }
+}
+
+static void sf_stacks_tick(void *unused)
+{
+    if (g_fd < 0) {
+        return;
+    }
+    sf_stacks_drain();
+    timer_mod(g_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + g_period_ms);
+}
+
+static void sf_stacks_exit(Notifier *n, void *unused)
+{
+    struct kvm_sf_stack_arm off = { .hz = 0 };
+    struct kvm_sf_stack_harvest h = { .buf = (uint64_t)(uintptr_t)g_batch, .cap = 0 };
+
+    if (g_fd < 0) {
+        return;
+    }
+    kvm_vm_ioctl(kvm_state, KVM_SF_STACK_ARM, &off);
+    sf_stacks_drain();
+    /* cap=0 harvests nothing but returns the counters — a drop is a hole in the
+     * profile, so say so rather than let a thinner-than-expected result pass. */
+    if (kvm_vm_ioctl(kvm_state, KVM_SF_STACK_HARVEST, &h) == 0 && h.dropped) {
+        error_report("sf-stacks: WARNING %" PRIu64 " samples dropped (ring too small "
+                     "or SF_STACK_FLUSH_MS too long)", (uint64_t)h.dropped);
+    }
+    fprintf(stderr, "sf-stacks: wrote %" PRIu64 " samples\n", g_written);
+    close(g_fd);
+    g_fd = -1;
+}
+
+static Notifier sf_stacks_exit_notifier = { .notify = sf_stacks_exit };
+
+void sf_stacks_init(void)
+{
+    const char *hz_s = getenv("SF_STACK_HZ");
+    const char *out = getenv("SF_STACK_OUT");
+    struct kvm_sf_stack_arm arm;
+    SfStackFileHdr hdr;
+    g_autofree char *path = NULL;
+    uint32_t hz;
+    int r;
+
+    if (!hz_s || !hz_s[0] || !(hz = (uint32_t)strtoul(hz_s, NULL, 10))) {
+        return;
+    }
+    if (!out || !out[0]) {
+        error_report("sf-stacks: SF_STACK_HZ set but SF_STACK_OUT missing");
+        exit(1);
+    }
+
+    arm.hz = hz;
+    arm.max_frames = (uint32_t)strtoul(getenv("SF_STACK_FRAMES") ?: "0", NULL, 10);
+    arm.ring_cap = (uint32_t)strtoul(getenv("SF_STACK_RING") ?: "0", NULL, 10);
+    arm.pad = 0;
+    g_period_ms = (int64_t)strtoll(getenv("SF_STACK_FLUSH_MS") ?: "100", NULL, 10);
+    if (g_period_ms <= 0) {
+        g_period_ms = 100;
+    }
+
+    path = g_strdup_printf("%s.%d.sfstk", out, getpid());
+    g_fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    if (g_fd < 0) {
+        error_report("sf-stacks: open %s: %s", path, strerror(errno));
+        exit(1);
+    }
+    memcpy(hdr.magic, SF_STACK_FILE_MAGIC, sizeof(hdr.magic));
+    hdr.rec_bytes = sizeof(struct kvm_sf_stack_sample);
+    hdr.max_frames = arm.max_frames ?: KVM_SF_STACK_MAX_FRAMES;
+    if (write(g_fd, &hdr, sizeof(hdr)) != sizeof(hdr)) {
+        error_report("sf-stacks: header write failed: %s", strerror(errno));
+        exit(1);
+    }
+
+    g_batch = g_malloc(SF_STACK_BATCH * sizeof(*g_batch));
+    r = kvm_vm_ioctl(kvm_state, KVM_SF_STACK_ARM, &arm);
+    if (r < 0) {
+        error_report("sf-stacks: KVM_SF_STACK_ARM failed: %s (sf-kvm patch with the "
+                     "stack sampler loaded?)", strerror(-r));
+        exit(1);
+    }
+    qemu_add_exit_notifier(&sf_stacks_exit_notifier);
+    g_timer = timer_new_ms(QEMU_CLOCK_REALTIME, sf_stacks_tick, NULL);
+    timer_mod(g_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + g_period_ms);
+    fprintf(stderr, "sf-stacks: armed hz=%u frames=%u ring=%u flush=%" PRId64 "ms -> %s\n",
+            hz, hdr.max_frames, arm.ring_cap ?: 16384, g_period_ms, path);
+}

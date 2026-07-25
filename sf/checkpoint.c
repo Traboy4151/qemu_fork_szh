@@ -42,6 +42,7 @@
 #include "sf/snap/node.h"      /* sf_active */
 #include "sf/param.h"          /* sf_param_setup / sf_param_stamp_header */
 #include "sf/track/tracker.h"  /* sf_track_validate: gate the mode at startup */
+#include "sf/perf/stacks.h"    /* sf_stacks_init: guest stack sampler sink */
 
 /* sf_cp reply readback for the standalone (TCG) path: snapshot/restore/cold-start
  * all return the node id now (baked into %rax before capture), so g_sf_cp_reply
@@ -245,6 +246,9 @@ static void sf_cp_machine_done(Notifier *n, void *unused)
     /* Attach the host control channel if a -chardev id "sfctl" is present; when
      * absent the port keeps its standalone guest-driven behavior. */
     sf_control_init();
+
+    /* Guest stack sampler (plan 2026-07-25-01): off unless SF_STACK_HZ is set. */
+    sf_stacks_init();
 
     /* sf-param region: on the setup/builder run (no boot cold-start) establish
      * the predefined no_restore region host-side (exclude + file remap + stamp

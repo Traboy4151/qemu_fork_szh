@@ -3,6 +3,7 @@ system_ss.add(files(
   'checkpoint.c',
   'param.c',
   'perf/hwcounters.c',
+  'perf/stacks.c',
   'control/channel.c',
   'control/gate.c',
   'control/config.c',

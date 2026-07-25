@@ -622,6 +622,40 @@ struct kvm_sf_arena_hdr {
 #define KVM_SF_ARENA_FLAG_ENTFULL 0x1u
 #define KVM_SF_ARENA_FLAG_OUTFULL 0x2u
 
+/* sf guest stack sampler (plan 2026-07-25-01). An hrtimer kicks the vCPU out of
+ * guest mode; at the (preemptible, vCPU-thread) exit boundary KVM snapshots
+ * RIP/RSP/RBP/CR3/R14 and walks the guest frame-pointer chain through the
+ * software page-table walker, so host `perf kvm --guest` no longer stops at the
+ * leaf RIP. Fixed-stride records: userspace parses the file as an array. */
+#define KVM_SF_STACK_MAX_FRAMES 64
+
+struct kvm_sf_stack_sample {
+	__u64 ts_ns;	/* ktime_get_ns() (CLOCK_MONOTONIC) at sample time */
+	__u64 cr3;	/* address-space id — separates same-base guest binaries */
+	__u64 rip;
+	__u64 rsp;
+	__u64 rbp;
+	__u64 r14;	/* Go 1.17+ amd64 internal ABI: current g (P3 uses it) */
+	__u32 vcpu_id;
+	__u32 nframes;	/* frames[0] = rip; the rest are return addresses */
+	__u64 frames[KVM_SF_STACK_MAX_FRAMES];
+};
+
+struct kvm_sf_stack_arm {
+	__u32 hz;		/* in: sample rate; 0 = disarm */
+	__u32 max_frames;	/* in: frames per sample (0 = MAX_FRAMES) */
+	__u32 ring_cap;		/* in: ring size in samples (0 = 16384) */
+	__u32 pad;
+};
+
+struct kvm_sf_stack_harvest {
+	__u64 buf;	/* in: user struct kvm_sf_stack_sample[cap] */
+	__u32 cap;	/* in: capacity in samples */
+	__u32 count;	/* out: samples written */
+	__u64 dropped;	/* out: cumulative ring-full drops */
+	__u64 taken;	/* out: cumulative samples taken */
+};
+
 /* for KVM_SET_SIGNAL_MASK */
 struct kvm_signal_mask {
 	__u32 len;
@@ -1022,6 +1056,7 @@ struct kvm_enable_cap {
 #define KVM_SF_CAP_PRESENT	(1u << 0)	/* sf patch loaded */
 #define KVM_SF_CAP_TDP_MMU	(1u << 1)	/* tdp_mmu_enabled */
 #define KVM_SF_CAP_AD_BITS	(1u << 2)	/* hw A/D bits + AMD NPT */
+#define KVM_SF_CAP_STACK	(1u << 3)	/* guest stack sampler, plan 2026-07-25-01 */
 #define KVM_CAP_ARM_EL2 240
 #define KVM_CAP_ARM_EL2_E2H0 241
 #define KVM_CAP_RISCV_MP_STATE_RESET 242
@@ -1483,6 +1518,9 @@ struct kvm_enc_region {
 #define KVM_SF_REPROTECT_ALL         _IO(KVMIO, 0xec)
 /* sf guest TSC freeze (plan 2026-07-03-03) */
 #define KVM_SF_TSC_FREEZE            _IO(KVMIO, 0xed)
+/* sf guest stack sampler (plan 2026-07-25-01): arm/disarm + harvest the ring. */
+#define KVM_SF_STACK_ARM             _IOW(KVMIO, 0xee, struct kvm_sf_stack_arm)
+#define KVM_SF_STACK_HARVEST         _IOWR(KVMIO, 0xef, struct kvm_sf_stack_harvest)
 
 /* Available with KVM_CAP_HYPERV_CPUID (vcpu) / KVM_CAP_SYS_HYPERV_CPUID (system) */
 #define KVM_GET_SUPPORTED_HV_CPUID _IOWR(KVMIO, 0xc1, struct kvm_cpuid2)
