@@ -70,9 +70,24 @@ static void sf_stacks_exit(Notifier *n, void *unused)
     sf_stacks_drain();
     /* cap=0 harvests nothing but returns the counters — a drop is a hole in the
      * profile, so say so rather than let a thinner-than-expected result pass. */
-    if (kvm_vm_ioctl(kvm_state, KVM_SF_STACK_HARVEST, &h) == 0 && h.dropped) {
-        error_report("sf-stacks: WARNING %" PRIu64 " samples dropped (ring too small "
-                     "or SF_STACK_FLUSH_MS too long)", (uint64_t)h.dropped);
+    if (kvm_vm_ioctl(kvm_state, KVM_SF_STACK_HARVEST, &h) == 0) {
+        SfStackFileTrailer tr;
+
+        if (h.dropped) {
+            error_report("sf-stacks: WARNING %" PRIu64 " samples dropped (ring too small "
+                         "or SF_STACK_FLUSH_MS too long)", (uint64_t)h.dropped);
+        }
+        /* plan 2026-07-26-02: closes the file for an offline self-consistency
+         * check (no live QEMU/ioctl needed to read these). Best-effort — a
+         * killed QEMU leaves no trailer, and that is fine (see stacks.h). */
+        memcpy(tr.magic, SF_STACK_FILE_TRAILER_MAGIC, sizeof(tr.magic));
+        tr.end_tsc_wall = h.now_tsc_wall;
+        tr.end_cyc_guest = h.now_cyc_guest;
+        tr.taken = h.taken;
+        tr.dropped = h.dropped;
+        if (write(g_fd, &tr, sizeof(tr)) != sizeof(tr)) {
+            error_report("sf-stacks: trailer write failed: %s", strerror(errno));
+        }
     }
     fprintf(stderr, "sf-stacks: wrote %" PRIu64 " samples\n", g_written);
     close(g_fd);
@@ -86,6 +101,7 @@ void sf_stacks_init(void)
     const char *hz_s = getenv("SF_STACK_HZ");
     const char *out = getenv("SF_STACK_OUT");
     struct kvm_sf_stack_arm arm;
+    struct kvm_sf_stack_harvest h0;
     SfStackFileHdr hdr;
     g_autofree char *path = NULL;
     uint32_t hz;
@@ -114,14 +130,9 @@ void sf_stacks_init(void)
         error_report("sf-stacks: open %s: %s", path, strerror(errno));
         exit(1);
     }
-    memcpy(hdr.magic, SF_STACK_FILE_MAGIC, sizeof(hdr.magic));
-    hdr.rec_bytes = sizeof(struct kvm_sf_stack_sample);
-    hdr.max_frames = arm.max_frames ?: KVM_SF_STACK_MAX_FRAMES;
-    if (write(g_fd, &hdr, sizeof(hdr)) != sizeof(hdr)) {
-        error_report("sf-stacks: header write failed: %s", strerror(errno));
-        exit(1);
-    }
 
+    /* plan 2026-07-26-02: arm BEFORE the header write (was after) — the header
+     * now carries the arm baseline/tsc_khz, which only exist once armed. */
     g_batch = g_malloc(SF_STACK_BATCH * sizeof(*g_batch));
     r = kvm_vm_ioctl(kvm_state, KVM_SF_STACK_ARM, &arm);
     if (r < 0) {
@@ -129,9 +140,32 @@ void sf_stacks_init(void)
                      "stack sampler loaded?)", strerror(-r));
         exit(1);
     }
+
+    /* cap=0 harvests no records but still returns the counters — same trick
+     * sf_stacks_exit() uses. This is the only place these two values are
+     * read; they never change again until the next arm. */
+    h0 = (struct kvm_sf_stack_harvest){ .buf = (uint64_t)(uintptr_t)g_batch, .cap = 0 };
+    r = kvm_vm_ioctl(kvm_state, KVM_SF_STACK_HARVEST, &h0);
+    if (r < 0) {
+        error_report("sf-stacks: post-arm harvest failed: %s", strerror(-r));
+        exit(1);
+    }
+
+    memcpy(hdr.magic, SF_STACK_FILE_MAGIC, sizeof(hdr.magic));
+    hdr.rec_bytes = sizeof(struct kvm_sf_stack_sample);
+    hdr.max_frames = arm.max_frames ?: KVM_SF_STACK_MAX_FRAMES;
+    hdr.arm_tsc_wall = h0.arm_tsc_wall;
+    hdr.tsc_khz = h0.tsc_khz;
+    hdr.pad = 0;
+    if (write(g_fd, &hdr, sizeof(hdr)) != sizeof(hdr)) {
+        error_report("sf-stacks: header write failed: %s", strerror(errno));
+        exit(1);
+    }
+
     qemu_add_exit_notifier(&sf_stacks_exit_notifier);
     g_timer = timer_new_ms(QEMU_CLOCK_REALTIME, sf_stacks_tick, NULL);
     timer_mod(g_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + g_period_ms);
-    fprintf(stderr, "sf-stacks: armed hz=%u frames=%u ring=%u flush=%" PRId64 "ms -> %s\n",
-            hz, hdr.max_frames, arm.ring_cap ?: 16384, g_period_ms, path);
+    fprintf(stderr, "sf-stacks: armed hz=%u frames=%u ring=%u flush=%" PRId64 "ms "
+                     "tsc_khz=%u -> %s\n",
+            hz, hdr.max_frames, arm.ring_cap ?: 16384, g_period_ms, hdr.tsc_khz, path);
 }

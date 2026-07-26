@@ -15,20 +15,48 @@
  *   SF_STACK_RING      kernel ring size in samples (default 16384)
  *   SF_STACK_FLUSH_MS  drain period (default 100)
  *
- * File format: a 16-byte header then raw struct kvm_sf_stack_sample records.
+ * File format (plan 2026-07-26-02 bumped it): a 32-byte header, then raw
+ * struct kvm_sf_stack_sample records, then an optional 40-byte trailer.
+ * The header carries the KVM_SF_STACK_ARM baseline (arm_tsc_wall) and the
+ * host TSC frequency (tsc_khz) — both needed to turn every record's
+ * tsc_wall/cyc_guest into a time-weighted profile, and both otherwise only
+ * readable live via KVM_SF_STACK_HARVEST, which an offline analyzer reading
+ * an archived .sfstk has no QEMU process left to ask. The trailer carries
+ * the final counters (end_tsc_wall/end_cyc_guest/taken/dropped) so a
+ * self-consistency check can run without a live ioctl. A QEMU killed
+ * mid-run leaves no trailer — that is expected, not corruption: a reader
+ * missing the trailer just cannot audit the tail and says so.
  *
  * Include qemu/osdep.h before this header.
  */
 #ifndef SF_PERF_STACKS_H
 #define SF_PERF_STACKS_H
 
-#define SF_STACK_FILE_MAGIC "SFSTACK1"
+#define SF_STACK_FILE_MAGIC "SFSTACK2"
+#define SF_STACK_FILE_TRAILER_MAGIC "SFSTKEND"
 
 typedef struct {
     char     magic[8];      /* SF_STACK_FILE_MAGIC, no NUL */
     uint32_t rec_bytes;     /* sizeof(struct kvm_sf_stack_sample) */
     uint32_t max_frames;    /* frames the kernel was told to walk */
+    uint64_t arm_tsc_wall;  /* raw rdtsc() at KVM_SF_STACK_ARM: every record's
+                              * tsc_wall baseline (KVM_SF_STACK_HARVEST's
+                              * arm_tsc_wall, read once right after arming) */
+    uint32_t tsc_khz;       /* host TSC frequency (KVM_SF_STACK_HARVEST's
+                              * tsc_khz) — converts tsc_wall/cyc_guest deltas
+                              * to time without a hardcoded constant */
+    uint32_t pad;
 } SfStackFileHdr;
+
+/* Written once at exit, after the final drain — see sf_stacks_exit(). Absent
+ * if QEMU was killed instead of exiting cleanly. */
+typedef struct {
+    char     magic[8];       /* SF_STACK_FILE_TRAILER_MAGIC, no NUL */
+    uint64_t end_tsc_wall;   /* KVM_SF_STACK_HARVEST's now_tsc_wall at exit */
+    uint64_t end_cyc_guest;  /* now_cyc_guest at exit, summed over every vCPU */
+    uint64_t taken;          /* cumulative samples taken (kernel-side) */
+    uint64_t dropped;        /* cumulative ring-full drops (kernel-side) */
+} SfStackFileTrailer;
 
 /* Arm the sampler if SF_STACK_HZ says so; no-op otherwise. Call once at
  * machine_init_done, after kvm_state is up. */

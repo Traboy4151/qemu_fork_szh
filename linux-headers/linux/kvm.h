@@ -629,6 +629,15 @@ struct kvm_sf_arena_hdr {
  * leaf RIP. Fixed-stride records: userspace parses the file as an array. */
 #define KVM_SF_STACK_MAX_FRAMES 64
 
+/* plan 2026-07-26-02: time-weighting. Every sample now also carries the raw host
+ * TSC it was taken at (tsc_wall) and this vCPU's running guest-execution-cycle
+ * total (cyc_guest), so an analyzer can turn "one sample = one unit" into "one
+ * sample = however much time it represents": Δwall (real elapsed) and Δguest
+ * (guest actually ran) between consecutive same-vCPU samples give Δhost = Δwall
+ * − Δguest, i.e. how long the host spent handling the exit that produced this
+ * sample. in_guest says whether the vCPU was still in guest mode at the tick
+ * that triggered this sample (see the kernel-side hrtimer callback comment for
+ * why it can be stale-but-correct during a long host stall). */
 struct kvm_sf_stack_sample {
 	__u64 ts_ns;	/* ktime_get_ns() (CLOCK_MONOTONIC) at sample time */
 	__u64 cr3;	/* address-space id — separates same-base guest binaries */
@@ -638,6 +647,26 @@ struct kvm_sf_stack_sample {
 	__u64 r14;	/* Go 1.17+ amd64 internal ABI: current g (P3 uses it) */
 	__u32 vcpu_id;
 	__u32 nframes;	/* frames[0] = rip; the rest are return addresses */
+	__u64 tsc_wall;	/* raw rdtsc() at sample time — NOT kvm_read_l1_tsc()
+			 * converted, so it stays comparable across samples without
+			 * unwinding any guest-visible tsc_offset/tsc-freeze state */
+	__u64 cyc_guest; /* this vCPU's accumulated guest-execution cycle as of
+			  * this sample: Σ(exit_tsc − entry_tsc) over every guest
+			  * -mode session completed since KVM_SF_STACK_ARM */
+	__u8  in_guest;	/* 1 if IN_GUEST_MODE at the tick that produced this
+			 * sample (latched on the first tick of a possibly-
+			 * coalesced host-stall run — see sf_stack_timer_fn) */
+	__u8  pad[3];
+	__u32 seq;	/* this vCPU's sampling-attempt sequence number: bumped on
+			 * EVERY attempt since KVM_SF_STACK_ARM, including ones
+			 * dropped for ring-full. cyc_guest's absolute-counter
+			 * telescoping identity always closes across a drop (that
+			 * is the point of it), so it cannot by itself tell "no
+			 * drop happened" from "a drop happened and got silently
+			 * absorbed into this sample's Δ" — a gap in seq between
+			 * two consecutive RECORDED samples is what tells them
+			 * apart, so the analyzer can discard that Δ interval
+			 * instead of attributing it to whichever stack landed */
 	__u64 frames[KVM_SF_STACK_MAX_FRAMES];
 };
 
@@ -654,6 +683,29 @@ struct kvm_sf_stack_harvest {
 	__u32 count;	/* out: samples written */
 	__u64 dropped;	/* out: cumulative ring-full drops */
 	__u64 taken;	/* out: cumulative samples taken */
+	__u64 arm_tsc_wall;	/* out: raw rdtsc() at KVM_SF_STACK_ARM — every
+				 * sample's tsc_wall baseline, host TSC being one
+				 * clock domain shared by every vCPU */
+	__u64 now_tsc_wall;	/* out: raw rdtsc() taken during THIS harvest call
+				 * — ground truth wall time elapsed since arm,
+				 * independent of whether trailing samples were
+				 * ring-dropped */
+	__u64 now_cyc_guest;	/* out: live read of accumulated guest cycle at THIS
+				 * harvest call, SUMMED over every vCPU (today's
+				 * device is single-vCPU, so this is that one vCPU's
+				 * value, but the field is a sum on purpose — no
+				 * "which vCPU" ambiguity to grow into later). Σ over
+				 * the samples this call actually returned (via
+				 * consecutive cyc_guest deltas) vs. this field is
+				 * how much a ring-full drop hid — see the
+				 * kernel-side comment on sf_stack_harvest() for why
+				 * it is exact even across drops */
+	__u32 tsc_khz;		/* out: host tsc_khz (the global kernel-measured
+				 * one, not vcpu->arch.virtual_tsc_khz) — tsc_wall/
+				 * cyc_guest are raw host rdtsc(), so this is the
+				 * frequency that converts them to time, saving
+				 * userspace from hardcoding a constant */
+	__u32 pad;
 };
 
 /* for KVM_SET_SIGNAL_MASK */
