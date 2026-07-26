@@ -37,8 +37,15 @@ static void sf_stacks_drain(void)
         want = (ssize_t)h.count * sizeof(*g_batch);
         if (write(g_fd, g_batch, want) != want) {
             /* Losing samples silently would make a thin stack look like a real
-             * measurement. Stop the sampler instead. */
+             * measurement. Stop the sampler for real — the kernel side too:
+             * leaving it armed would keep kicking the vCPU at SF_STACK_HZ
+             * (pure perturbation) with nobody collecting. The truncated file
+             * has no trailer, which is the designed "cannot audit" outcome. */
+            struct kvm_sf_stack_arm off = { .hz = 0 };
+
             error_report("sf-stacks: short write, disarming: %s", strerror(errno));
+            kvm_vm_ioctl(kvm_state, KVM_SF_STACK_ARM, &off);
+            close(g_fd);
             g_fd = -1;
             return;
         }
@@ -105,9 +112,21 @@ void sf_stacks_init(void)
     SfStackFileHdr hdr;
     g_autofree char *path = NULL;
     uint32_t hz;
+    char *end;
     int r;
 
-    if (!hz_s || !hz_s[0] || !(hz = (uint32_t)strtoul(hz_s, NULL, 10))) {
+    if (!hz_s || !hz_s[0]) {
+        return;
+    }
+    /* A typo'd value ("4khz") must not silently mean "off": the recipe's provenance
+     * records the raw env, so a silent no-arm here would leave a fingerprint that
+     * claims the sampler ran when it didn't. Unset/empty/"0" = off; garbage = die. */
+    hz = (uint32_t)strtoul(hz_s, &end, 10);
+    if (*end) {
+        error_report("sf-stacks: SF_STACK_HZ=\"%s\" is not a number", hz_s);
+        exit(1);
+    }
+    if (!hz) {
         return;
     }
     if (!out || !out[0]) {
