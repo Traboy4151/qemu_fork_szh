@@ -111,6 +111,23 @@ static void sf_stacks_exit(Notifier *n, void *unused)
             error_report("sf-stacks: WARNING %" PRIu64 " samples dropped (ring too small "
                          "or SF_STACK_FLUSH_MS too long)", (uint64_t)h.dropped);
         }
+        /* plan 2026-07-28-02: frame-table verdict. seam_bad is not a quality
+         * metric to eyeball later — nonzero means the table and the running
+         * guest kernel are different builds, so every frame it put back is
+         * suspect. Shout, do not whisper. */
+        if (h.ftab_hits || h.ftab_ret_hits || h.ftab_seam_bad) {
+            fprintf(stderr, "sf-stacks: frame table put back %" PRIu64 " frames "
+                    "(%" PRIu64 " via ret), seam_bad=%" PRIu64 "\n",
+                    (uint64_t)h.ftab_hits, (uint64_t)h.ftab_ret_hits,
+                    (uint64_t)h.ftab_seam_bad);
+        }
+        if (h.ftab_seam_bad) {
+            error_report("sf-stacks: WARNING seam self-check failed %" PRIu64 " times — "
+                         "the frame table does not match the running guest kernel. "
+                         "Regenerate it from THIS guest's vmlinux; the recovered "
+                         "frames in this profile are not trustworthy.",
+                         (uint64_t)h.ftab_seam_bad);
+        }
         /* plan 2026-07-26-02: closes the file for an offline self-consistency
          * check (no live QEMU/ioctl needed to read these). Best-effort — a
          * killed QEMU leaves no trailer, and that is fine (see stacks.h). */

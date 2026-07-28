@@ -733,6 +733,11 @@ struct kvm_sf_stack_harvest {
 				 * frequency that converts them to time, saving
 				 * userspace from hardcoding a constant */
 	__u32 pad;
+	/* plan 2026-07-28-02 frame-table counters; seam_bad != 0 = the table and the
+	 * running kernel are different builds, so the profile is wrong not noisy. */
+	__u64 ftab_hits;
+	__u64 ftab_ret_hits;
+	__u64 ftab_seam_bad;
 };
 
 /* for KVM_SET_SIGNAL_MASK */
