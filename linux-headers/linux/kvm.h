@@ -733,11 +733,27 @@ struct kvm_sf_stack_harvest {
 				 * frequency that converts them to time, saving
 				 * userspace from hardcoding a constant */
 	__u32 pad;
-	/* plan 2026-07-28-02 frame-table counters; seam_bad != 0 = the table and the
-	 * running kernel are different builds, so the profile is wrong not noisy. */
-	__u64 ftab_hits;
-	__u64 ftab_ret_hits;
-	__u64 ftab_seam_bad;
+	/* plan 2026-07-28-02, frame table (KVM_SF_FRAME_TABLE). Cumulative since
+	 * the table was installed. seam_bad is the one that matters: it counts
+	 * places where the table-recovered frame and the plain frame-pointer chain
+	 * disagree about the frame ABOVE the recovered one, i.e. where the table
+	 * and the running kernel are not the same build. Nonzero means the profile
+	 * is wrong, not noisy — a counter nobody can read is a counter that does
+	 * not exist, which is why these are out here and not just in dmesg. */
+	__u64 ftab_hits;	/* out: frames put back via the table */
+	__u64 ftab_ret_hits;	/* out: epilogue frames recovered via the ret opcode */
+	__u64 ftab_seam_bad;	/* out: seam self-check failures — MUST be 0 */
+	/* T4a: the entry/exit assembly (ORC_TYPE_REGS / REGS_PARTIAL) where the
+	 * chain used to terminate — i.e. exactly where "who took this fault" lives. */
+	__u64 ftab_regs_hits;	/* out: register frames decoded via the table */
+	__u64 ftab_regs_partial;/* out: of those, iret-only ones continued on an
+				 * assumed-still-valid rbp (an assumption T4's
+				 * ground-truth pass has to judge) */
+	/* ① top-of-stack pt_regs, split by failure mode: one merged "no user
+	 * context" number hides which way it is failing. */
+	__u64 top_regs_ok;
+	__u64 top_regs_no_read;	/* out: rsp not on a mapped thread stack (IRQ/IST) */
+	__u64 top_regs_not_user;/* out: readable but not a user frame (kernel thread) */
 };
 
 /* for KVM_SET_SIGNAL_MASK */
@@ -1608,7 +1624,7 @@ struct kvm_enc_region {
  * tools/sf/analysis/gen_frame_table.py. Must match the running guest kernel — a
  * stale table silently attributes wrong callers. */
 struct kvm_sf_frame_table {
-	__u64 blob;	/* in: user pointer to the SFWTAB1 image; 0 = drop the table */
+	__u64 blob;	/* in: user pointer to the SFWTAB2 image; 0 = drop the table */
 	__u32 len;	/* in: image bytes */
 	__u32 pad;
 };

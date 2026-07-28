@@ -115,11 +115,24 @@ static void sf_stacks_exit(Notifier *n, void *unused)
          * metric to eyeball later — nonzero means the table and the running
          * guest kernel are different builds, so every frame it put back is
          * suspect. Shout, do not whisper. */
-        if (h.ftab_hits || h.ftab_ret_hits || h.ftab_seam_bad) {
+        if (h.ftab_hits || h.ftab_ret_hits || h.ftab_seam_bad || h.ftab_regs_hits) {
             fprintf(stderr, "sf-stacks: frame table put back %" PRIu64 " frames "
-                    "(%" PRIu64 " via ret), seam_bad=%" PRIu64 "\n",
+                    "(%" PRIu64 " via ret, %" PRIu64 " register frames of which "
+                    "%" PRIu64 " iret-only), seam_bad=%" PRIu64 "\n",
                     (uint64_t)h.ftab_hits, (uint64_t)h.ftab_ret_hits,
+                    (uint64_t)h.ftab_regs_hits, (uint64_t)h.ftab_regs_partial,
                     (uint64_t)h.ftab_seam_bad);
+        }
+        /* plan 2026-07-28-02 ①: how often the user context was recovered from the
+         * top of the thread stack, and why it was not. Reported unconditionally
+         * once anything was sampled — "no user context" that quietly grew from 2%
+         * to 40% is exactly what a silent counter would hide. */
+        if (h.top_regs_ok || h.top_regs_no_read || h.top_regs_not_user) {
+            fprintf(stderr, "sf-stacks: top-of-stack pt_regs: %" PRIu64 " recovered, "
+                    "%" PRIu64 " unreadable (IRQ/IST stack), %" PRIu64 " not a user "
+                    "frame (kernel thread)\n",
+                    (uint64_t)h.top_regs_ok, (uint64_t)h.top_regs_no_read,
+                    (uint64_t)h.top_regs_not_user);
         }
         if (h.ftab_seam_bad) {
             error_report("sf-stacks: WARNING seam self-check failed %" PRIu64 " times — "
