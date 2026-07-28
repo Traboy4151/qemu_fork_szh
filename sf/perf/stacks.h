@@ -17,14 +17,15 @@
  *   SF_STACK_BYTES     raw guest kernel-stack bytes captured per CPL=0 sample
  *                      (default 0 = off). Feeds offline ORC unwinding — the
  *                      frame-pointer walk cannot cross into ORC-built kernel
- *                      code. Costs ring memory (cap * stride) and file size on
- *                      EVERY record, not just kernel ones, since the stride is
- *                      fixed for the session.
+ *                      code. Costs ring memory (cap * stride, fixed stride so the
+ *                      producer stays O(1)); on disk only the CPL=0 records pay.
  *
- * File format (plan 2026-07-28-01 bumped it): a 32-byte header, then records of
- * hdr.rec_bytes + hdr.stack_bytes each (a struct kvm_sf_stack_sample followed by
- * that many raw stack bytes, of which only the record's own nstack are defined),
- * then an optional 40-byte trailer.
+ * File format (SFSTACK4): a 32-byte header, then VARIABLE-LENGTH records — each is
+ * a struct kvm_sf_stack_sample (hdr.rec_bytes) followed by exactly its own nstack
+ * bytes of raw guest kernel stack (0 for user-mode samples) — then an optional
+ * 40-byte trailer. hdr.stack_bytes is the armed SF_STACK_BYTES, i.e. the upper
+ * bound on any record's nstack; it is provenance, not a stride. A reader walks
+ * records forward and cannot seek to record i without reading i-1 (nobody does).
  * The header carries the KVM_SF_STACK_ARM baseline (arm_tsc_wall) and the
  * host TSC frequency (tsc_khz) — both needed to turn every record's
  * tsc_wall/cyc_guest into a time-weighted profile, and both otherwise only
@@ -40,7 +41,7 @@
 #ifndef SF_PERF_STACKS_H
 #define SF_PERF_STACKS_H
 
-#define SF_STACK_FILE_MAGIC "SFSTACK3"
+#define SF_STACK_FILE_MAGIC "SFSTACK4"
 #define SF_STACK_FILE_TRAILER_MAGIC "SFSTKEND"
 
 typedef struct {
@@ -53,9 +54,9 @@ typedef struct {
     uint32_t tsc_khz;       /* host TSC frequency (KVM_SF_STACK_HARVEST's
                               * tsc_khz) — converts tsc_wall/cyc_guest deltas
                               * to time without a hardcoded constant */
-    uint32_t stack_bytes;   /* raw stack bytes reserved after each record (the
-                              * armed SF_STACK_BYTES; 0 = feature off). Record
-                              * stride = rec_bytes + stack_bytes */
+    uint32_t stack_bytes;   /* the armed SF_STACK_BYTES = upper bound on any
+                              * record's nstack (0 = feature off). Records are
+                              * variable-length: rec_bytes + that record's nstack */
 } SfStackFileHdr;
 
 /* Written once at exit, after the final drain — see sf_stacks_exit(). Absent

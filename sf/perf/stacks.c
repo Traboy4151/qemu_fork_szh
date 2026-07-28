@@ -9,7 +9,7 @@
 #include "system/system.h"   /* qemu_add_exit_notifier: final drain */
 #include "sf/perf/stacks.h"
 
-#define SF_STACK_BATCH 4096    /* samples drained per ioctl (~2.3 MB at stride 592) */
+#define SF_STACK_BATCH 4096    /* samples drained per ioctl (~2.4 MB at stride 600) */
 
 static int        g_fd = -1;
 static QEMUTimer *g_timer;
@@ -17,6 +17,32 @@ static int64_t    g_period_ms;
 static void      *g_batch;
 static size_t     g_stride;    /* sizeof(sample) + armed stack_bytes */
 static uint64_t   g_written;
+
+/* The kernel ring is fixed-stride (slot i is at i*stride, which is what makes the
+ * producer O(1)); the file is not. Only CPL=0 samples carry stack bytes — the rest
+ * (the large majority) would each reserve stack_bytes of undefined tail, which at
+ * SF_STACK_BYTES=2048 inflated the file ~4.4x. Compact the drained batch in place
+ * (the write cursor never overtakes the read cursor) into a run of variable-length
+ * records: the fixed part, then exactly nstack bytes. Returns the byte count. */
+static size_t sf_stacks_compact(uint32_t count)
+{
+    const size_t fixed = sizeof(struct kvm_sf_stack_sample);
+    size_t out = 0;
+    uint32_t i;
+
+    if (g_stride == fixed) {          /* nothing reserved — nothing to squeeze out */
+        return (size_t)count * fixed;
+    }
+    for (i = 0; i < count; i++) {
+        const struct kvm_sf_stack_sample *s =
+            (const void *)((char *)g_batch + (size_t)i * g_stride);
+        size_t n = fixed + MIN(s->nstack, g_stride - fixed);
+
+        memmove((char *)g_batch + out, s, n);
+        out += n;
+    }
+    return out;
+}
 
 static void sf_stacks_drain(void)
 {
@@ -35,7 +61,7 @@ static void sf_stacks_drain(void)
         if (!h.count) {
             return;
         }
-        want = (ssize_t)h.count * g_stride;
+        want = (ssize_t)sf_stacks_compact(h.count);
         if (write(g_fd, g_batch, want) != want) {
             /* Losing samples silently would make a thin stack look like a real
              * measurement. Stop the sampler for real — the kernel side too:
