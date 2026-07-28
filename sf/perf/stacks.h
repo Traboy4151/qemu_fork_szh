@@ -14,6 +14,12 @@
  *   SF_STACK_FRAMES    frames per sample (default = the kernel's 64 cap)
  *   SF_STACK_RING      kernel ring size in samples (default 16384)
  *   SF_STACK_FLUSH_MS  drain period (default 100)
+ *   SF_FRAME_TABLE     path to the SFWTAB1 frame table built from THIS guest
+ *                      kernel's vmlinux (tools/sf/analysis/gen_frame_table.py).
+ *                      Lets the online walk put back the caller that a frame-
+ *                      pointer chain skips in frameless code and in prologue
+ *                      windows. Unset = walk without it; set-but-unreadable, or
+ *                      rejected by KVM = hard error, never a silent downgrade.
  *   SF_STACK_BYTES     raw guest kernel-stack bytes captured per CPL=0 sample
  *                      (default 0 = off). Feeds offline ORC unwinding — the
  *                      frame-pointer walk cannot cross into ORC-built kernel

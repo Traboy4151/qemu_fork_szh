@@ -134,6 +134,7 @@ void sf_stacks_init(void)
 {
     const char *hz_s = getenv("SF_STACK_HZ");
     const char *out = getenv("SF_STACK_OUT");
+    const char *ftab_path;
     struct kvm_sf_stack_arm arm;
     struct kvm_sf_stack_harvest h0;
     SfStackFileHdr hdr;
@@ -176,6 +177,38 @@ void sf_stacks_init(void)
     if (g_fd < 0) {
         error_report("sf-stacks: open %s: %s", path, strerror(errno));
         exit(1);
+    }
+
+    /* plan 2026-07-28-02: upload the frame table before arming (KVM refuses it
+     * while armed — the sampler reads it lockless). Without a table the walk
+     * still runs, just without putting back the frames a frame-pointer chain
+     * skips, so an unset SF_FRAME_TABLE is a legal configuration. A path that IS
+     * set but unusable is a hard error: silently profiling with no table is
+     * exactly the "looks armed, isn't" failure mode this rig keeps hitting. */
+    ftab_path = getenv("SF_FRAME_TABLE");
+    if (ftab_path && *ftab_path) {
+        struct kvm_sf_frame_table ft = { 0 };
+        GError *err = NULL;
+        gsize blob_len = 0;
+        char *blob = NULL;
+
+        if (!g_file_get_contents(ftab_path, &blob, &blob_len, &err)) {
+            error_report("sf-stacks: SF_FRAME_TABLE=%s: %s", ftab_path, err->message);
+            exit(1);
+        }
+        ft.blob = (uint64_t)(uintptr_t)blob;
+        ft.len = (uint32_t)blob_len;
+        r = kvm_vm_ioctl(kvm_state, KVM_SF_FRAME_TABLE, &ft);
+        if (r < 0) {
+            error_report("sf-stacks: KVM_SF_FRAME_TABLE(%s, %zu bytes) failed: %s "
+                         "(regenerate it from THIS guest's vmlinux with "
+                         "tools/sf/analysis/gen_frame_table.py)",
+                         ftab_path, (size_t)blob_len, strerror(-r));
+            exit(1);
+        }
+        g_free(blob);
+        fprintf(stderr, "sf-stacks: frame table %s (%zu bytes)\n",
+                ftab_path, (size_t)blob_len);
     }
 
     /* plan 2026-07-26-02: arm BEFORE the header write (was after) — the header

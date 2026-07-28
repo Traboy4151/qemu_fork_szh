@@ -1598,6 +1598,16 @@ struct kvm_enc_region {
 /* sf guest TSC freeze (plan 2026-07-03-03) */
 #define KVM_SF_TSC_FREEZE            _IO(KVMIO, 0xed)
 /* sf guest stack sampler (plan 2026-07-25-01): arm/disarm + harvest the ring. */
+/* sf frame table (plan 2026-07-28-02): the "frame not established yet" interval
+ * table, generated offline from the guest vmlinux ORC tables by
+ * tools/sf/analysis/gen_frame_table.py. Must match the running guest kernel — a
+ * stale table silently attributes wrong callers. */
+struct kvm_sf_frame_table {
+	__u64 blob;	/* in: user pointer to the SFWTAB1 image; 0 = drop the table */
+	__u32 len;	/* in: image bytes */
+	__u32 pad;
+};
+#define KVM_SF_FRAME_TABLE           _IOW(KVMIO, 0xf0, struct kvm_sf_frame_table)
 #define KVM_SF_STACK_ARM             _IOW(KVMIO, 0xee, struct kvm_sf_stack_arm)
 #define KVM_SF_STACK_HARVEST         _IOWR(KVMIO, 0xef, struct kvm_sf_stack_harvest)
 
