@@ -626,8 +626,23 @@ struct kvm_sf_arena_hdr {
  * guest mode; at the (preemptible, vCPU-thread) exit boundary KVM snapshots
  * RIP/RSP/RBP/CR3/R14 and walks the guest frame-pointer chain through the
  * software page-table walker, so host `perf kvm --guest` no longer stops at the
- * leaf RIP. Fixed-stride records: userspace parses the file as an array. */
+ * leaf RIP. Fixed-stride records: userspace parses the file as an array — the
+ * stride is sizeof(struct kvm_sf_stack_sample) + the armed stack_bytes (see
+ * below), NOT sizeof() alone. */
 #define KVM_SF_STACK_MAX_FRAMES 64
+
+/* plan 2026-07-28-01: raw guest kernel stack capture, for offline ORC unwinding.
+ * The frame-pointer walk stops dead the moment it enters guest kernel code —
+ * x86_64 Linux builds with CONFIG_UNWINDER_ORC and keeps no rbp chain, so 70% of
+ * this rig's single-frame samples are kernel leaves. ORC unwinding needs the
+ * stack bytes themselves, and by harvest time (a drain tick later) they are
+ * long overwritten, so the copy has to happen here at sample time. It is
+ * appended AFTER frames[] (variable length, hence the stride note above) and
+ * only for CPL=0 samples; a user-mode sample sets nstack = 0 and costs nothing.
+ * 4 KiB cap: an x86_64 kernel stack is THREAD_SIZE (16 KiB) and the capture
+ * additionally stops at the stack top, so a deep-but-real chain fits well under
+ * this while a bogus rsp cannot make KVM copy an unbounded run of pages. */
+#define KVM_SF_STACK_MAX_BYTES 4096
 
 /* plan 2026-07-26-02: time-weighting. Every sample now also carries the raw host
  * TSC it was taken at (tsc_wall) and this vCPU's running guest-execution-cycle
@@ -667,14 +682,26 @@ struct kvm_sf_stack_sample {
 			 * two consecutive RECORDED samples is what tells them
 			 * apart, so the analyzer can discard that Δ interval
 			 * instead of attributing it to whichever stack landed */
+	__u32 nstack;	/* plan 2026-07-28-01: bytes of raw guest stack that follow
+			 * frames[], copied from rsp upward. 0 = none (user-mode
+			 * sample, or stack_bytes not armed). Always <= the armed
+			 * stack_bytes, and short of it when rsp sat closer than
+			 * that to the top of the kernel stack. Bytes past nstack
+			 * inside the record are UNDEFINED (whatever the ring slot
+			 * held before) — a reader must honour nstack, not stride */
+	__u32 pad2;
 	__u64 frames[KVM_SF_STACK_MAX_FRAMES];
+	/* __u8 stack[stack_bytes] follows — see nstack. */
 };
 
 struct kvm_sf_stack_arm {
 	__u32 hz;		/* in: sample rate; 0 = disarm */
 	__u32 max_frames;	/* in: frames per sample (0 = MAX_FRAMES) */
 	__u32 ring_cap;		/* in: ring size in samples (0 = 16384) */
-	__u32 pad;
+	__u32 stack_bytes;	/* in: raw kernel-stack bytes to capture per CPL=0
+				 * sample, 8-aligned, <= KVM_SF_STACK_MAX_BYTES;
+				 * 0 = off. Sets the record stride for the whole
+				 * armed session (ring bytes = cap * stride) */
 };
 
 struct kvm_sf_stack_harvest {

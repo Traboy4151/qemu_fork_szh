@@ -9,13 +9,14 @@
 #include "system/system.h"   /* qemu_add_exit_notifier: final drain */
 #include "sf/perf/stacks.h"
 
-#define SF_STACK_BATCH 4096    /* samples drained per ioctl (~2.3 MB) */
+#define SF_STACK_BATCH 4096    /* samples drained per ioctl (~2.3 MB at stride 592) */
 
-static int                        g_fd = -1;
-static QEMUTimer                 *g_timer;
-static int64_t                    g_period_ms;
-static struct kvm_sf_stack_sample *g_batch;
-static uint64_t                   g_written;
+static int        g_fd = -1;
+static QEMUTimer *g_timer;
+static int64_t    g_period_ms;
+static void      *g_batch;
+static size_t     g_stride;    /* sizeof(sample) + armed stack_bytes */
+static uint64_t   g_written;
 
 static void sf_stacks_drain(void)
 {
@@ -34,7 +35,7 @@ static void sf_stacks_drain(void)
         if (!h.count) {
             return;
         }
-        want = (ssize_t)h.count * sizeof(*g_batch);
+        want = (ssize_t)h.count * g_stride;
         if (write(g_fd, g_batch, want) != want) {
             /* Losing samples silently would make a thin stack look like a real
              * measurement. Stop the sampler for real — the kernel side too:
@@ -137,7 +138,8 @@ void sf_stacks_init(void)
     arm.hz = hz;
     arm.max_frames = (uint32_t)strtoul(getenv("SF_STACK_FRAMES") ?: "0", NULL, 10);
     arm.ring_cap = (uint32_t)strtoul(getenv("SF_STACK_RING") ?: "0", NULL, 10);
-    arm.pad = 0;
+    arm.stack_bytes = (uint32_t)strtoul(getenv("SF_STACK_BYTES") ?: "0", NULL, 10);
+    g_stride = sizeof(struct kvm_sf_stack_sample) + arm.stack_bytes;
     g_period_ms = (int64_t)strtoll(getenv("SF_STACK_FLUSH_MS") ?: "100", NULL, 10);
     if (g_period_ms <= 0) {
         g_period_ms = 100;
@@ -152,7 +154,7 @@ void sf_stacks_init(void)
 
     /* plan 2026-07-26-02: arm BEFORE the header write (was after) — the header
      * now carries the arm baseline/tsc_khz, which only exist once armed. */
-    g_batch = g_malloc(SF_STACK_BATCH * sizeof(*g_batch));
+    g_batch = g_malloc(SF_STACK_BATCH * g_stride);
     r = kvm_vm_ioctl(kvm_state, KVM_SF_STACK_ARM, &arm);
     if (r < 0) {
         error_report("sf-stacks: KVM_SF_STACK_ARM failed: %s (sf-kvm patch with the "
@@ -175,7 +177,7 @@ void sf_stacks_init(void)
     hdr.max_frames = arm.max_frames ?: KVM_SF_STACK_MAX_FRAMES;
     hdr.arm_tsc_wall = h0.arm_tsc_wall;
     hdr.tsc_khz = h0.tsc_khz;
-    hdr.pad = 0;
+    hdr.stack_bytes = arm.stack_bytes;
     if (write(g_fd, &hdr, sizeof(hdr)) != sizeof(hdr)) {
         error_report("sf-stacks: header write failed: %s", strerror(errno));
         exit(1);
@@ -185,6 +187,7 @@ void sf_stacks_init(void)
     g_timer = timer_new_ms(QEMU_CLOCK_REALTIME, sf_stacks_tick, NULL);
     timer_mod(g_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + g_period_ms);
     fprintf(stderr, "sf-stacks: armed hz=%u frames=%u ring=%u flush=%" PRId64 "ms "
-                     "tsc_khz=%u -> %s\n",
-            hz, hdr.max_frames, arm.ring_cap ?: 16384, g_period_ms, hdr.tsc_khz, path);
+                     "stack_bytes=%u stride=%zu tsc_khz=%u -> %s\n",
+            hz, hdr.max_frames, arm.ring_cap ?: 16384, g_period_ms,
+            arm.stack_bytes, g_stride, hdr.tsc_khz, path);
 }
