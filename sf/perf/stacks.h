@@ -26,7 +26,7 @@
  *                      code. Costs ring memory (cap * stride, fixed stride so the
  *                      producer stays O(1)); on disk only the CPL=0 records pay.
  *
- * File format (SFSTACK4): a 32-byte header, then VARIABLE-LENGTH records — each is
+ * File format (SFSTACK5): a 32-byte header, then VARIABLE-LENGTH records — each is
  * a struct kvm_sf_stack_sample (hdr.rec_bytes) followed by exactly its own nstack
  * bytes of raw guest kernel stack (0 for user-mode samples) — then an optional
  * 40-byte trailer. hdr.stack_bytes is the armed SF_STACK_BYTES, i.e. the upper
@@ -47,7 +47,12 @@
 #ifndef SF_PERF_STACKS_H
 #define SF_PERF_STACKS_H
 
-#define SF_STACK_FILE_MAGIC "SFSTACK4"
+/* SFSTACK5 (plan 2026-07-29-02 T2): the record grew n_kframes out of pad[3], so the
+ * fixed part is still 600 bytes and an SFSTACK4 file would parse "successfully" with
+ * n_kframes read as 0 — i.e. every kernel-head chain silently demoted to a user chain
+ * and routed into a guest binary's symbol table. That is exactly the kind of readable
+ * wrong answer the magic exists to prevent, so readers reject anything but this. */
+#define SF_STACK_FILE_MAGIC "SFSTACK5"
 #define SF_STACK_FILE_TRAILER_MAGIC "SFSTKEND"
 
 typedef struct {

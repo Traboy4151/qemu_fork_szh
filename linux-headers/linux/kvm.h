@@ -674,7 +674,19 @@ struct kvm_sf_stack_sample {
 	__u8  in_guest;	/* 1 if IN_GUEST_MODE at the tick that produced this
 			 * sample (latched on the first tick of a possibly-
 			 * coalesced host-stall run — see sf_stack_timer_fn) */
-	__u8  pad[3];
+	__u8  n_kframes; /* plan 2026-07-29-02 T2: how many frames at the HEAD of
+			 * frames[] are kernel-side (CPL 0). The walk goes from the
+			 * current frame towards older ones and the only privilege
+			 * crossing it can make is kernel->user (a nested interrupt's
+			 * register frame is kernel->kernel), so a chain is always
+			 * [kernel]*[user]* and one turning point describes it — a
+			 * per-frame bitmap would carry no extra information. 0 = a
+			 * pure user chain (CPL=3 sample); == nframes = never crossed
+			 * (kernel-only, boot, or real mode). The analyzer needs this
+			 * because "address in the lower canonical half" does NOT mean
+			 * "user frame": early boot runs the kernel at physical
+			 * addresses that collide with a guest binary's text. */
+	__u8  pad[2];
 	__u32 seq;	/* this vCPU's sampling-attempt sequence number: bumped on
 			 * EVERY attempt since KVM_SF_STACK_ARM, including ones
 			 * dropped for ring-full. cyc_guest's absolute-counter
