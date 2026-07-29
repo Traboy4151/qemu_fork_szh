@@ -36,27 +36,38 @@ size_t sf_exclude_count(void);
 bool sf_exclude_get(size_t i, uint64_t *host_start, uint64_t *size,
                     uint32_t *buf_id);
 
-/* Backing-file path for a registered buffer: <dir>/bufs/<buf_id>.buf. Caller
- * frees (g_free). The convention is the single source — no manifest path field. */
+/* Store path of a registered buffer's persisted content: <dir>/bufs/<buf_id>.buf.
+ * Caller frees (g_free). The convention is the single source — no manifest path
+ * field. This file is a snapshot artifact (written by promote, read by cold
+ * start), NOT the live backing: the live buffer is a memfd, see sf_buf_remap. */
 char *sf_buf_path(const char *dir, uint32_t buf_id);
-/* Dir the bufs were actually remapped from in this process ("" = none yet). */
-const char *sf_bufs_dir(void);
+
+/* Live memfd of buf @buf_id, or -1 if it has none. In-process users only; a
+ * control process reaches the same memfd through /proc/<qemu-pid>/fd. */
+int sf_buf_fd(uint32_t buf_id);
 
 /*
- * Remap the excluded buffer [host, host+size) onto a named MAP_SHARED file
- * (sf_buf_path) so a control process can mmap the same file and write the
- * guest's task buffer zero-copy (plan 04 §2.4 / S5). @host and @size are
- * page-aligned (sf_exclude_add enforced it).
- *   @create   — register time: create+truncate the file and seed it from the
- *               buffer's current bytes (preserve what the guest already wrote).
- *               !@create reopens an existing file (cold-start re-remap after the
- *               root.ram MAP_PRIVATE remap clobbered this mapping, M1 §8 order ①).
- *   @map_fixed— MAP_FIXED the file over @host's HVA in place (KVM re-faults the
- *               page from the file on resume). false only for the S5 teeth
- *               (SF_BUF_NO_REMAP): the file exists+seeded but the guest page is
- *               NOT backed by it, so a control-process write stays invisible.
+ * Back the excluded buffer [host, host+size) with a fresh memfd named
+ * SF_BUF_MEMFD_PREFIX<buf_id> and MAP_FIXED it over @host, so a control process
+ * can mmap the same pages and write the guest's task buffer zero-copy (plan 04
+ * §2.4 / S5). @host and @size are page-aligned (sf_exclude_add enforced it).
+ * The buffer must already be registered via sf_exclude_add.
+ *
+ * A memfd has no path: live sharing goes through /proc/<qemu-pid>/fd (the fd is
+ * kept open for the mapping's lifetime — do NOT close it), and crossing time
+ * goes through the persist store (sf_buf_path). This replaced the old named
+ * MAP_SHARED file, whose page-cache writeback was the 2026-07 mmu_notifier
+ * lockup trigger (arch/dirty-tracking.md).
+ *   @seed      — @size bytes of initial content. Setup passes the page's current
+ *                bytes (preserve what the guest already wrote); cold start
+ *                passes the persisted store copy.
+ *   @map_fixed — false only for the S5 teeth (SF_BUF_NO_REMAP): the memfd exists
+ *                and is reachable, but the guest page is NOT backed by it, so a
+ *                control-process write stays invisible.
+ * mlock is hygiene (fewer host PTE zaps), not correctness — failure only warns.
  */
+#define SF_BUF_MEMFD_PREFIX "sf-buf-"
 int sf_buf_remap(uint64_t host, uint64_t size, uint32_t buf_id,
-                 const char *dir, bool create, bool map_fixed, Error **errp);
+                 const void *seed, bool map_fixed, Error **errp);
 
 #endif /* SF_SNAP_EXCLUDE_H */

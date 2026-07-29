@@ -4,12 +4,14 @@
  */
 #include "qemu/osdep.h"
 #include "qemu/error-report.h"
+#include "qemu/memfd.h"
 #include "sf/snap/exclude.h"
 
 typedef struct SfExclRange {
     uint64_t host_start;
     uint64_t host_end;   /* exclusive */
     uint32_t buf_id;
+    int      fd;         /* live memfd backing, -1 = none (plain excluded page) */
 } SfExclRange;
 
 static SfExclRange *g_excl;
@@ -18,6 +20,14 @@ static size_t       g_excl_cap;
 
 void sf_exclude_clear(void)
 {
+    /* Close the memfds with the table that owns them: cold start clears and
+     * rebuilds this table, and a leaked fd of the same memfd name would make the
+     * consumers' /proc/<pid>/fd scan ambiguous. */
+    for (size_t i = 0; i < g_excl_n; i++) {
+        if (g_excl[i].fd >= 0) {
+            close(g_excl[i].fd);
+        }
+    }
     g_free(g_excl);
     g_excl = NULL;
     g_excl_n = 0;
@@ -65,6 +75,7 @@ void sf_exclude_add(uint64_t host_start, uint64_t size, uint32_t buf_id)
     g_excl[g_excl_n].host_start = host_start;
     g_excl[g_excl_n].host_end = host_start + size;
     g_excl[g_excl_n].buf_id = buf_id;
+    g_excl[g_excl_n].fd = -1;
     g_excl_n++;
 
     /* Keep sorted by host_start so sf_excluded is a binary search. */
@@ -110,13 +121,23 @@ bool sf_excluded(const void *host)
     return sf_excl_find((uint64_t)(uintptr_t)host) >= 0;
 }
 
-/* ---- registered-buffer shared-file backing (plan 04 §2.4 / S5) ---- */
+/* ---- registered-buffer memfd backing (plan 04 §2.4 / S5, 07-29-01 T1) ---- */
 
 char *sf_buf_path(const char *dir, uint32_t buf_id)
 {
     char name[32];
     snprintf(name, sizeof(name), "bufs/%u.buf", buf_id);
     return g_build_filename(dir, name, NULL);
+}
+
+int sf_buf_fd(uint32_t buf_id)
+{
+    for (size_t i = 0; i < g_excl_n; i++) {
+        if (g_excl[i].buf_id == buf_id) {
+            return g_excl[i].fd;
+        }
+    }
+    return -1;
 }
 
 static int sf_buf_write_all(int fd, const void *buf, size_t len)
@@ -136,76 +157,47 @@ static int sf_buf_write_all(int fd, const void *buf, size_t len)
     return 0;
 }
 
-/* Directory the bufs were actually remapped from in THIS process (setup run:
- * workdir; cold-start worker: the resolved base/overlay dir). The tracker's
- * SF_WB_TEETH needs the real path — sf_config()->private_dir is empty or wrong
- * in a shared-base worker. Last remap wins: all bufs share one dir per run. */
-static char g_bufs_dir[4096];
-
-const char *sf_bufs_dir(void)
-{
-    return g_bufs_dir;
-}
-
 int sf_buf_remap(uint64_t host, uint64_t size, uint32_t buf_id,
-                 const char *dir, bool create, bool map_fixed, Error **errp)
+                 const void *seed, bool map_fixed, Error **errp)
 {
-    char *path, *bdir;
-    int fd, ret = -1;
-    void *p;
+    char name[32];
+    int idx, fd;
 
-    if (!dir || !*dir) {
-        error_setg(errp, "sf_buf_remap: no workdir for buf %u", buf_id);
+    idx = sf_excl_find(host);
+    if (idx < 0) {
+        error_setg(errp, "sf_buf_remap: buf %u not registered at 0x%" PRIx64,
+                   buf_id, host);
         return -1;
     }
-    g_strlcpy(g_bufs_dir, dir, sizeof(g_bufs_dir));
-    if (create) {
-        bdir = g_build_filename(dir, "bufs", NULL);
-        ret = g_mkdir_with_parents(bdir, 0700);
-        g_free(bdir);
-        if (ret < 0) {
-            error_setg_errno(errp, errno, "sf_buf_remap: mkdir bufs/");
-            return -1;
-        }
-        ret = -1;
-    }
-    path = sf_buf_path(dir, buf_id);
-    fd = open(path, create ? (O_RDWR | O_CREAT | O_TRUNC) : O_RDWR, 0600);
+    snprintf(name, sizeof(name), SF_BUF_MEMFD_PREFIX "%u", buf_id);
+    fd = qemu_memfd_create(name, size, false, 0, 0, errp);
     if (fd < 0) {
-        error_setg_errno(errp, errno, "sf_buf_remap: open %s", path);
-        goto out;
+        return -1;
     }
-    if (create) {
-        if (ftruncate(fd, (off_t)size) < 0) {
-            error_setg_errno(errp, errno, "sf_buf_remap: ftruncate %s", path);
-            goto out;
-        }
-        /* Seed the file with the buffer's current bytes before the mapping is
-         * replaced, so anything the guest already wrote survives the remap. */
-        if (sf_buf_write_all(fd, (const void *)(uintptr_t)host, size) < 0) {
-            error_setg_errno(errp, errno, "sf_buf_remap: seed %s", path);
-            goto out;
-        }
+    if (sf_buf_write_all(fd, seed, size) < 0) {
+        error_setg_errno(errp, errno, "sf_buf_remap: seed buf %u", buf_id);
+        close(fd);
+        return -1;
     }
     if (map_fixed) {
-        p = mmap((void *)(uintptr_t)host, size, PROT_READ | PROT_WRITE,
-                 MAP_SHARED | MAP_FIXED, fd, 0);
-        if (p == MAP_FAILED) {
-            error_setg_errno(errp, errno, "sf_buf_remap: mmap %s", path);
-            goto out;
+        /* MAP_FIXED returns the requested address or fails — no need to re-check. */
+        if (mmap((void *)(uintptr_t)host, size, PROT_READ | PROT_WRITE,
+                 MAP_SHARED | MAP_FIXED, fd, 0) == MAP_FAILED) {
+            error_setg_errno(errp, errno, "sf_buf_remap: mmap buf %u", buf_id);
+            close(fd);
+            return -1;
         }
-        if (p != (void *)(uintptr_t)host) {
-            error_setg(errp, "sf_buf_remap: mmap moved %p != %p", p,
-                       (void *)(uintptr_t)host);
-            goto out;
+        if (mlock((void *)(uintptr_t)host, size) < 0) {
+            /* Hygiene only (page migration / reclaim still zap through the
+             * notifier; SFA5's zap record channel carries correctness). Deliberately
+             * NOT the exit(3) that whole-machine SF_MLOCK=1 takes — see adr. */
+            warn_report("sf_buf_remap: mlock buf %u failed: %s (zap hygiene only)",
+                        buf_id, strerror(errno));
         }
     }
-    ret = 0;
-out:
-    if (fd >= 0) {
-        close(fd);   /* the mapping keeps the file alive; a control process
-                      * reopens it by path for its own MAP_SHARED view. */
+    if (g_excl[idx].fd >= 0) {
+        close(g_excl[idx].fd);   /* replacing an earlier memfd of the same name */
     }
-    g_free(path);
-    return ret;
+    g_excl[idx].fd = fd;
+    return 0;
 }

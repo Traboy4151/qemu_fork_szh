@@ -1667,22 +1667,25 @@ static void sf_selftest_cold_start(Monitor *mon, bool *all_ok)
         root = root->parent;
     }
     /* §4.2-3 teeth: a NO_RESTORE range must survive persist → cold-start, with its
-     * content flowing from the file-backed shared buffer (bufs/<id>.buf), not from a
-     * persisted exclude.ram (deleted in S7). Use a page other than the marker page so
-     * it does not perturb the RAM equivalence assert below. */
+     * content flowing from the persist store's bufs/<id>.buf, not from a persisted
+     * exclude.ram (deleted in S7) nor from root.ram. Use a page other than the
+     * marker page so it does not perturb the RAM equivalence assert below. */
     sf_exclude_clear();
     {
         void *hx = sf_gpa_to_host(SF_ST_BASE + SF_ST_PAGE);
         if (hx) {
             sf_exclude_add((uint64_t)(uintptr_t)hx, SF_ST_PAGE, 7);
-            /* Back it with bufs/7.buf (MAP_SHARED), as sf_param_setup does. */
-            if (sf_buf_remap((uint64_t)(uintptr_t)hx, SF_ST_PAGE, 7, dir,
-                             true, true, &err) < 0) {
+            /* Back it with a memfd, as sf_param_setup does. */
+            if (sf_buf_remap((uint64_t)(uintptr_t)hx, SF_ST_PAGE, 7, hx,
+                             true, &err) < 0) {
                 report(mon, all_ok, "8 buf-remap", false, error_get_pretty(err));
                 error_free(err);
                 goto out;
             }
-            *(uint32_t *)hx = 0x4e525346U;   /* lands in the shared file */
+            /* Written AFTER the root snapshot, so root.ram holds the pre-write
+             * value: reading this back post cold-start proves the content came
+             * from the store, not from the restored RAM. */
+            *(uint32_t *)hx = 0x4e525346U;
         }
     }
     if (sf_snap_persist(root, dir, NULL, &err) < 0) {
@@ -1697,10 +1700,9 @@ static void sf_selftest_cold_start(Monitor *mon, bool *all_ok)
         goto out;
     }
     hot = sf_rd32(SF_ST_BASE);
-    /* Write the buffer AFTER persist: the page is still MAP_SHARED to bufs/7.buf so
-     * this 0xdeadbeef lands in the file. root.ram (captured at persist) holds the
-     * pre-write value, so reading it back post cold-start proves content came from
-     * the file (sf_cold_remap_bufs), not the persisted RAM. */
+    /* Poison the LIVE buffer after persist. The store copy was taken at persist
+     * time, so this 0xdeadbeef must NOT come back: seeing it would mean cold start
+     * inherited the still-open memfd instead of re-seeding from the store. */
     {
         void *hx = sf_gpa_to_host(SF_ST_BASE + SF_ST_PAGE);
         if (hx) {
@@ -1727,12 +1729,12 @@ static void sf_selftest_cold_start(Monitor *mon, bool *all_ok)
         snprintf(buf, sizeof(buf), "count=%zu hit=%d",
                  sf_exclude_count(), (hx && sf_excluded(hx)));
         report(mon, all_ok, "8 exclude-zone rebuilt from manifest", excl_ok, buf);
-        /* Content flows from the file-backed buffer: the post-persist 0xdeadbeef went
-         * to bufs/7.buf and cold-start's sf_cold_remap_bufs re-mmaps it. */
-        bool content_ok = hx && *(uint32_t *)hx == 0xdeadbeefU;
-        snprintf(buf, sizeof(buf), "value=0x%08x",
-                 hx ? *(uint32_t *)hx : 0);
-        report(mon, all_ok, "8 file-backed buffer content restored from bufs file",
+        /* Content flows from the store: 0x4e525346 (persisted) beats both root.ram
+         * (pre-write value) and the live memfd (0xdeadbeef, poisoned post-persist). */
+        bool content_ok = hx && *(uint32_t *)hx == 0x4e525346U;
+        snprintf(buf, sizeof(buf), "value=0x%08x want=0x4e525346 (0xdeadbeef = "
+                 "stale live memfd)", hx ? *(uint32_t *)hx : 0);
+        report(mon, all_ok, "8 buffer content restored from persist store",
                content_ok, buf);
     }
 

@@ -20,7 +20,7 @@
 #include "system/address-spaces.h"
 #include "sf/track/tracker.h"
 #include "sf/param.h"            /* SF_PARAM_GPA/BUF_ID: the arena ignore_gfn */
-#include "sf/snap/exclude.h"     /* sf_buf_path/sf_bufs_dir: SF_WB_TEETH target */
+#include "sf/snap/exclude.h"     /* sf_buf_fd: SF_WB_TEETH target */
 
 static SfResolveFn       g_resolve;
 static void             *g_user;
@@ -180,12 +180,16 @@ static void sf_spill_teeth_maybe(void)
 }
 
 /* SF_WB_TEETH=N (teeth only): right before the Nth doorbell, force writeback of
- * the param buf file (sync_file_range on bufs/1.buf). This machine-replays the
- * 2026-07 incident trigger: flusher mkclean of the one MAP_SHARED file-backed
- * memslot page -> mmu_notifier invalidate -> write mmu_lock + NPT leaf zap.
- * Post-fix expectation: the run STAYS GREEN (param gfn is ignore_gfn, so no
- * spill abort; the enforced no-dirty-logging invariant means no lock recursion
- * is reachable). Pre-fix this aborted whenever the param leaf carried D. */
+ * the param buf (sync_file_range on its backing fd). Back when that backing was a
+ * named MAP_SHARED file this machine-replayed the 2026-07 incident trigger:
+ * flusher mkclean of the one file-backed memslot page -> mmu_notifier invalidate
+ * -> write mmu_lock + NPT leaf zap (measured 2026-07-29, runs/…-wbchain-ext4-01).
+ *
+ * The backing is a memfd now (07-29-01 T1), and this same forced writeback is the
+ * positive-control-turned-negative for retiring the tooth (T5): identical syscall,
+ * identical round, different backing — the chain must not appear. sync_file_range
+ * itself proves nothing (it only reports success); the chain is counted
+ * out-of-process by kprobes, see exp/wb-chain-probe.sh. */
 static void sf_wb_teeth_maybe(void)
 {
     static long teeth = -2;   /* -2 = unparsed, -1 = off */
@@ -194,12 +198,9 @@ static void sf_wb_teeth_maybe(void)
         teeth = (e && *e) ? (long)strtoul(e, NULL, 10) : -1;
     }
     if ((long)g_round == teeth) {
-        const char *dir = sf_bufs_dir();   /* the dir bufs really remapped from */
-        char *path = sf_buf_path(dir, SF_PARAM_BUF_ID);
-        int fd = open(path, O_RDWR);
+        int fd = sf_buf_fd(SF_PARAM_BUF_ID);
         if (fd < 0) {
-            error_report("sf-teeth: WB_TEETH open %s failed: %s", path,
-                         strerror(errno));
+            error_report("sf-teeth: WB_TEETH: param buf has no memfd backing");
             abort();          /* a tooth that cannot bite must not pass silently */
         }
         if (sync_file_range(fd, 0, 0, SYNC_FILE_RANGE_WAIT_BEFORE |
@@ -208,10 +209,8 @@ static void sf_wb_teeth_maybe(void)
                          strerror(errno));
             abort();
         }
-        close(fd);
-        fprintf(stderr, "sf-teeth: WB_TEETH round %zu — param buf written back "
-                "(mkclean+zap replayed)\n", g_round);
-        g_free(path);
+        fprintf(stderr, "sf-teeth: WB_TEETH round %zu — param buf writeback forced "
+                "(memfd backing)\n", g_round);
     }
 }
 

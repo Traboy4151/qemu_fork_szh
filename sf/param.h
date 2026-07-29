@@ -2,7 +2,7 @@
  * sf/param — the single predefined host→guest parameter region (no_restore).
  *
  * One fixed-GPA page, excluded from restore (rides the normal exclude table +
- * bufs/<id>.buf MAP_SHARED remap), established host-side by QEMU — NO guest
+ * a memfd remap; see sf/snap/exclude.h), established host-side by QEMU — NO guest
  * register hypercall. Split into a framework-owned HEADER (this file's schema,
  * written only by QEMU) and a scenario-owned TAIL (opaque here; default layout
  * = INPUT/OUTPUT in sfabi::buf). The guest reads the region via /dev/mem at the
@@ -34,7 +34,7 @@
 #define SF_PARAM_SCALE_STR_LEN  16u
 
 /* Full setup on the setup/builder run (machine_done, !cold_start_on_boot):
- * exclude_add + bufs file remap + stamp HEADER. Persisted into the base snapshot. */
+ * exclude_add + memfd remap + stamp HEADER. Persisted into the base snapshot. */
 void sf_param_setup(void);
 
 /* HEADER-only backfill after cold-start (worker): the region is already

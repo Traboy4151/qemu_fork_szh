@@ -232,12 +232,11 @@ static int sf_manifest_write_header(const char *dir, uint64_t root_ram_len,
 }
 
 /* NO_RESTORE table → manifest as block-relative offsets (block,off,size,buf_id).
- * Content is NOT persisted here: every registered NO_RESTORE buffer is file-backed
- * (bufs/<buf_id>.buf via sf_buf_remap) and its content is restored from that shared
- * file by sf_cold_remap_bufs after reload. Host bases differ per process, so a
- * cold-started worker rebuilds host addresses from (block,off). §4.2-3: without the
- * table a worker resuming from snapshot X has an empty exclude set and restore rolls
- * back its task buffer. */
+ * The ranges live here, the bytes live next door in bufs/<buf_id>.buf
+ * (sf_persist_put_bufs) — sf_cold_remap_bufs pairs them back up. Host bases differ
+ * per process, so a cold-started worker rebuilds host addresses from (block,off).
+ * §4.2-3: without the table a worker resuming from snapshot X has an empty exclude
+ * set and restore rolls back its task buffer. */
 static void sf_manifest_put_exclude(QDict *man)
 {
     QList *ex = qlist_new();
@@ -262,6 +261,64 @@ static void sf_manifest_put_exclude(QDict *man)
         qlist_append_obj(ex, QOBJECT(e));
     }
     qdict_put(man, "exclude", ex);
+}
+
+/* NO_RESTORE buffer contents → <dir>/bufs/<buf_id>.buf, beside the manifest that
+ * lists their ranges. The live backing is a memfd (07-29-01 T1), which dies with
+ * this process, so this artifact is the only way buffer content crosses time:
+ * cold start seeds a fresh memfd from it. Written atomically (tmp+rename), the
+ * same durability class as the manifest. Read from the memfd rather than the
+ * guest page so the SF_BUF_NO_REMAP tooth cannot smuggle the unmapped page in. */
+static int sf_persist_put_bufs(const char *dir, Error **errp)
+{
+    size_t n = sf_exclude_count();
+    char *bdir;
+    int ret;
+
+    if (n == 0) {
+        return 0;
+    }
+    bdir = g_build_filename(dir, "bufs", NULL);
+    ret = g_mkdir_with_parents(bdir, 0700);
+    g_free(bdir);
+    if (ret < 0) {
+        error_setg_errno(errp, errno, "sf_persist: mkdir bufs/");
+        return -1;
+    }
+
+    for (size_t i = 0; i < n; i++) {
+        uint64_t host, size;
+        uint32_t buf_id;
+        uint8_t *tmp;
+        char *path;
+        ssize_t got;
+        int fd;
+
+        if (!sf_exclude_get(i, &host, &size, &buf_id)) {
+            continue;
+        }
+        fd = sf_buf_fd(buf_id);
+        if (fd < 0) {
+            error_setg(errp, "sf_persist: buf %u has no memfd backing", buf_id);
+            return -1;
+        }
+        tmp = g_malloc(size);
+        got = pread(fd, tmp, size, 0);
+        if (got != (ssize_t)size) {
+            error_setg_errno(errp, errno, "sf_persist: read buf %u (%zd/%" PRIu64 ")",
+                             buf_id, got, size);
+            g_free(tmp);
+            return -1;
+        }
+        path = sf_buf_path(dir, buf_id);
+        ret = sf_write_file(path, tmp, size, errp);
+        g_free(path);
+        g_free(tmp);
+        if (ret < 0) {
+            return -1;
+        }
+    }
+    return 0;
 }
 
 /* Promote (file-back + record) every not-yet-PERSISTED node in @n's subtree, parent
@@ -480,6 +537,12 @@ int sf_snap_promote(SfSnapNode *node, const char *dir, const char *common_ref,
         return -EINVAL;
     }
     if (sf_persist_ensure_dirs(dir, errp) < 0) {
+        return -1;
+    }
+    /* Refresh the NO_RESTORE buffer artifacts on every promote: they are the live
+     * content at this moment, not tree-level like the manifest header, and both
+     * `P` (persist) and `S` (durable snapshot) reach the store through here. */
+    if (sf_persist_put_bufs(dir, errp) < 0) {
         return -1;
     }
 
@@ -1034,9 +1097,9 @@ int sf_exclude_reload(const char *dir, Error **errp)
     ex = qobject_to(QList, qdict_get(man, "exclude"));
 
     /* Rebuild the exclude table from a clean slate: block-relative (block,off) →
-     * live host base. Content is NOT restored here — every registered buffer is
-     * file-backed and sf_cold_remap_bufs mmaps it from bufs/<buf_id>.buf right
-     * after this reload. Empty exclude → no-op. */
+     * live host base. Content is NOT restored here — sf_cold_remap_bufs seeds each
+     * buf's memfd from bufs/<buf_id>.buf right after this reload. Empty exclude →
+     * no-op. */
     sf_exclude_clear();
     if (ex) {
         QLIST_FOREACH_ENTRY(ex, e) {

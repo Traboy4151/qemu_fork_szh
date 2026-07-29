@@ -103,32 +103,80 @@ static void sf_prefault_after_cold_start(SfSnapNode *target)
             n_store / (1024 * 1024), n_nodes, n_live / (1024 * 1024), e);
 }
 
+/* Store copy of buf @buf_id, overlay first: a two-dir worker that has persisted
+ * its own buffer overrides the common base's, one that has not yet inherits it.
+ * NULL = neither dir has it. Caller frees. */
+static char *sf_buf_store_lookup(const char *overlay, const char *base,
+                                 uint32_t buf_id)
+{
+    char *path;
+
+    if (overlay) {
+        path = sf_buf_path(overlay, buf_id);
+        if (g_file_test(path, G_FILE_TEST_IS_REGULAR)) {
+            return path;
+        }
+        g_free(path);
+    }
+    path = sf_buf_path(base, buf_id);
+    if (g_file_test(path, G_FILE_TEST_IS_REGULAR)) {
+        return path;
+    }
+    g_free(path);
+    return NULL;
+}
+
 /*
- * Re-establish the MAP_SHARED backing of registered buffers after the block
+ * Re-establish the memfd backing of registered buffers after the block
  * MAP_PRIVATE remap (sf_cold_remap_live_ram) clobbered them (M1 §8 order ①).
- * Driven by the exclude table just rebuilt by sf_exclude_reload; the backing
- * file path is the convention <dir>/bufs/<buf_id>.buf. A buf with no persisted
- * file (e.g. a hold-mode base registers none, so the set is empty) is left as-is
- * — the plain excluded page. Full cross-process persisted-buffer validation rides
- * with the real-TiDB e2e (S6); here it is a no-op for the S5 gates.
+ * Driven by the exclude table just rebuilt by sf_exclude_reload. A memfd dies
+ * with the process that made it, so content comes from the persist store
+ * (<dir>/bufs/<buf_id>.buf, written by sf_snap_promote) — that store IS the
+ * cross-time channel.
+ *
+ * fail-loud (07-29-01 T4): the manifest's exclude table already says which bufs
+ * this tree has, so a missing or short store file is a broken tree, not a case
+ * to skip. The old "no file → leave the plain excluded page" silently handed the
+ * worker root.ram's stale bytes.
  */
-static int sf_cold_remap_bufs(const char *dir, Error **errp)
+static int sf_cold_remap_bufs(const char *overlay, const char *base, Error **errp)
 {
     size_t n = sf_exclude_count();
 
     for (size_t i = 0; i < n; i++) {
         uint64_t host, size;
         uint32_t buf_id;
+        gchar *content = NULL;
+        gsize len = 0;
         char *path;
-        bool have;
+        int ret;
 
         if (!sf_exclude_get(i, &host, &size, &buf_id)) {
             continue;
         }
-        path = sf_buf_path(dir, buf_id);
-        have = g_file_test(path, G_FILE_TEST_IS_REGULAR);
+        path = sf_buf_store_lookup(overlay, base, buf_id);
+        if (!path) {
+            error_setg(errp, "sf_cold_start: buf %u in the exclude table has no "
+                       "store copy under %s%s%s", buf_id, base,
+                       overlay ? " or " : "", overlay ? overlay : "");
+            return -1;
+        }
+        if (!g_file_get_contents(path, &content, &len, NULL)) {
+            error_setg(errp, "sf_cold_start: read %s", path);
+            g_free(path);
+            return -1;
+        }
+        if (len != size) {
+            error_setg(errp, "sf_cold_start: %s is %zu bytes, buf %u is %" PRIu64,
+                       path, (size_t)len, buf_id, size);
+            g_free(content);
+            g_free(path);
+            return -1;
+        }
+        ret = sf_buf_remap(host, size, buf_id, content, true, errp);
+        g_free(content);
         g_free(path);
-        if (have && sf_buf_remap(host, size, buf_id, dir, false, true, errp) < 0) {
+        if (ret < 0) {
             return -1;
         }
     }
@@ -236,11 +284,9 @@ int sf_cold_start(const char *common_dir, const char *private_dir,
     if (sf_exclude_reload(base_dir, errp) < 0) {
         goto out;
     }
-    /* Re-map registered buffers onto their MAP_SHARED files AFTER the block
-     * remap above blew them away (plan 04 §2.4 order ①). Buffers are the
-     * worker's private state, so their files live in the overlay (private) dir
-     * when two-dir, else the single dir. */
-    if (sf_cold_remap_bufs(overlay_dir ? overlay_dir : base_dir, errp) < 0) {
+    /* Re-establish registered buffers' memfd backing AFTER the block remap above
+     * blew them away (plan 04 §2.4 order ①), filling them from the store. */
+    if (sf_cold_remap_bufs(overlay_dir, base_dir, errp) < 0) {
         goto out;
     }
     if (sf_rootstore_open_file(&loaded->ram, root_path, errp) < 0) {
