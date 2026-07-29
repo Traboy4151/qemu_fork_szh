@@ -878,32 +878,36 @@ int sf_snap_delta_restore(uint32_t dst_id, Error **errp)
  * RUN: promotion/cold-start may happen after creation, and the stream is only
  * KB-scale. A future GC/promote API may explicitly drop it and mark the subtree
  * non-promotable.
+ *
+ * fail-loud, all three failure modes (2026-07-30). These used to warn through
+ * monitor_printf(NULL, …) — which prints nowhere — and return 0, so the snapshot
+ * reported ok with dev_len=0 and the breakage only surfaced much later as a
+ * cold-start restoring no CPU state (RIP stuck at 0xfff0). A node without its
+ * device stream cannot be promoted or cold-started into, so "RAM snapshot still
+ * taken" was never a usable degraded mode. Enumerating what can inject an
+ * unknown vmstate section (a build option pulling in another device, a QEMU
+ * bump) is hopeless — refusing the snapshot is the context-free guard.
  */
-static int sf_snap_dev_capture(SfSnapNode *node, bool keep_stream)
+static int sf_snap_dev_capture(SfSnapNode *node, bool keep_stream, Error **errp)
 {
     Error *err = NULL;
     uint8_t *bytes;
     size_t len;
 
+    node->dev.have = false;
     if (sf_device_stream_capture(&bytes, &len, &err) < 0) {
-        monitor_printf(NULL, "sf: WARNING device stream capture failed: %s "
-                       "(RAM snapshot still taken)\n", error_get_pretty(err));
-        error_free(err);
-        node->dev.have = false;
-        return 0;
+        error_propagate_prepend(errp, err, "device stream capture failed: ");
+        return -EIO;
     }
     if (sf_preparse_stream(bytes, len, &node->dev.tables, &err) < 0) {
-        monitor_printf(NULL, "sf: WARNING device preparse failed: %s "
-                       "(RAM snapshot still taken)\n", error_get_pretty(err));
-        error_free(err);
         g_free(bytes);
-        node->dev.have = false;
-        return 0;
+        error_propagate_prepend(errp, err, "device preparse failed: ");
+        return -EIO;
     }
     if (!sf_validate_hot_profile(NULL, &node->dev.tables)) {
         sf_replay_tables_destroy(&node->dev.tables);
         g_free(bytes);
-        node->dev.have = false;
+        error_setg(errp, "device hot-profile guard rejected the stream");
         return -EIO;
     }
     if (keep_stream) {
@@ -939,11 +943,11 @@ int sf_snap_save_root(const char *persist_dir,
             return -EIO;
         }
         if (timing) { tb = sf_now_ns(); }
-        if (sf_snap_dev_capture(node, true) < 0) {   /* root keeps its stream */
+        if (sf_snap_dev_capture(node, true, &err) < 0) {   /* root keeps its stream */
             sf_node_destroy(node);   /* root teardown disarms the tracker */
             sf_blocks_destroy();
             sf_active = NULL;
-            error_setg(errp, "sf_snap_save_root: hot-profile guard failed");
+            error_propagate_prepend(errp, err, "sf_snap_save_root: ");
             return -EIO;
         }
         if (sf_timing() && sf_root_selfcheck(NULL) < 0) {
@@ -1011,9 +1015,9 @@ int sf_snap_save_diff(const char *persist_dir,
     if (timing) { tb = sf_now_ns(); }
     /* Keep the stock vmstate stream for every snapshot. It is the only data
      * needed to re-preparse this node after a later host promote/cold-start. */
-    if (sf_snap_dev_capture(node, true) < 0) {
+    if (sf_snap_dev_capture(node, true, &err) < 0) {
         sf_node_destroy(node);
-        error_setg(errp, "sf_snap_save_root: hot-profile guard failed");
+        error_propagate_prepend(errp, err, "sf_snap_save_diff: ");
         return -EIO;
     }
     sf_snap_set_active_node(node);
