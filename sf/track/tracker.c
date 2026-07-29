@@ -94,12 +94,13 @@ static void sf_track_arena_init(size_t total_pages)
     g_ahdr->off_src = off_src;
     g_ahdr->off_out = off_out;
     g_ahdr->n_cand = 0;
-    /* The param page is no_restore + (with a workdir) MAP_SHARED file-backed:
-     * writeback legally mkcleans it -> mmu_notifier zaps its NPT leaf. It is
-     * NOT part of the tracking set (restore never copies it), so the kernel
-     * must neither append it as a candidate nor count its zap as spill
-     * (spurious abort). Lockup root-fix, plan 2026-07-17-03. */
-    g_ahdr->ignore_gfn = SF_PARAM_GPA >> 12;
+    /* The sf-param region is no_restore: restore never copies it, so it is NOT
+     * part of the tracking set — the kernel must neither append its pages as
+     * candidates nor count a host-side zap of one of their leaves as spill.
+     * Lockup root-fix, plan 2026-07-17-03; widened from one gfn to a range in
+     * 07-29-01 T2 so the region can grow past a page. */
+    g_ahdr->ignore_base = SF_PARAM_GPA >> 12;
+    g_ahdr->ignore_n = SF_PARAM_SIZE >> 12;
     g_ava = (uint64_t *)((uint8_t *)g_arena + off_va);
     g_asrc = (uint64_t *)((uint8_t *)g_arena + off_src);
     g_aout = (uint32_t *)((uint8_t *)g_arena + off_out);

@@ -613,12 +613,15 @@ struct kvm_sf_arena_hdr {
 				 * lost writes re-enter via the round-bitmap channel,
 				 * no longer an abort trigger) */
 	__u64 host_marks;	/* out: host-write sink first-seen walks this round (diag/teeth) */
-	__u64 ignore_gfn;	/* in: single gfn excluded from tracking (~0 = none) —
-				 * the no_restore param page (see uapi comment) */
+	__u64 ignore_base;	/* in: [ignore_base, ignore_base + ignore_n) = gfn range
+				 * excluded from tracking — the no_restore sf-param
+				 * region (see uapi comment) */
+	__u64 ignore_n;		/* in: pages in that range; 0 = none (the ONLY "none"
+				 * encoding — there is no base sentinel) */
 	__u32 flags;		/* out sticky: bit0 va[] full, bit1 out_idx[] full */
 	__u32 pad;		/* in: diag bits (bit0 skip-flush, bit1 prewarm) */
 };
-#define KVM_SF_ARENA_MAGIC	0x53464135u	/* 'SFA5': leafless candidates + dual-channel harvest */
+#define KVM_SF_ARENA_MAGIC	0x53464136u	/* 'SFA6': ignore range (was single ignore_gfn) */
 #define KVM_SF_ARENA_FLAG_ENTFULL 0x1u
 #define KVM_SF_ARENA_FLAG_OUTFULL 0x2u
 
