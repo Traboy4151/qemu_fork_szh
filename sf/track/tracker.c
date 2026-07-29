@@ -20,7 +20,6 @@
 #include "system/address-spaces.h"
 #include "sf/track/tracker.h"
 #include "sf/param.h"            /* SF_PARAM_GPA/BUF_ID: the arena ignore_gfn */
-#include "sf/snap/exclude.h"     /* sf_buf_fd: SF_WB_TEETH target */
 
 static SfResolveFn       g_resolve;
 static void             *g_user;
@@ -179,41 +178,6 @@ static void sf_spill_teeth_maybe(void)
     }
 }
 
-/* SF_WB_TEETH=N (teeth only): right before the Nth doorbell, force writeback of
- * the param buf (sync_file_range on its backing fd). Back when that backing was a
- * named MAP_SHARED file this machine-replayed the 2026-07 incident trigger:
- * flusher mkclean of the one file-backed memslot page -> mmu_notifier invalidate
- * -> write mmu_lock + NPT leaf zap (measured 2026-07-29, runs/…-wbchain-ext4-01).
- *
- * The backing is a memfd now (07-29-01 T1), and this same forced writeback is the
- * positive-control-turned-negative for retiring the tooth (T5): identical syscall,
- * identical round, different backing — the chain must not appear. sync_file_range
- * itself proves nothing (it only reports success); the chain is counted
- * out-of-process by kprobes, see exp/wb-chain-probe.sh. */
-static void sf_wb_teeth_maybe(void)
-{
-    static long teeth = -2;   /* -2 = unparsed, -1 = off */
-    if (teeth == -2) {
-        const char *e = getenv("SF_WB_TEETH");
-        teeth = (e && *e) ? (long)strtoul(e, NULL, 10) : -1;
-    }
-    if ((long)g_round == teeth) {
-        int fd = sf_buf_fd(SF_PARAM_BUF_ID);
-        if (fd < 0) {
-            error_report("sf-teeth: WB_TEETH: param buf has no memfd backing");
-            abort();          /* a tooth that cannot bite must not pass silently */
-        }
-        if (sync_file_range(fd, 0, 0, SYNC_FILE_RANGE_WAIT_BEFORE |
-                            SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER) < 0) {
-            error_report("sf-teeth: WB_TEETH sync_file_range failed: %s",
-                         strerror(errno));
-            abort();
-        }
-        fprintf(stderr, "sf-teeth: WB_TEETH round %zu — param buf writeback forced "
-                "(memfd backing)\n", g_round);
-    }
-}
-
 static void sf_track_drain_hybrid(void)
 {
     g_round++;
@@ -228,7 +192,6 @@ static void sf_track_drain_hybrid(void)
                   (getenv("SF_HARVEST_PREWARM") ? 2 : 0);
 
     sf_spill_teeth_maybe();
-    sf_wb_teeth_maybe();
 
     if (sf_kvm_harvest_list() < 0) {
         /* Doorbell failed: this round's hook-appended new pages sit in the
