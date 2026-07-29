@@ -26,6 +26,7 @@
 #include "sf/snap/cold.h"
 #include "sf/snap/persist.h"
 #include "sf/control/config.h"
+#include "sf/perf/stacks.h"
 #include "sf/selftest/selftest.h"
 
 /* ---- device-replay debug skip-knob parsing (HMP debug=/terminal SF_CP_SKIP) ---- */
@@ -172,6 +173,20 @@ void hmp_sf_config(Monitor *mon, const QDict *qdict)
     } else {
         monitor_printf(mon, "sf: config %s=%s\n", key, val);
     }
+}
+
+/* plan 2026-07-29-02 T1. `Drop for Worker` SIGKILLs QEMU (a vCPU parked at the
+ * 0x520 boundary sits in cond_wait and never sees SIGTERM), so the builder —
+ * the instance that contributes ~92% of the kernel samples — never ran its exit
+ * notifier: no final ring drain, no SFSTKEND trailer, and no frame-table
+ * counters, seam_bad included. That alarm was therefore never armed on the very
+ * samples it exists to guard. The controller now sends this first. HMP runs in
+ * the main loop, the same context as the drain timer, and needs nothing from the
+ * guest — parked vCPU or not. */
+void hmp_sf_stacks_flush(Monitor *mon, const QDict *qdict)
+{
+    monitor_printf(mon, "%s\n", sf_stacks_flush() ? "sf: stacks flushed"
+                                                  : "sf: stacks sampler not armed");
 }
 
 /* R3 spike (plan 2026-07-06-07 §3): research-only — verify EPT rebuild after a

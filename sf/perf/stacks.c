@@ -92,13 +92,14 @@ static void sf_stacks_tick(void *unused)
     timer_mod(g_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + g_period_ms);
 }
 
-static void sf_stacks_exit(Notifier *n, void *unused)
+bool sf_stacks_flush(void)
 {
     struct kvm_sf_stack_arm off = { .hz = 0 };
     struct kvm_sf_stack_harvest h = { .buf = (uint64_t)(uintptr_t)g_batch, .cap = 0 };
+    int cpl;
 
     if (g_fd < 0) {
-        return;
+        return false;
     }
     kvm_vm_ioctl(kvm_state, KVM_SF_STACK_ARM, &off);
     sf_stacks_drain();
@@ -114,14 +115,25 @@ static void sf_stacks_exit(Notifier *n, void *unused)
         /* plan 2026-07-28-02: frame-table verdict. seam_bad is not a quality
          * metric to eyeball later — nonzero means the table and the running
          * guest kernel are different builds, so every frame it put back is
-         * suspect. Shout, do not whisper. */
-        if (h.ftab_hits || h.ftab_ret_hits || h.ftab_seam_bad || h.ftab_regs_hits) {
-            fprintf(stderr, "sf-stacks: frame table put back %" PRIu64 " frames "
+         * suspect. Shout, do not whisper.
+         *
+         * plan 2026-07-29-02 T1: reported per CPL, because the counters are now
+         * kept per CPL — one line names ONE table. Today only [0] can be
+         * nonzero (the kernel table is the only one installed), and a nonzero
+         * [1] before T8 lands would itself be the news. */
+        for (cpl = 0; cpl < 2; cpl++) {
+            if (!h.ftab_hits[cpl] && !h.ftab_ret_hits[cpl] &&
+                !h.ftab_seam_bad[cpl] && !h.ftab_regs_hits[cpl]) {
+                continue;
+            }
+            fprintf(stderr, "sf-stacks: frame table put back %" PRIu64 " %s frames "
                     "(%" PRIu64 " via ret, %" PRIu64 " register frames of which "
                     "%" PRIu64 " iret-only), seam_bad=%" PRIu64 "\n",
-                    (uint64_t)h.ftab_hits, (uint64_t)h.ftab_ret_hits,
-                    (uint64_t)h.ftab_regs_hits, (uint64_t)h.ftab_regs_partial,
-                    (uint64_t)h.ftab_seam_bad);
+                    (uint64_t)h.ftab_hits[cpl], cpl ? "user" : "kernel",
+                    (uint64_t)h.ftab_ret_hits[cpl],
+                    (uint64_t)h.ftab_regs_hits[cpl],
+                    (uint64_t)h.ftab_regs_partial[cpl],
+                    (uint64_t)h.ftab_seam_bad[cpl]);
         }
         /* plan 2026-07-28-02 ①: how often the user context was recovered from the
          * top of the thread stack, and why it was not. Reported unconditionally
@@ -134,16 +146,18 @@ static void sf_stacks_exit(Notifier *n, void *unused)
                     (uint64_t)h.top_regs_ok, (uint64_t)h.top_regs_no_read,
                     (uint64_t)h.top_regs_not_user);
         }
-        if (h.ftab_seam_bad) {
-            error_report("sf-stacks: WARNING seam self-check failed %" PRIu64 " times — "
-                         "the frame table does not match the running guest kernel. "
-                         "Regenerate it from THIS guest's vmlinux; the recovered "
-                         "frames in this profile are not trustworthy.",
-                         (uint64_t)h.ftab_seam_bad);
+        if (h.ftab_seam_bad[0] || h.ftab_seam_bad[1]) {
+            error_report("sf-stacks: WARNING seam self-check failed %" PRIu64 " times on "
+                         "kernel frames, %" PRIu64 " on user frames — that table does not "
+                         "match the binary it describes. Regenerate it from THIS guest's "
+                         "vmlinux (kernel) / THIS binary (user); the recovered frames in "
+                         "this profile are not trustworthy.",
+                         (uint64_t)h.ftab_seam_bad[0], (uint64_t)h.ftab_seam_bad[1]);
         }
         /* plan 2026-07-26-02: closes the file for an offline self-consistency
-         * check (no live QEMU/ioctl needed to read these). Best-effort — a
-         * killed QEMU leaves no trailer, and that is fine (see stacks.h). */
+         * check (no live QEMU/ioctl needed to read these). Written here rather
+         * than only at exit: plan 2026-07-29-02 T1 made this function the HMP
+         * `sf_stacks_flush` command precisely so a SIGKILL'd QEMU still gets one. */
         memcpy(tr.magic, SF_STACK_FILE_TRAILER_MAGIC, sizeof(tr.magic));
         tr.end_tsc_wall = h.now_tsc_wall;
         tr.end_cyc_guest = h.now_cyc_guest;
@@ -156,6 +170,12 @@ static void sf_stacks_exit(Notifier *n, void *unused)
     fprintf(stderr, "sf-stacks: wrote %" PRIu64 " samples\n", g_written);
     close(g_fd);
     g_fd = -1;
+    return true;
+}
+
+static void sf_stacks_exit(Notifier *n, void *unused)
+{
+    sf_stacks_flush();
 }
 
 static Notifier sf_stacks_exit_notifier = { .notify = sf_stacks_exit };

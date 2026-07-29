@@ -742,14 +742,25 @@ struct kvm_sf_stack_harvest {
 	 * disagree about the frame ABOVE the recovered one, i.e. where the table
 	 * and the running kernel are not the same build. Nonzero means the profile
 	 * is wrong, not noisy — a counter nobody can read is a counter that does
-	 * not exist, which is why these are out here and not just in dmesg. */
-	__u64 ftab_hits;	/* out: frames put back via the table */
-	__u64 ftab_ret_hits;	/* out: epilogue frames recovered via the ret opcode */
-	__u64 ftab_seam_bad;	/* out: seam self-check failures — MUST be 0 */
+	 * not exist, which is why these are out here and not just in dmesg.
+	 *
+	 * plan 2026-07-29-02 T1: all five are [0] = CPL 0 (kernel frame),
+	 * [1] = CPL 3 (user frame). Only a kernel table exists today, so [1]
+	 * stays zero — but once a user-mode table is installed a merged counter
+	 * means "either table", and seam_bad then cannot say WHICH table
+	 * disagrees with its binary. All five split together: a half-split set
+	 * is the same trap one release later. Widening this struct changes
+	 * _IOWR's size field, i.e. the ioctl number — userspace built against
+	 * the old header gets -ENOTTY from the post-arm harvest and dies there
+	 * instead of reading five garbage counters. */
+	__u64 ftab_hits[2];	/* out: frames put back via the table */
+	__u64 ftab_ret_hits[2];	/* out: epilogue frames recovered via the ret opcode */
+	__u64 ftab_seam_bad[2];	/* out: seam self-check failures — MUST be 0 */
 	/* T4a: the entry/exit assembly (ORC_TYPE_REGS / REGS_PARTIAL) where the
 	 * chain used to terminate — i.e. exactly where "who took this fault" lives. */
-	__u64 ftab_regs_hits;	/* out: register frames decoded via the table */
-	__u64 ftab_regs_partial;/* out: of those, iret-only ones continued on an
+	__u64 ftab_regs_hits[2];/* out: register frames decoded via the table */
+	__u64 ftab_regs_partial[2];
+				/* out: of those, iret-only ones continued on an
 				 * assumed-still-valid rbp (an assumption T4's
 				 * ground-truth pass has to judge) */
 	/* ① top-of-stack pt_regs, split by failure mode: one merged "no user

@@ -65,8 +65,8 @@ typedef struct {
                               * variable-length: rec_bytes + that record's nstack */
 } SfStackFileHdr;
 
-/* Written once at exit, after the final drain — see sf_stacks_exit(). Absent
- * if QEMU was killed instead of exiting cleanly. */
+/* Written once after the final drain — see sf_stacks_flush(). Absent only if
+ * QEMU died without either exiting cleanly or being flushed over HMP. */
 typedef struct {
     char     magic[8];       /* SF_STACK_FILE_TRAILER_MAGIC, no NUL */
     uint64_t end_tsc_wall;   /* KVM_SF_STACK_HARVEST's now_tsc_wall at exit */
@@ -78,5 +78,13 @@ typedef struct {
 /* Arm the sampler if SF_STACK_HZ says so; no-op otherwise. Call once at
  * machine_init_done, after kvm_state is up. */
 void sf_stacks_init(void);
+
+/* Disarm, drain the kernel ring one last time, report the counters, write the
+ * trailer and close the file. Returns false if there was nothing open — the
+ * sampler was never armed, or this already ran. Runs on the QEMU exit notifier
+ * AND on the `sf_stacks_flush` HMP command, which is how a QEMU about to be
+ * SIGKILLed (a parked vCPU ignores SIGTERM, so the controller kills) still
+ * closes its file. Idempotent, so the two paths never need to coordinate. */
+bool sf_stacks_flush(void);
 
 #endif /* SF_PERF_STACKS_H */

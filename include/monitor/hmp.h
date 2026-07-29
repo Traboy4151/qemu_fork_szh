@@ -198,5 +198,6 @@ void hmp_sf_tree(Monitor *mon, const QDict *qdict);
 void hmp_sf_r3_spike(Monitor *mon, const QDict *qdict);
 void hmp_sf_remap_all(Monitor *mon, const QDict *qdict);
 void hmp_sf_config(Monitor *mon, const QDict *qdict);
+void hmp_sf_stacks_flush(Monitor *mon, const QDict *qdict);
 
 #endif
