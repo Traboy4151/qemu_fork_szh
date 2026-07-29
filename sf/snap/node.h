@@ -187,7 +187,7 @@ int        sf_key_cmp(const void *a, const void *b);  /* qsort/bsearch SfPageKey
 
 /* Host address backing guest-physical @gpa (RAM only); NULL if not RAM. The
  * result is the same host pointer save/restore walks, so it feeds
- * sf_exclude_add. */
+ * sf_shm_register. */
 void      *sf_gpa_to_host(hwaddr gpa);
 
 /* ---- Ramstore ---- */

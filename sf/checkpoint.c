@@ -40,7 +40,7 @@
 #include "sf/snap/cold.h"        /* sf_cold_start (boot cold-start) */
 #include "sf/kvm_tsc.h"        /* sf_kvm_put_rax (outl reply in %rax, Nyx-style) */
 #include "sf/snap/node.h"      /* sf_active */
-#include "sf/param.h"          /* sf_param_setup / sf_param_stamp_header */
+#include "sf/shm.h"            /* sf_shm_setup / sf_shm_stamp_header */
 #include "sf/track/tracker.h"  /* sf_track_validate: gate the mode at startup */
 #include "sf/perf/stacks.h"    /* sf_stacks_init: guest stack sampler sink */
 
@@ -209,10 +209,10 @@ static void sf_boot_cold_start_bh(void *opaque)
                      error_get_pretty(err));
         exit(1);
     }
-    /* Backfill the sf-param HEADER with THIS worker's scale: cold_remap_live_ram
+    /* Backfill the sf-shm HEADER with THIS worker's scale: cold_remap_live_ram
      * loaded the base RAM (setup's HEADER) and cold_remap_bufs re-established the
      * region; stamp the worker's own scale over it so real_sleep reads it. */
-    sf_param_stamp_header();
+    sf_shm_stamp_header();
     fprintf(stderr, "sf-config: boot cold-start ok common=%s private=%s node=%u\n",
             c->common_dir[0] ? c->common_dir : "(none)",
             c->private_dir[0] ? c->private_dir : "(none)", c->initial_node);
@@ -250,13 +250,13 @@ static void sf_cp_machine_done(Notifier *n, void *unused)
     /* Guest stack sampler (plan 2026-07-25-01): off unless SF_STACK_HZ is set. */
     sf_stacks_init();
 
-    /* sf-param region: on the setup/builder run (no boot cold-start) establish
-     * the predefined no_restore region host-side (exclude + file remap + stamp
+    /* sf-shm region: on the setup/builder run (no boot cold-start) establish the
+     * predefined no_restore region host-side (register + memfd remap + stamp
      * HEADER) so it persists into the base snapshot and phase2/real_sleep read
-     * it. Workers (cold_start_on_boot) get the region back via exclude reload +
-     * cold_remap_bufs and the boot cold-start BH backfills its HEADER. */
+     * it. Workers (cold_start_on_boot) get the region back via sf_shm_reload +
+     * cold_remap_shm and the boot cold-start BH backfills its HEADER. */
     if (!sf_config()->cold_start_on_boot) {
-        sf_param_setup();
+        sf_shm_setup();
     }
 
     /* Boot cold-start (§2.3): schedule it on a main-loop BH rather than inline.

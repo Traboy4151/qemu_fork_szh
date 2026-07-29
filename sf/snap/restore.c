@@ -36,7 +36,7 @@
 #include "sf/vmstate_replay/preparse.h"
 #include "sf/vmstate_replay/replay.h"
 #include "sf/snap/node.h"
-#include "sf/snap/exclude.h"
+#include "sf/shm.h"
 #include "sf/snap/persist.h"   /* sf_snap_promote (op `S` durable snapshot) */
 #include "sf/control/config.h" /* sf_config: private_dir = the root backing dir */
 #include "sf/snap/tripwire.h"
@@ -320,7 +320,7 @@ static uint8_t *sf_snap_resolve_cb(void *target, void *host, void *user)
 {
     SfPageKey key;
     (void)user;
-    if (sf_excluded(host)) {
+    if (sf_shm_contains(host)) {
         return NULL;   /* NO_RESTORE: not saved, not rolled back */
     }
     if (!sf_host_to_key_safe(host, &key)) {
@@ -574,7 +574,7 @@ SfSnapNode *sf_snap_build_diff(SfSnapNode *parent, bool activate,
         SfPageKey k;
         void *host = plan->pages[i].dst;
         const uint8_t *src = plan->pages[i].src;
-        if (sf_excluded(host)) {
+        if (sf_shm_contains(host)) {
             continue;   /* NO_RESTORE: not diffed */
         }
         /* Diff dedup vs parent (plan 09-01 §4 D): drop pages that already equal the
@@ -693,7 +693,7 @@ static size_t sf_push_path_pages(SfSnapNode *target, const SfRamStore *s,
     }
     for (uint32_t i = 0; i < s->n_pages; i++) {
         uint8_t *host = sf_key_to_host(s->index[i]);
-        if (!host || sf_excluded(host)) {
+        if (!host || sf_shm_contains(host)) {
             continue;
         }
         out[k].dst = host;

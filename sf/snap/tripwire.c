@@ -6,7 +6,7 @@
 #include "qemu/error-report.h"
 #include "system/memory.h"
 #include "sf/snap/tripwire.h"
-#include "sf/snap/exclude.h"
+#include "sf/shm.h"
 #include "sf/snap/node.h"   /* sf_host_to_key_safe (snapshot-semantic membership) */
 
 static bool          g_armed;
@@ -48,7 +48,7 @@ void sf_tripwire_hit(MemoryRegion *mr, hwaddr addr, hwaddr length)
         return;
     }
     /* NO_RESTORE-excluded (task buffer etc.) → legitimate host write → 放行. */
-    if (sf_excluded(host)) {
+    if (sf_shm_contains(host)) {
         return;
     }
 

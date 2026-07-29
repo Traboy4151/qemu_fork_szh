@@ -351,7 +351,7 @@ bool sf_host_to_key_safe(void *host_page, SfPageKey *out)
 /* Host address of guest-physical @gpa. Page-aligned inputs → aligned output,
  * and the result is the SAME host pointer save/restore walks (sf_key_to_host +
  * sf_blocks[i].host), because memory_region_get_ram_ptr returns the RAMBlock's
- * host base — so it feeds straight into sf_exclude_add. Promoted here from
+ * host base — so it feeds straight into sf_shm_register. Promoted here from
  * selftest.c (its old static) so sf/param.c and selftest share one
  * implementation. */
 void *sf_gpa_to_host(hwaddr gpa)

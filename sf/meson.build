@@ -1,7 +1,7 @@
 system_ss.add(files(
   'sf.c',
   'checkpoint.c',
-  'param.c',
+  'shm.c',
   'perf/hwcounters.c',
   'perf/stacks.c',
   'control/channel.c',
@@ -14,7 +14,6 @@ system_ss.add(files(
   'track/tracker.c',
   'snap/node.c',
   'snap/restore.c',
-  'snap/exclude.c',
   'snap/tripwire.c',
   'snap/persist.c',
   'snap/cold.c',

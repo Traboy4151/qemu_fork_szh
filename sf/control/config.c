@@ -77,7 +77,7 @@ void sf_config_load(void)
     const char *n = getenv("SF_INITIAL_NODE");
     sf_cfg.initial_node = (n && n[0]) ? (uint32_t)g_ascii_strtoull(n, NULL, 10) : 0;
 
-    /* sf-param HEADER values (SF_TSC_KHZ default matches controller/run.sh 2449999). */
+    /* sf-shm HEADER values (SF_TSC_KHZ default matches controller/run.sh 2449999). */
     const char *khz = getenv("SF_TSC_KHZ");
     sf_cfg.tsc_khz = (khz && khz[0]) ? g_ascii_strtoull(khz, NULL, 10) : 2449999;
     const char *sc = getenv("SF_TSC_SCALE");

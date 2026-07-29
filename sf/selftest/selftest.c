@@ -43,7 +43,7 @@
 #include "sf/vmstate_replay/replay.h"
 #include "sf/snap/node.h"
 #include "sf/control/config.h"   /* sf_config_set: point private_dir at a temp dir */
-#include "sf/snap/exclude.h"
+#include "sf/shm.h"
 #include "sf/snap/tripwire.h"
 #include "sf/snap/persist.h"
 #include "sf/snap/cold.h"
@@ -924,8 +924,8 @@ static void sf_selftest_tripwire(Monitor *mon, bool *all_ok)
     {
         if (!sf_snap_root(mon, NULL)) { *all_ok = false; return; }
         v0 = sf_rd32(SF_ST_BASE);
-        sf_exclude_clear();
-        sf_exclude_add((uint64_t)(uintptr_t)host0, SF_ST_PAGE, 1);
+        sf_shm_clear();
+        sf_shm_register((uint64_t)(uintptr_t)host0, SF_ST_PAGE);
 
         sf_tripwire_reset_count();
         cpu_physical_memory_write(SF_ST_BASE, &h, sizeof(h));   /* host write via API */
@@ -937,13 +937,13 @@ static void sf_selftest_tripwire(Monitor *mon, bool *all_ok)
         snprintf(buf, sizeof(buf), "no-trip=%d kept-host=%d (got=%u H=%u v0=%u)",
                  no_trip, kept, got, h, v0);
         report(mon, all_ok, "7a NO_RESTORE exempt+keep", no_trip && kept, buf);
-        sf_exclude_clear();
+        sf_shm_clear();
     }
 
     /* ---- (b) host write to snapshot RAM trips;摘钩子 → 静默通过(牙齿) ---- */
     {
         if (!sf_snap_root(mon, NULL)) { *all_ok = false; return; }
-        sf_exclude_clear();   /* P0 NOT excluded now */
+        sf_shm_clear();   /* P0 NOT excluded now */
         sf_tripwire_reset_count();
         cpu_physical_memory_write(SF_ST_BASE, &h, sizeof(h));
         bool tripped = (sf_tripwire_count() >= 1);
@@ -970,8 +970,8 @@ static void sf_selftest_tripwire(Monitor *mon, bool *all_ok)
         uint32_t v1 = sf_rd32(SF_ST_BASE);
         SfSnapNode *L1 = sf_make_layer(mon, all_ok);   /* L1's diff contains P0 */
         if (!L1) { return; }
-        sf_exclude_clear();
-        sf_exclude_add((uint64_t)(uintptr_t)host0, SF_ST_PAGE, 1); /* register mid-chain */
+        sf_shm_clear();
+        sf_shm_register((uint64_t)(uintptr_t)host0, SF_ST_PAGE); /* register mid-chain */
 
         sf_run_guest_ms(20);
         uint32_t v2 = sf_rd32(SF_ST_BASE);
@@ -983,7 +983,7 @@ static void sf_selftest_tripwire(Monitor *mon, bool *all_ok)
                  kept ? "excluded overrides old diff" : "BUG: rolled back old diff",
                  got, v2, v1);
         report(mon, all_ok, "7c mid-chain exclude", kept, buf);
-        sf_exclude_clear();
+        sf_shm_clear();
     }
 }
 
@@ -1667,18 +1667,17 @@ static void sf_selftest_cold_start(Monitor *mon, bool *all_ok)
         root = root->parent;
     }
     /* §4.2-3 teeth: a NO_RESTORE range must survive persist → cold-start, with its
-     * content flowing from the persist store's bufs/<id>.buf, not from a persisted
+     * content flowing from the persist store's shm.buf, not from a persisted
      * exclude.ram (deleted in S7) nor from root.ram. Use a page other than the
      * marker page so it does not perturb the RAM equivalence assert below. */
-    sf_exclude_clear();
+    sf_shm_clear();
     {
         void *hx = sf_gpa_to_host(SF_ST_BASE + SF_ST_PAGE);
         if (hx) {
-            sf_exclude_add((uint64_t)(uintptr_t)hx, SF_ST_PAGE, 7);
-            /* Back it with a memfd, as sf_param_setup does. */
-            if (sf_buf_remap((uint64_t)(uintptr_t)hx, SF_ST_PAGE, 7, hx,
-                             true, &err) < 0) {
-                report(mon, all_ok, "8 buf-remap", false, error_get_pretty(err));
+            sf_shm_register((uint64_t)(uintptr_t)hx, SF_ST_PAGE);
+            /* Back it with a memfd, as sf_shm_setup does. */
+            if (sf_shm_remap(hx, true, &err) < 0) {
+                report(mon, all_ok, "8 shm-remap", false, error_get_pretty(err));
                 error_free(err);
                 goto out;
             }
@@ -1725,10 +1724,15 @@ static void sf_selftest_cold_start(Monitor *mon, bool *all_ok)
      * (block-relative → this process's live host base). */
     {
         void *hx = sf_gpa_to_host(SF_ST_BASE + SF_ST_PAGE);
-        bool excl_ok = (sf_exclude_count() == 1) && hx && sf_excluded(hx);
-        snprintf(buf, sizeof(buf), "count=%zu hit=%d",
-                 sf_exclude_count(), (hx && sf_excluded(hx)));
-        report(mon, all_ok, "8 exclude-zone rebuilt from manifest", excl_ok, buf);
+        uint64_t rh = 0, rs = 0;
+        /* Field-wise: the rebuilt region must be the one registered before
+         * persist. "there is one" is vacuous now that there is only ever one. */
+        bool excl_ok = hx && sf_shm_get(&rh, &rs) &&
+                       rh == (uint64_t)(uintptr_t)hx && rs == SF_ST_PAGE &&
+                       sf_shm_contains(hx);
+        snprintf(buf, sizeof(buf), "host=0x%" PRIx64 " want=%p size=%" PRIu64
+                 " want=%u", rh, hx, rs, (unsigned)SF_ST_PAGE);
+        report(mon, all_ok, "8 shm region rebuilt from manifest", excl_ok, buf);
         /* Content flows from the store: 0x4e525346 (persisted) beats both root.ram
          * (pre-write value) and the live memfd (0xdeadbeef, poisoned post-persist). */
         bool content_ok = hx && *(uint32_t *)hx == 0x4e525346U;
@@ -1747,7 +1751,7 @@ static void sf_selftest_cold_start(Monitor *mon, bool *all_ok)
     }
 
 out:
-    sf_exclude_clear();
+    sf_shm_clear();
     sf_rmrf_persist_dir(dir);
     g_free(dir);
 }

@@ -11,7 +11,7 @@
 #include "sf/snap/node.h"
 #include "sf/snap/persist.h"
 #include "sf/snap/tripwire.h"
-#include "sf/snap/exclude.h"
+#include "sf/shm.h"
 #include "sf/kvm_tsc.h"
 
 /*
@@ -103,22 +103,21 @@ static void sf_prefault_after_cold_start(SfSnapNode *target)
             n_store / (1024 * 1024), n_nodes, n_live / (1024 * 1024), e);
 }
 
-/* Store copy of buf @buf_id, overlay first: a two-dir worker that has persisted
- * its own buffer overrides the common base's, one that has not yet inherits it.
- * NULL = neither dir has it. Caller frees. */
-static char *sf_buf_store_lookup(const char *overlay, const char *base,
-                                 uint32_t buf_id)
+/* Store copy of the shm region, overlay first: a two-dir worker that has
+ * persisted its own copy overrides the common base's, one that has not yet
+ * inherits it. NULL = neither dir has it. Caller frees. */
+static char *sf_shm_store_lookup(const char *overlay, const char *base)
 {
     char *path;
 
     if (overlay) {
-        path = sf_buf_path(overlay, buf_id);
+        path = sf_shm_path(overlay);
         if (g_file_test(path, G_FILE_TEST_IS_REGULAR)) {
             return path;
         }
         g_free(path);
     }
-    path = sf_buf_path(base, buf_id);
+    path = sf_shm_path(base);
     if (g_file_test(path, G_FILE_TEST_IS_REGULAR)) {
         return path;
     }
@@ -127,60 +126,51 @@ static char *sf_buf_store_lookup(const char *overlay, const char *base,
 }
 
 /*
- * Re-establish the memfd backing of registered buffers after the block
- * MAP_PRIVATE remap (sf_cold_remap_live_ram) clobbered them (M1 §8 order ①).
- * Driven by the exclude table just rebuilt by sf_exclude_reload. A memfd dies
- * with the process that made it, so content comes from the persist store
- * (<dir>/bufs/<buf_id>.buf, written by sf_snap_promote) — that store IS the
- * cross-time channel.
+ * Re-establish the memfd backing of the shm region after the block MAP_PRIVATE
+ * remap (sf_cold_remap_live_ram) clobbered it (M1 §8 order ①). Driven by the
+ * region just rebuilt by sf_shm_reload. A memfd dies with the process that made
+ * it, so content comes from the persist store (<dir>/shm.buf, written by
+ * sf_snap_promote) — that store IS the cross-time channel.
  *
- * fail-loud (07-29-01 T4): the manifest's exclude table already says which bufs
- * this tree has, so a missing or short store file is a broken tree, not a case
- * to skip. The old "no file → leave the plain excluded page" silently handed the
- * worker root.ram's stale bytes.
+ * fail-loud (07-29-01 T4): the manifest already says this tree has the region,
+ * so a missing or short store file is a broken tree, not a case to skip. The old
+ * "no file → leave the plain excluded page" silently handed the worker root.ram's
+ * stale bytes.
  */
-static int sf_cold_remap_bufs(const char *overlay, const char *base, Error **errp)
+static int sf_cold_remap_shm(const char *overlay, const char *base, Error **errp)
 {
-    size_t n = sf_exclude_count();
+    uint64_t host, size;
+    gchar *content = NULL;
+    gsize len = 0;
+    char *path;
+    int ret;
 
-    for (size_t i = 0; i < n; i++) {
-        uint64_t host, size;
-        uint32_t buf_id;
-        gchar *content = NULL;
-        gsize len = 0;
-        char *path;
-        int ret;
-
-        if (!sf_exclude_get(i, &host, &size, &buf_id)) {
-            continue;
-        }
-        path = sf_buf_store_lookup(overlay, base, buf_id);
-        if (!path) {
-            error_setg(errp, "sf_cold_start: buf %u in the exclude table has no "
-                       "store copy under %s%s%s", buf_id, base,
-                       overlay ? " or " : "", overlay ? overlay : "");
-            return -1;
-        }
-        if (!g_file_get_contents(path, &content, &len, NULL)) {
-            error_setg(errp, "sf_cold_start: read %s", path);
-            g_free(path);
-            return -1;
-        }
-        if (len != size) {
-            error_setg(errp, "sf_cold_start: %s is %zu bytes, buf %u is %" PRIu64,
-                       path, (size_t)len, buf_id, size);
-            g_free(content);
-            g_free(path);
-            return -1;
-        }
-        ret = sf_buf_remap(host, size, buf_id, content, true, errp);
+    if (!sf_shm_get(&host, &size)) {
+        return 0;
+    }
+    path = sf_shm_store_lookup(overlay, base);
+    if (!path) {
+        error_setg(errp, "sf_cold_start: the manifest's shm region has no store "
+                   "copy under %s%s%s", base,
+                   overlay ? " or " : "", overlay ? overlay : "");
+        return -1;
+    }
+    if (!g_file_get_contents(path, &content, &len, NULL)) {
+        error_setg(errp, "sf_cold_start: read %s", path);
+        g_free(path);
+        return -1;
+    }
+    if (len != size) {
+        error_setg(errp, "sf_cold_start: %s is %zu bytes, the shm region is %"
+                   PRIu64, path, (size_t)len, size);
         g_free(content);
         g_free(path);
-        if (ret < 0) {
-            return -1;
-        }
+        return -1;
     }
-    return 0;
+    ret = sf_shm_remap(content, true, errp);
+    g_free(content);
+    g_free(path);
+    return ret;
 }
 
 static int sf_cold_remap_live_ram(int fd, Error **errp)
@@ -276,17 +266,17 @@ int sf_cold_start(const char *common_dir, const char *private_dir,
     if (overlay_dir && sf_snap_load_overlay(overlay_dir, loaded, errp) < 0) {
         goto out;
     }
-    /* Rebuild the NO_RESTORE table from the manifest before restore. The table
-     * is built once per process by sf_param_setup() at machine_done; a worker
+    /* Rebuild the NO_RESTORE region from the manifest before restore. It is
+     * registered once per process by sf_shm_setup() at machine_done; a worker
      * that cold-starts into an existing snapshot never runs that path, so
-     * without this reload its exclude table is empty and restore rolls back its
+     * without this reload it has no excluded region and restore rolls back its
      * task buffer (§4.2-3). */
-    if (sf_exclude_reload(base_dir, errp) < 0) {
+    if (sf_shm_reload(base_dir, errp) < 0) {
         goto out;
     }
-    /* Re-establish registered buffers' memfd backing AFTER the block remap above
-     * blew them away (plan 04 §2.4 order ①), filling them from the store. */
-    if (sf_cold_remap_bufs(overlay_dir, base_dir, errp) < 0) {
+    /* Re-establish the region's memfd backing AFTER the block remap above blew it
+     * away (plan 04 §2.4 order ①), filling it from the store. */
+    if (sf_cold_remap_shm(overlay_dir, base_dir, errp) < 0) {
         goto out;
     }
     if (sf_rootstore_open_file(&loaded->ram, root_path, errp) < 0) {

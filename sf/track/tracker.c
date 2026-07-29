@@ -19,7 +19,7 @@
 #include "system/memory.h"
 #include "system/address-spaces.h"
 #include "sf/track/tracker.h"
-#include "sf/param.h"            /* SF_PARAM_GPA/BUF_ID: the arena ignore_gfn */
+#include "sf/shm.h"              /* SF_SHM_GPA/SIZE: the arena ignore range */
 
 static SfResolveFn       g_resolve;
 static void             *g_user;
@@ -94,13 +94,13 @@ static void sf_track_arena_init(size_t total_pages)
     g_ahdr->off_src = off_src;
     g_ahdr->off_out = off_out;
     g_ahdr->n_cand = 0;
-    /* The sf-param region is no_restore: restore never copies it, so it is NOT
+    /* The sf-shm region is no_restore: restore never copies it, so it is NOT
      * part of the tracking set — the kernel must neither append its pages as
      * candidates nor count a host-side zap of one of their leaves as spill.
      * Lockup root-fix, plan 2026-07-17-03; widened from one gfn to a range in
      * 07-29-01 T2 so the region can grow past a page. */
-    g_ahdr->ignore_base = SF_PARAM_GPA >> 12;
-    g_ahdr->ignore_n = SF_PARAM_SIZE >> 12;
+    g_ahdr->ignore_base = SF_SHM_GPA >> 12;
+    g_ahdr->ignore_n = SF_SHM_SIZE >> 12;
     g_ava = (uint64_t *)((uint8_t *)g_arena + off_va);
     g_asrc = (uint64_t *)((uint8_t *)g_arena + off_src);
     g_aout = (uint32_t *)((uint8_t *)g_arena + off_out);
