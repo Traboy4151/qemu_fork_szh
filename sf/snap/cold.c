@@ -228,9 +228,11 @@ int sf_cold_start(const char *common_dir, const char *private_dir,
     if (overlay_dir && sf_snap_load_overlay(overlay_dir, loaded, errp) < 0) {
         goto out;
     }
-    /* Rebuild the NO_RESTORE table from the manifest before restore, else a
-     * worker resuming from a snapshot (guest not re-running REGISTER_BUF) has an
-     * empty exclude table and restore rolls back its task buffer (§4.2-3). */
+    /* Rebuild the NO_RESTORE table from the manifest before restore. The table
+     * is built once per process by sf_param_setup() at machine_done; a worker
+     * that cold-starts into an existing snapshot never runs that path, so
+     * without this reload its exclude table is empty and restore rolls back its
+     * task buffer (§4.2-3). */
     if (sf_exclude_reload(base_dir, errp) < 0) {
         goto out;
     }

@@ -1675,7 +1675,7 @@ static void sf_selftest_cold_start(Monitor *mon, bool *all_ok)
         void *hx = sf_gpa_to_host(SF_ST_BASE + SF_ST_PAGE);
         if (hx) {
             sf_exclude_add((uint64_t)(uintptr_t)hx, SF_ST_PAGE, 7);
-            /* Back it with bufs/7.buf (MAP_SHARED), as a real REGISTER_BUF does. */
+            /* Back it with bufs/7.buf (MAP_SHARED), as sf_param_setup does. */
             if (sf_buf_remap((uint64_t)(uintptr_t)hx, SF_ST_PAGE, 7, dir,
                              true, true, &err) < 0) {
                 report(mon, all_ok, "8 buf-remap", false, error_get_pretty(err));

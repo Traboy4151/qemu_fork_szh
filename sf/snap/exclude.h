@@ -1,12 +1,9 @@
 /*
  * sf/snap/exclude — NO_RESTORE exclusion region table (plan 2026-07-06-06 §1).
  *
- * Truth source = the protocol v2 REGISTER_BUF(...,flags) NO_RESTORE flag: buf
- * pages flagged NO_RESTORE are excluded from save/restore (not diffed, not
- * rolled back) and tripwire-exempt. The M1 hypercall handler will call
- * sf_exclude_add() at registration time; until then the table is empty (the
- * three接入点 are no-ops). Persisted with the manifest (plan 07); cold start
- * rebuilds the host mapping then re-fills this table.
+ * Buf pages flagged NO_RESTORE are excluded from save/restore (not diffed, not
+ * rolled back) and tripwire-exempt. Persisted with the manifest (plan 07);
+ * cold start rebuilds the host mapping then re-fills this table.
  *
  * Include qemu/osdep.h before this header.
  */
