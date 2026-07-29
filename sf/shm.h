@@ -5,9 +5,10 @@
  * and tripwire-exempt, established host-side by QEMU — NO guest register
  * hypercall. Backed by a memfd so a control process can mmap the same pages
  * zero-copy (live sharing via /proc/<qemu-pid>/fd; crossing time via the persist
- * store, see sf_shm_path). Split into a framework-owned HEADER (this file's
- * schema, written only by QEMU) and a scenario-owned TAIL (opaque here). The
- * guest reads the region via /dev/mem at the fixed GPA (memmap= reserved).
+ * store, see sf_shm_path). Three packed segments: a framework-owned HEADER
+ * (this file's schema, written only by QEMU), a framework control segment
+ * (reserved, undefined until DUMP_ACK), and a scenario segment (opaque here).
+ * The guest reads the region via /dev/mem at the fixed GPA (memmap= reserved).
  *
  * Exactly one region: the exclusion "table" is this one range. KVM's arena
  * ignore window (sf_ignore_base/sf_ignore_n) is a single range too — a second,
@@ -28,21 +29,57 @@
 #include <stdbool.h>
 #include "qapi/error.h"
 
-/* Fixed guest-physical address + size (1 page). The guest reserves it via
- * `memmap=0x1000$0x1FFF0000`; QEMU sees it as ordinary RAM (memmap only edits
- * the guest E820), so sf_gpa_to_host resolves it. 0x1FFF0000 < 512M ⇒ valid for
- * every MEM profile (phase1.5 512M .. phase2 6G). */
-#define SF_SHM_GPA      0x1FFF0000u
-#define SF_SHM_SIZE     0x1000u
+/* Fixed guest-physical address; the guest reserves a CONSTANT 256K window via
+ * `memmap=0x40000$0x10000000` regardless of how big the region actually is (so
+ * guest-cmdline.base and the controller's copy stay literal constants, and a
+ * cmdline change — which invalidates every base snapshot — is not a function of
+ * the size knob). QEMU sees the window as ordinary RAM (memmap only edits the
+ * guest E820), so sf_gpa_to_host resolves it. 256M + 256K ⇒ inside RAM for every
+ * MEM profile (phase1.5 512M .. phase2 6G) and clear of the kernel image at 16M;
+ * the reserved-but-unused tail stays in dirty tracking, which is harmless (the
+ * guest never touches it).
+ *
+ * NOT at the top of RAM, where the old one-page region sat: -initrd is loaded up
+ * against initrd_max = below_4g_mem_size - acpi_data_size - 1 (hw/i386/x86-common.c),
+ * measured 0x1FFEFFFF on the 512M profile — so the top of RAM has exactly 64K to
+ * spare, and it is a ROM blob written AFTER machine_done, i.e. after QEMU stamps
+ * the HEADER. A 256K region up there is silently overwritten by the initrd tail
+ * (2026-07-30: the guest read cpio bytes where the magic should be). */
+#define SF_SHM_GPA        0x10000000u
+#define SF_SHM_MAX_SIZE   0x40000u
 
 /* HEADER (mirror of sfabi::shm). magic proves QEMU stamped it (guards a consumer
- * reading an un-set-up / mis-GPA region — reads garbage instead of silent 0). */
+ * reading an un-set-up / mis-GPA region — reads garbage instead of silent 0).
+ * `_OFF` = where the field sits inside HEADER. The layout fields make the region
+ * self-describing: a consumer maps one page, reads them, then maps the whole
+ * region — no compile-time size/segment constants mirrored on the guest side. */
 #define SF_SHM_MAGIC          0x53465052u   /* "SFPR" LE */
 #define SF_SHM_MAGIC_OFF      0u            /* u32 */
 #define SF_SHM_TSC_KHZ_OFF    8u            /* u64 */
 #define SF_SHM_SCALE_PPM_OFF  16u           /* u32, 1e6 = 1x (numeric, real_sleep) */
 #define SF_SHM_SCALE_STR_OFF  20u           /* char[16] ASCII (shell dd) */
 #define SF_SHM_SCALE_STR_LEN  16u
+#define SF_SHM_TOTAL_OFF      36u           /* u32, whole region incl. HEADER */
+#define SF_SHM_CTL_OFF_OFF    40u           /* u32 */
+#define SF_SHM_CTL_LEN_OFF    44u           /* u32 */
+#define SF_SHM_SCN_OFF_OFF    48u           /* u32 */
+#define SF_SHM_SCN_LEN_OFF    52u           /* u32 */
+
+/* Segments are packed, NOT page-aligned (only the region as a whole is —
+ * sf_shm_register enforces that): [HEADER | framework control | scenario].
+ * HEADER and the control segment are fixed-size, so the scenario segment starts
+ * at a constant too; the sizes still travel through HEADER so a consumer that
+ * reads them keeps working if these change. The control segment is reserved
+ * here and left undefined — its first consumer is DUMP_ACK (plan 07-29-01 T3).
+ * Scenario code owns [SCN_OFF, SCN_OFF+scn_len) and nothing else. */
+#define SF_SHM_HEADER_LEN     64u
+#define SF_SHM_CTL_LEN        512u
+#define SF_SHM_SCN_OFF        (SF_SHM_HEADER_LEN + SF_SHM_CTL_LEN)
+
+/* Scenario-segment size knob (pages), env SF_SHM_SCN_PAGES. Default 2 ⇒ a
+ * 3-page region. Only the SETUP run reads it: a cold-started worker takes the
+ * size from the manifest and fails loud if the env disagrees. */
+#define SF_SHM_SCN_PAGES_DEFAULT  2u
 
 /* Full setup on the setup/builder run (machine_done, !cold_start_on_boot):
  * register + memfd remap + stamp HEADER. Persisted into the base snapshot. */

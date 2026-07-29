@@ -19,7 +19,7 @@
 #include "system/memory.h"
 #include "system/address-spaces.h"
 #include "sf/track/tracker.h"
-#include "sf/shm.h"              /* SF_SHM_GPA/SIZE: the arena ignore range */
+#include "sf/shm.h"              /* SF_SHM_GPA + sf_shm_len: the arena ignore range */
 
 static SfResolveFn       g_resolve;
 static void             *g_user;
@@ -98,9 +98,12 @@ static void sf_track_arena_init(size_t total_pages)
      * part of the tracking set — the kernel must neither append its pages as
      * candidates nor count a host-side zap of one of their leaves as spill.
      * Lockup root-fix, plan 2026-07-17-03; widened from one gfn to a range in
-     * 07-29-01 T2 so the region can grow past a page. */
+     * 07-29-01 T2 so the region can grow past a page. The GPA is a compile-time
+     * constant, the length is not (SF_SHM_SCN_PAGES / the base's manifest) — it
+     * covers the region, not the larger constant memmap= window, whose unused
+     * tail is ordinary tracked RAM. Region not established yet ⇒ len 0 = "none". */
     g_ahdr->ignore_base = SF_SHM_GPA >> 12;
-    g_ahdr->ignore_n = SF_SHM_SIZE >> 12;
+    g_ahdr->ignore_n = sf_shm_len >> 12;
     g_ava = (uint64_t *)((uint8_t *)g_arena + off_va);
     g_asrc = (uint64_t *)((uint8_t *)g_arena + off_src);
     g_aout = (uint32_t *)((uint8_t *)g_arena + off_out);
