@@ -8,8 +8,9 @@
  *   SNAPSHOT boundary (guest hint / host `D`) -> write the control word + open the
  *   dump-window -> continue -> guest consume-and-clears, walks /proc/<pid>/maps,
  *   writes the framework control segment -> DUMP_ACK (SF_CP_DUMP_ACK on the single-
- *   site outl, sf/checkpoint.h) -> host reads it out of the memfd, lands it as a
- *   base-level artifact, closes the window -> RESTORE back to that node.
+ *   site outl, sf/checkpoint.h) -> host reads it out of the memfd, merges/dedups it
+ *   into a routing table, lands it as a base-level artifact, closes the window ->
+ *   RESTORE back to that node.
  *
  * Mechanically it IS a continue: one control word before, one ACK after. The shape
  * explains three things at once — the payload must live in the no_restore framework
@@ -17,9 +18,18 @@
  * during the window (that guest work belongs to no measured run), and the detour
  * adds no snapshot node.
  *
- * ARMING is a single env knob, SF_MAPS_DUMP=<path> (unset = disarmed, and then a
- * guest hint is simply ignored — "没有 perf 的时候可以忽略 dump"). @path is where the
- * payload lands; it is rewritten each dump (same base ⇒ same maps).
+ * ARMING is a boolean env knob, SF_MAPS_DUMP (unset/empty = disarmed, and then a
+ * guest hint is simply ignored — "没有 perf 的时候可以忽略 dump"; any other value
+ * arms it, same convention as SF_SHM_SAVE). Maps are byte-for-byte stable across
+ * boots (plan 07-29-02 T5「定案的形状」), so the artifact lands beside the perf
+ * sampler's output (SF_STACK_OUT's prefix, sf/perf/stacks.h) and is reused across
+ * boots via a fingerprint (SF_MAPS_FP — rootfs cpio hash + topology + binary set,
+ * computed by the caller; this file treats it as an opaque string): a cache hit
+ * makes the guest's automatic hint (SITE-CLEAN, see race_loop.rs) a no-op — the
+ * detour never runs; a mismatch is fail-loud, never a silent re-dump or silent
+ * reuse. Host-driven `D` (gate.c) always performs a live dump regardless of the
+ * cache, and overwrites it on success — an explicit ask for current state, not the
+ * automatic per-boot path the cache exists to skip.
  *
  * Include qemu/osdep.h before this header. Clean-room: no QEMU-Nyx code.
  */
@@ -35,8 +45,10 @@ void sf_dump_init(void);
 bool sf_dump_armed(void);
 
 /* The guest hinted "this boundary is a good place to dump" (SNAPSHOT's ebx). No-op
- * unless armed. @node_id is where the closing restore goes; the caller must only
- * call this where such a node exists — i.e. right after a snapshot.
+ * unless armed, and no-op if a cached maps artifact already matches SF_MAPS_FP (see
+ * the file header) — the automatic hint exists to take the one dump a fresh cache
+ * needs, not to redo it every boot. @node_id is where the closing restore goes; the
+ * caller must only call this where such a node exists — i.e. right after a snapshot.
  * Called from the shared snapshot executor (sf/checkpoint.c), so it covers both the
  * standalone guest-driven path and gate=ALLOW. Host-driven boundaries do not come
  * through there: the host asks for a dump with `D` instead. */

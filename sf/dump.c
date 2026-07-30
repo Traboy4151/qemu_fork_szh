@@ -17,8 +17,14 @@
 #include "sf/control/gate.h"       /* sf_gate_resume_boundary / sf_restore_fail */
 #include "sf/perf/stacks.h"        /* sf_stacks_dump_window: the sampler's side */
 
-/* SF_MAPS_DUMP: where the payload lands, and the arming flag (NULL = disarmed). */
-static const char *g_dump_path;
+/* SF_MAPS_DUMP is now a bare boolean (plan 07-29-02 T5「定案的形状」 —— "sf map dump 这个
+ * 环境变量有歧义…我觉得应该单独一个 allow guest dump 的环境变量"); the artifact no longer
+ * takes its own path, it lands beside the perf sampler's output. g_maps_path/g_fp_path
+ * are NULL when disarmed. */
+static char *g_maps_path;       /* "<SF_STACK_OUT>.maps" */
+static char *g_fp_path;         /* "<SF_STACK_OUT>.maps.fp" */
+static char *g_fp_value;        /* SF_MAPS_FP, opaque to this file */
+static bool g_cache_hit;        /* an existing artifact's fingerprint already matches */
 
 /* The dump-window: set when the task goes out, cleared on DUMP_ACK. It belongs to
  * this control flow; the sampler is only its first reader (it stops walking inside
@@ -29,7 +35,7 @@ static unsigned g_dumps_done;   /* console evidence: how many detours completed 
 
 bool sf_dump_armed(void)
 {
-    return g_dump_path != NULL;
+    return g_maps_path != NULL;
 }
 
 void sf_dump_request(uint32_t node_id)
@@ -67,13 +73,94 @@ void sf_dump_offer_hint(uint32_t node_id)
     if (!sf_dump_armed()) {
         return;   /* the hint is a hint: no perf, no dump, and the guest cannot tell */
     }
+    if (g_cache_hit) {
+        return;   /* maps already valid for this SF_MAPS_FP — nothing to refresh;
+                   * `D` remains available for an explicit re-dump. */
+    }
     sf_dump_request(node_id);
+}
+
+/* Parse the guest's per-process wire format ("# sf-maps 1\nP <pid> <comm>\n<kept maps
+ * lines>...", guest-src maps.rs) and merge it into a deduplicated, pid-free routing
+ * table ("# sf-maps 2\nP <comm>\n<lines>...", plan 07-29-02 T5「定案的形状」— "合成大
+ * 表是说多次 dump,合成,去掉重复的,顺便还可以合并重复的比如两个进程的 map 一样").
+ *
+ * pid is dropped (it flaps every boot — the routing table's key is comm, see
+ * arch/stack-sampler.md「身份怎么读」) and two blocks with the same (comm, exact map
+ * lines) collapse to one (norandmaps + a single frozen base makes same-comm layouts
+ * identical today, e.g. the two tidb-server instances). Dedup keys on content, not
+ * just comm: a same-comm divergence — which the routing table's design assumes does
+ * not happen — shows up as two blocks under the same name instead of silently
+ * picking one.
+ *
+ * Host side, not guest side (shortest path): the guest wire format already works
+ * end to end (plan 07-29-01 T3), landing the final artifact is already this file's
+ * job, and the guest's dump_if_requested() runs inside a window that may never
+ * return control (DUMP_ACK) — not the place to grow more logic than it already has.
+ *
+ * Returns a newly g_malloc'd NUL-terminated string (caller g_free's it via
+ * g_autofree), or NULL if @raw does not parse as the expected format.
+ */
+static char *sf_maps_merge(const char *raw, size_t len)
+{
+    g_autofree char *buf = g_strndup(raw, len);
+    g_auto(GStrv) lines = g_strsplit(buf, "\n", 0);
+    GString *out = NULL;
+    g_autoptr(GPtrArray) seen = g_ptr_array_new_with_free_func(g_free);
+    size_t i;
+
+    if (!lines[0] || strcmp(lines[0], "# sf-maps 1")) {
+        return NULL;
+    }
+    out = g_string_new("# sf-maps 2\n");
+    i = 1;
+    while (lines[i] && lines[i][0]) {
+        char *sp1;
+        const char *comm;
+        GString *block;
+        size_t body_start, j;
+        bool dup = false;
+
+        if (strncmp(lines[i], "P ", 2)) {
+            /* a block body line with no "P <pid> <comm>" header before it */
+            g_string_free(out, TRUE);
+            return NULL;
+        }
+        sp1 = strchr(lines[i] + 2, ' ');
+        comm = sp1 ? sp1 + 1 : "";
+        block = g_string_new(comm);
+        body_start = i + 1;
+        j = body_start;
+        while (lines[j] && lines[j][0] && strncmp(lines[j], "P ", 2)) {
+            g_string_append_c(block, '\n');
+            g_string_append(block, lines[j]);
+            j++;
+        }
+        for (guint k = 0; k < seen->len; k++) {
+            if (!strcmp((const char *)seen->pdata[k], block->str)) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            g_string_append_printf(out, "P %s\n", comm);
+            for (size_t k = body_start; k < j; k++) {
+                g_string_append(out, lines[k]);
+                g_string_append_c(out, '\n');
+            }
+            g_ptr_array_add(seen, g_strdup(block->str));
+        }
+        g_string_free(block, TRUE);
+        i = j;
+    }
+    return g_string_free(out, FALSE);
 }
 
 void sf_dump_ack(void)
 {
     uint8_t *ctl = sf_shm_ctl();
     GError *gerr = NULL;
+    g_autofree char *merged = NULL;
     uint32_t len;
     bool take_bql;
     uint64_t ack_rip = 0;
@@ -99,19 +186,33 @@ void sf_dump_ack(void)
                      (unsigned)SF_SHM_CTL_DATA_MAX);
         exit(1);
     }
-    if (!g_file_set_contents(g_dump_path, (const char *)(ctl + SF_SHM_CTL_DATA_OFF),
-                             len, &gerr)) {
+    merged = sf_maps_merge((const char *)(ctl + SF_SHM_CTL_DATA_OFF), len);
+    if (!merged) {
+        /* Not a trust-boundary length problem (checked above) but a shape problem:
+         * the guest wrote something that isn't "# sf-maps 1" + P-blocks. Loud, same
+         * reasoning as the length check — a bad artifact that looks fine is worse
+         * than none. */
+        error_report("sf-dump: guest maps payload (%u bytes) does not parse as "
+                     "\"# sf-maps 1\" + P <pid> <comm> blocks (guest-src maps.rs)", len);
+        exit(1);
+    }
+    if (!g_file_set_contents(g_maps_path, merged, -1, &gerr)) {
         /* The artifact IS the point of the detour; losing it silently would leave a
          * run that looks fine and symbolizes to [unmapped] forever. */
-        error_report("sf-dump: write %s: %s", g_dump_path, gerr->message);
+        error_report("sf-dump: write %s: %s", g_maps_path, gerr->message);
+        g_error_free(gerr);
+        exit(1);
+    }
+    if (!g_file_set_contents(g_fp_path, g_fp_value, -1, &gerr)) {
+        error_report("sf-dump: write %s: %s", g_fp_path, gerr->message);
         g_error_free(gerr);
         exit(1);
     }
     g_window_open = false;
     sf_stacks_dump_window(false);
     g_dumps_done++;
-    fprintf(stderr, "sf-dump: maps dump %u bytes -> %s (dump #%u), restoring to "
-            "node=%u\n", len, g_dump_path, g_dumps_done, g_back_to);
+    fprintf(stderr, "sf-dump: maps dump %zu bytes -> %s (dump #%u), restoring to "
+            "node=%u\n", strlen(merged), g_maps_path, g_dumps_done, g_back_to);
 
     /* Back to the node. Same vcpu-thread restore the gate's `r` does (BQL only
      * around the engine call). Nothing skips the RIP by hand here: the ACK came off
@@ -172,12 +273,74 @@ static Notifier sf_dump_exit_notifier = { .notify = sf_dump_exit_check };
 
 void sf_dump_init(void)
 {
-    const char *p = getenv("SF_MAPS_DUMP");
+    const char *armed = getenv("SF_MAPS_DUMP");
+    const char *out;
+    const char *fp;
+    g_autofree char *have_fp = NULL;
+    GError *gerr = NULL;
+    bool maps_exists, fp_exists;
 
-    if (!p || !*p) {
+    if (!armed || !armed[0]) {
         return;   /* disarmed */
     }
-    g_dump_path = p;
+    /* The artifact no longer takes its own path (plan 07-29-02 T5): it lands beside
+     * the perf sampler's output, so SF_STACK_OUT has to be there to land it beside. */
+    out = getenv("SF_STACK_OUT");
+    if (!out || !out[0]) {
+        error_report("sf-dump: SF_MAPS_DUMP is set but SF_STACK_OUT is missing — the "
+                     "maps artifact lands at \"$SF_STACK_OUT.maps\" (sf/perf/stacks.h), "
+                     "which has nowhere to go without it");
+        exit(1);
+    }
+    /* Maps are byte-for-byte stable across boots ⇒ cached and reused; a fingerprint
+     * is what makes reuse safe instead of a guess. This file treats it as an opaque
+     * string — computing it (rootfs cpio hash + topology + binary set) is the
+     * caller's job. */
+    fp = getenv("SF_MAPS_FP");
+    if (!fp || !fp[0]) {
+        error_report("sf-dump: SF_MAPS_DUMP is set but SF_MAPS_FP is missing — a dump "
+                     "cache can neither be trusted nor safely refreshed without a "
+                     "fingerprint (plan 07-29-02 T5「定案的形状」)");
+        exit(1);
+    }
+    g_maps_path = g_strdup_printf("%s.maps", out);
+    g_fp_path = g_strdup_printf("%s.maps.fp", out);
+    g_fp_value = g_strdup(fp);
+
+    maps_exists = g_file_test(g_maps_path, G_FILE_TEST_EXISTS);
+    fp_exists = g_file_test(g_fp_path, G_FILE_TEST_EXISTS);
+    if (maps_exists != fp_exists) {
+        /* Only a torn write (killed mid-detour) or manual tampering gets here — the
+         * pair is always written together. Guessing which half to trust is exactly
+         * the silent-reuse-or-resample choice T5 rules out. */
+        error_report("sf-dump: inconsistent maps cache — %s exists but %s does not "
+                     "(a previous run died mid-write?); remove both and let this run "
+                     "take a fresh dump, don't guess",
+                     maps_exists ? g_maps_path : g_fp_path,
+                     maps_exists ? g_fp_path : g_maps_path);
+        exit(1);
+    }
+    if (maps_exists) {
+        if (!g_file_get_contents(g_fp_path, &have_fp, NULL, &gerr)) {
+            error_report("sf-dump: read %s: %s", g_fp_path, gerr->message);
+            g_error_free(gerr);
+            exit(1);
+        }
+        g_strstrip(have_fp);
+        if (strcmp(have_fp, fp)) {
+            error_report("sf-dump: maps cache at %s does not match SF_MAPS_FP (stored "
+                         "\"%s\" vs current \"%s\") — the rootfs/topology/binaries "
+                         "changed since it was taken; remove it and let this run "
+                         "re-dump, don't silently reuse or resample",
+                         g_maps_path, have_fp, fp);
+            exit(1);
+        }
+        g_cache_hit = true;
+        fprintf(stderr, "sf-dump: maps cache hit -> %s (fingerprint matches, dump "
+                "detour will not run)\n", g_maps_path);
+    } else {
+        fprintf(stderr, "sf-dump: armed -> %s (no cache, will dump once)\n",
+                g_maps_path);
+    }
     qemu_add_exit_notifier(&sf_dump_exit_notifier);
-    fprintf(stderr, "sf-dump: armed -> %s\n", g_dump_path);
 }
