@@ -20,14 +20,17 @@ void sf_shm_register(uint64_t host_start, uint64_t size)
 {
     size_t psize = qemu_real_host_page_size();
 
-    /* Page-aligned registration (plan -06 §1: 页粒度断言). */
+    /* Page-aligned registration (plan -06 §1: 页粒度断言). Every caller computes
+     * these from page-sized constants, so a miss is a programming error — and
+     * returning would leave the process with no region, which only surfaces much
+     * later as a NULL sf_shm_ctl() or a guest reading magic=0. */
     if (host_start & (psize - 1)) {
         error_report("sf_shm_register: host_start %lx not page-aligned", host_start);
-        return;
+        exit(1);
     }
     if (size & (psize - 1)) {
         error_report("sf_shm_register: size %lx not page-aligned", size);
-        return;
+        exit(1);
     }
     sf_shm_host = host_start;
     sf_shm_len = size;
@@ -275,7 +278,7 @@ void sf_shm_stamp_header(void)
 
     if (!host) {
         error_report("sf-shm: GPA 0x%x not in RAM at stamp", SF_SHM_GPA);
-        return;
+        exit(1);
     }
     /* The size is baked into the base (manifest + the guest's mapping of it), so
      * the worker takes it from there. An env knob that disagrees would silently
@@ -304,9 +307,13 @@ void sf_shm_setup(void)
     /* Both ends: sf_gpa_to_host only resolves the address handed to it, and a
      * region straddling the end of RAM would map fine here and fault in the guest. */
     if (!host || !sf_gpa_to_host(SF_SHM_GPA + total - 1)) {
+        /* A guest small enough to miss the window is a misconfiguration (the
+         * memmap= reservation and this GPA are constants); continuing would
+         * boot a region-less QEMU whose first symptom is a scenario probe
+         * reading magic=0 from inside the guest. */
         error_report("sf-shm: [0x%x, 0x%x) not in RAM", SF_SHM_GPA,
                      SF_SHM_GPA + total);
-        return;
+        exit(1);
     }
     sf_shm_register((uint64_t)(uintptr_t)host, total);
 

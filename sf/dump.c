@@ -55,6 +55,9 @@ void sf_dump_request(uint32_t node_id)
     g_back_to = node_id;
     g_window_open = true;
     sf_stacks_dump_window(true);
+    /* The maps being re-read describe the same processes the sampler's cr3 ->
+     * identity cache does, so the two go stale together (plan 07-29-02 T5). */
+    sf_stacks_ident_flush();
     fprintf(stderr, "sf-dump: task out (maps), will restore back to node=%u\n",
             node_id);
 }

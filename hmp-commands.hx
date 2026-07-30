@@ -387,14 +387,6 @@ ERST
     },
 
     {
-        .name       = "sf_stacks_flush",
-        .args_type  = "",
-        .params     = "",
-        .help       = "sf (perf): drain the guest stack sampler and close its .sfstk now (send before SIGKILL)",
-        .cmd        = hmp_sf_stacks_flush,
-    },
-
-    {
         .name       = "sf_exit",
         .args_type  = "code:s?",
         .params     = "[code]",

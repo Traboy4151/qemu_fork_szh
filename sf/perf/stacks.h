@@ -38,15 +38,17 @@
 #ifndef SF_PERF_STACKS_H
 #define SF_PERF_STACKS_H
 
-/* SFSTACK6 (plan 2026-07-29-02, human 2026-07-30 「栈字节不留」): the raw-kernel-stack
- * tail is gone, so records are fixed-size again and the header's trailing u32 is pad
- * instead of the armed byte count. The fixed part is still 600 bytes, so an SFSTACK5
- * file would parse "successfully" and then read every CPL=0 record's stack tail as the
- * next record — a readable wrong answer, which is what the magic exists to prevent.
- * Readers reject anything but this; older archives are not supported (human 2026-07-29
- * 「旧的东西不要考虑兼容」). */
-#define SF_STACK_FILE_MAGIC "SFSTACK6"
+/* SFSTACK7 (plan 2026-07-29-02 T5): records carry `ident`, a slot into the identity
+ * section below, carved out of the old pad — so the record is still 600 bytes and an
+ * SFSTACK6 file would parse "successfully" with every sample reading as slot 0. That is
+ * a readable wrong answer (silently "all unknown"), which is what the magic exists to
+ * prevent. Readers reject anything but this; older archives are not supported (human
+ * 2026-07-29 「旧的东西不要考虑兼容」). */
+#define SF_STACK_FILE_MAGIC "SFSTACK7"
 #define SF_STACK_FILE_TRAILER_MAGIC "SFSTKEND"
+/* Identity section: written after the trailer, so a reader that only knows records +
+ * trailer still stops in the right place. Absent when identity resolution was off. */
+#define SF_STACK_FILE_IDENT_MAGIC "SFIDENT1"
 
 typedef struct {
     char     magic[8];      /* SF_STACK_FILE_MAGIC, no NUL */
@@ -71,16 +73,33 @@ typedef struct {
     uint64_t dropped;        /* cumulative ring-full drops (kernel-side) */
 } SfStackFileTrailer;
 
+/* Identity section header, then `count` x struct kvm_sf_ident (cr3 + comm). A
+ * sample's `ident` indexes this array directly; slot 0 is reserved as "unknown"
+ * (identity off, or the comm read failed its sanity check). Slots are allocated
+ * monotonically and never reused, so the same number means the same process for
+ * the whole file even across an identity-cache flush. */
+typedef struct {
+    char     magic[8];      /* SF_STACK_FILE_IDENT_MAGIC, no NUL */
+    uint32_t count;         /* entries that follow */
+    uint32_t entry_bytes;   /* sizeof(struct kvm_sf_ident) */
+} SfStackFileIdentHdr;
+
+/* Drop KVM's cr3 -> identity cache. Call wherever that mapping can have changed
+ * under us: after every restore (page tables roll back with guest RAM) and when a
+ * maps dump is taken (the identities it describes are being re-read anyway).
+ * No-op when identity resolution is off or running in exact mode. */
+void sf_stacks_ident_flush(void);
+
 /* Arm the sampler if SF_STACK_HZ says so; no-op otherwise. Call once at
  * machine_init_done, after kvm_state is up. */
 void sf_stacks_init(void);
 
 /* Disarm, drain the kernel ring one last time, report the counters, write the
  * trailer and close the file. Returns false if there was nothing open — the
- * sampler was never armed, or this already ran. Runs on the QEMU exit notifier
- * AND on the `sf_stacks_flush` HMP command, which is how a QEMU about to be
- * SIGKILLed (a parked vCPU ignores SIGTERM, so the controller kills) still
- * closes its file. Idempotent, so the two paths never need to coordinate. */
+ * sampler was never armed, or this already ran. Runs on the QEMU exit notifier,
+ * which every teardown path reaches since the controller stopped SIGKILLing
+ * QEMU (plan 07-29-01 T3b: Drop sends HMP `sf_exit`, and exit() runs the
+ * notifiers even with a parked vCPU). */
 bool sf_stacks_flush(void);
 
 /* Open/close the walk-suppression window for a dump detour (sf/dump.c owns the flag;

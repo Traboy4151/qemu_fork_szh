@@ -36,6 +36,7 @@
 #include "sf/vmstate_replay/preparse.h"
 #include "sf/vmstate_replay/replay.h"
 #include "sf/snap/node.h"
+#include "sf/perf/stacks.h"   /* sf_stacks_ident_flush: identity cache is per-timeline */
 #include "sf/shm.h"
 #include "sf/snap/persist.h"   /* sf_snap_promote (op `S` durable snapshot) */
 #include "sf/control/config.h" /* sf_config: private_dir = the root backing dir */
@@ -1325,6 +1326,12 @@ int sf_snap_restore(uint32_t dst_id, const SfReplayDebug *debug, Error **errp)
     sf_snap_restore_core(dst, (SfReplayDebug *)debug);
     sf_apply_clock_tail(dst);
     sf_snap_set_active_node(dst);
+    /* plan 2026-07-29-02 T5: the sampler's cr3 -> process cache is only valid
+     * within one timeline. Guest RAM just rolled back, page tables included, so
+     * a cr3 recorded before this point can belong to a different process after
+     * it. Dropped here rather than at each caller because THIS is where every
+     * restore path meets (gate `r`, the dump detour's return, cold start, HMP). */
+    sf_stacks_ident_flush();
     return 0;
 }
 

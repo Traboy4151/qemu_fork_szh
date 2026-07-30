@@ -672,7 +672,19 @@ struct kvm_sf_stack_sample {
 			 * because "address in the lower canonical half" does NOT mean
 			 * "user frame": early boot runs the kernel at physical
 			 * addresses that collide with a guest binary's text. */
-	__u8  pad[2];
+	__u16 ident;	/* plan 2026-07-29-02 T5: slot into the ident table this
+			 * harvest returns (0 = unknown: sampler disarmed for
+			 * idents, or the comm read failed its sanity check).
+			 * The table maps slot -> (cr3, comm), i.e. WHICH GUEST
+			 * PROCESS this sample belongs to — a user frame's real
+			 * identity is (cr3, address range), and cr3 alone is a
+			 * physical address that says nothing about who owns it.
+			 * Slots are allocated monotonically and never reused, so
+			 * an id stays valid across a cache flush (see
+			 * KVM_SF_IDENT_FLUSH). Carved out of the old pad, so the
+			 * record size is unchanged — but the file magic bumps,
+			 * because an older capture's zero here would read back
+			 * as "slot 0" rather than as "no data". */
 	__u32 seq;	/* this vCPU's sampling-attempt sequence number: bumped on
 			 * EVERY attempt since KVM_SF_STACK_ARM, including ones
 			 * dropped for ring-full. cyc_guest's absolute-counter
@@ -690,11 +702,62 @@ struct kvm_sf_stack_sample {
 	__u64 frames[KVM_SF_STACK_MAX_FRAMES];
 };
 
+/* Process-identity resolution mode (kvm_sf_stack_arm.ident_mode, plan
+ * 2026-07-29-02 T5). Reading it means walking per-cpu `current` ->
+ * `task_struct->comm` in the guest, which needs the offsets below.
+ *
+ *   OFF    — do not resolve; every sample gets ident = 0.
+ *   EXACT  — read current+comm on EVERY sample (~2 guest reads on top of the
+ *            20-40 the stack walk already does). No cache, therefore no way to
+ *            be wrong: the comm is read at the moment of the sample.
+ *   CACHED — resolve only the first time a cr3 is seen; later samples on that
+ *            cr3 cost zero reads. Deliberately trades one correctness property
+ *            for that: a process can exit and its pgd page be recycled, so a
+ *            NEW process can inherit a cr3 the cache still maps to the old one.
+ *            KVM_SF_IDENT_FLUSH bounds that window (userspace flushes at every
+ *            restore and at each maps re-dump); what remains is a spawn -> exit
+ *            -> spawn inside one such window. Costs and when to revisit are in
+ *            plan 2026-07-29-02 T5「身份怎么读」.
+ */
+#define KVM_SF_IDENT_OFF	0
+#define KVM_SF_IDENT_CACHED	1
+#define KVM_SF_IDENT_EXACT	2
+
 struct kvm_sf_stack_arm {
 	__u32 hz;		/* in: sample rate; 0 = disarm */
 	__u32 max_frames;	/* in: frames per sample (0 = MAX_FRAMES) */
 	__u32 ring_cap;		/* in: ring size in samples (0 = 16384) */
-	__u32 pad;
+	__u32 ident_mode;	/* in: KVM_SF_IDENT_* */
+	/* Guest-kernel struct offsets, from the build-time vmlinux (tools/sf/
+	 * analysis/gen_kernel_offsets.py -> $(KDIR)/vmlinux.sfkoff). Required
+	 * when ident_mode != OFF; the kernel only sanity-checks the comm it
+	 * reads back (printable + NUL-terminated), because offsets that are
+	 * merely wrong-but-plausible cannot be detected from in here. */
+	__u32 koff_pcpu_hot;	 /* in: `pcpu_hot` offset within the per-cpu area */
+	__u32 koff_current_task; /* in: `current_task` within struct pcpu_hot */
+	__u32 koff_group_leader; /* in: `group_leader` within struct task_struct */
+	__u32 koff_task_comm;	 /* in: `comm` within struct task_struct */
+	__u32 koff_comm_len;	 /* in: sizeof(comm); must be <= KVM_SF_COMM_LEN */
+};
+
+#define KVM_SF_COMM_LEN 16
+
+/* Capacity of the kernel-side identity table, and of the userspace harvest
+ * buffer sized to always fit it (a boot's worth of processes is ~100 even
+ * counting churn). Both sides allocate off this one constant — bump it here,
+ * then rebuild the kvm modules AND QEMU together. */
+#define KVM_SF_IDENT_MAX 1024
+
+/* One resolved process identity. Slot number = index in the array returned by
+ * KVM_SF_STACK_HARVEST, which is what kvm_sf_stack_sample.ident carries. cr3 is
+ * kept for diagnosis: two live slots with the same cr3 and different comms is
+ * exactly the pgd recycling described above, made visible instead of guessed at. */
+struct kvm_sf_ident {
+	__u64 cr3;
+	char  comm[KVM_SF_COMM_LEN];	/* the THREAD GROUP LEADER's comm, i.e. the
+					 * process name — a maps dump is keyed by
+					 * /proc/<tgid>/, so a thread's own comm
+					 * (raftstore-1-0) would not match it */
 };
 
 struct kvm_sf_stack_harvest {
@@ -758,6 +821,22 @@ struct kvm_sf_stack_harvest {
 	__u64 top_regs_ok;
 	__u64 top_regs_no_read;	/* out: rsp not on a mapped thread stack (IRQ/IST) */
 	__u64 top_regs_not_user;/* out: readable but not a user frame (kernel thread) */
+	/* plan 2026-07-29-02 T5: the ident table (slot -> cr3 + comm). Slots are
+	 * allocated monotonically and NEVER reused, so a slot number in an old
+	 * sample keeps meaning what it meant — a flush only stops new samples
+	 * from matching old slots, it does not renumber them. Userspace reads
+	 * the whole table on each harvest (it is bounded and tiny) and keeps the
+	 * union; ident_count is the total ever allocated, not a delta. */
+	__u64 ident_buf;	/* in: user struct kvm_sf_ident[ident_cap]; 0 = skip */
+	__u32 ident_cap;	/* in: capacity in entries */
+	__u32 ident_count;	/* out: entries allocated so far (may exceed cap —
+				 * then only the first ident_cap were copied and
+				 * the rest are lost, which is a fail-loud case
+				 * for userspace, not a truncation to paper over) */
+	__u64 ident_miss;	/* out: samples whose identity could not be read
+				 * (comm failed its sanity check, or the table was
+				 * full). Nonzero with ident_mode != OFF means some
+				 * user frames cannot be attributed to a process. */
 };
 
 /* for KVM_SET_SIGNAL_MASK */
@@ -1640,6 +1719,13 @@ struct kvm_sf_frame_table {
  * 0 = closed. Distinct from hz=0 on purpose: disarm+re-arm would reset the sampler's
  * time origin (seq / cyc_guest / arm_tsc_wall) mid-file. */
 #define KVM_SF_STACK_DUMP_WINDOW     _IOW(KVMIO, 0xf1, __u32)
+/* plan 2026-07-29-02 T5: drop the cr3 -> identity cache. Slot numbers already
+ * handed out stay valid (they are never reused); this only stops NEW samples
+ * from matching the entries recorded before it. Userspace issues it wherever the
+ * cr3 -> process mapping can have changed underneath: after every restore (the
+ * page tables roll back with guest RAM) and whenever the maps dump is re-taken.
+ * No-op under KVM_SF_IDENT_EXACT, which never consults the cache. */
+#define KVM_SF_IDENT_FLUSH           _IO(KVMIO, 0xf2)
 
 /* Available with KVM_CAP_HYPERV_CPUID (vcpu) / KVM_CAP_SYS_HYPERV_CPUID (system) */
 #define KVM_GET_SUPPORTED_HV_CPUID _IOWR(KVMIO, 0xc1, struct kvm_cpuid2)

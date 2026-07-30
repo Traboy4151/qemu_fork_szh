@@ -22,6 +22,14 @@ static QEMUTimer *g_timer;
 static int64_t    g_period_ms;
 static void      *g_batch;
 static uint64_t   g_written;
+/* plan 2026-07-29-02 T5: the identity table, mirrored from KVM on every drain.
+ * KVM's copy is append-only and reports its full count each time, so the last
+ * harvest's copy is always the complete one — no merging needed here. The cap
+ * is the uapi constant, so this buffer and KVM's table cannot disagree. */
+static struct kvm_sf_ident g_ident[KVM_SF_IDENT_MAX];
+static uint32_t   g_ident_count;
+static uint64_t   g_ident_miss;
+static uint32_t   g_ident_mode;   /* KVM_SF_IDENT_* as armed */
 
 static void sf_stacks_drain(void)
 {
@@ -29,6 +37,8 @@ static void sf_stacks_drain(void)
         struct kvm_sf_stack_harvest h = {
             .buf = (uint64_t)(uintptr_t)g_batch,
             .cap = SF_STACK_BATCH,
+            .ident_buf = (uint64_t)(uintptr_t)g_ident,
+            .ident_cap = KVM_SF_IDENT_MAX,
         };
         ssize_t want;
         int r = kvm_vm_ioctl(kvm_state, KVM_SF_STACK_HARVEST, &h);
@@ -37,6 +47,21 @@ static void sf_stacks_drain(void)
             error_report("sf-stacks: harvest failed: %s", strerror(-r));
             return;
         }
+        /* Take the table before the early-out: identities can be added by a
+         * sample that was itself dropped for ring-full, and slot numbers in
+         * already-written records must resolve either way. */
+        if (h.ident_count > KVM_SF_IDENT_MAX) {
+            /* Truncating would leave written samples pointing at slots the file
+             * never carries — an unresolvable id reads as corruption later.
+             * Reachable only against a kvm module built with a LARGER cap than
+             * this header's (both sides size off KVM_SF_IDENT_MAX). */
+            error_report("sf-stacks: identity table overflow (%u slots > %u) — "
+                         "kvm module and QEMU disagree on KVM_SF_IDENT_MAX",
+                         h.ident_count, KVM_SF_IDENT_MAX);
+            exit(1);
+        }
+        g_ident_count = h.ident_count;
+        g_ident_miss = h.ident_miss;
         if (!h.count) {
             return;
         }
@@ -90,6 +115,27 @@ void sf_stacks_dump_window(bool open)
                      "hot-swap the kvm modules (vendor/linux/sf-kvm-npt-dbit/"
                      "build-and-load.sh); a dump detour would otherwise walk the "
                      "stack and attribute its frames to the measured run",
+                     strerror(-r));
+        exit(1);
+    }
+}
+
+void sf_stacks_ident_flush(void)
+{
+    int r;
+
+    /* Nothing cached to drop: identity off, or exact mode (which re-reads the
+     * comm on every sample and therefore never consults the cache). */
+    if (g_fd < 0 || g_ident_mode != KVM_SF_IDENT_CACHED) {
+        return;
+    }
+    r = kvm_vm_ioctl(kvm_state, KVM_SF_IDENT_FLUSH, 0);
+    if (r < 0) {
+        /* Silently keeping a stale cache is the failure this call exists to
+         * prevent: a recycled pgd would attribute a new process's frames to the
+         * dead one, and nothing downstream could tell. */
+        error_report("sf-stacks: KVM_SF_IDENT_FLUSH failed: %s — rebuild and hot-swap "
+                     "the kvm modules (vendor/linux/sf-kvm-npt-dbit/build-and-load.sh)",
                      strerror(-r));
         exit(1);
     }
@@ -157,10 +203,8 @@ bool sf_stacks_flush(void)
                          "this profile are not trustworthy.",
                          (uint64_t)h.ftab_seam_bad[0], (uint64_t)h.ftab_seam_bad[1]);
         }
-        /* plan 2026-07-26-02: closes the file for an offline self-consistency
-         * check (no live QEMU/ioctl needed to read these). Written here rather
-         * than only at exit: plan 2026-07-29-02 T1 made this function the HMP
-         * `sf_stacks_flush` command precisely so a SIGKILL'd QEMU still gets one. */
+        /* plan 2026-07-26-02: the trailer carries the end-of-run counters so an
+         * offline self-consistency check needs no live QEMU/ioctl to read them. */
         memcpy(tr.magic, SF_STACK_FILE_TRAILER_MAGIC, sizeof(tr.magic));
         tr.end_tsc_wall = h.now_tsc_wall;
         tr.end_cyc_guest = h.now_cyc_guest;
@@ -169,6 +213,24 @@ bool sf_stacks_flush(void)
         if (write(g_fd, &tr, sizeof(tr)) != sizeof(tr)) {
             error_report("sf-stacks: trailer write failed: %s", strerror(errno));
         }
+    }
+    /* plan 2026-07-29-02 T5: the identity section, after the trailer. Written
+     * whenever identity was armed — including with zero entries, because "the
+     * section is absent" and "no process was ever resolved" are different
+     * failures and the reader must be able to tell them apart. */
+    if (g_ident_mode != KVM_SF_IDENT_OFF) {
+        SfStackFileIdentHdr ih = { 0 };
+        size_t n = g_ident_count * sizeof(g_ident[0]);
+
+        memcpy(ih.magic, SF_STACK_FILE_IDENT_MAGIC, sizeof(ih.magic));
+        ih.count = g_ident_count;
+        ih.entry_bytes = sizeof(g_ident[0]);
+        if (write(g_fd, &ih, sizeof(ih)) != sizeof(ih) ||
+            (n && write(g_fd, g_ident, n) != (ssize_t)n)) {
+            error_report("sf-stacks: identity section write failed: %s", strerror(errno));
+        }
+        fprintf(stderr, "sf-stacks: %u process identities (%" PRIu64 " samples "
+                "unresolved)\n", g_ident_count, g_ident_miss);
     }
     fprintf(stderr, "sf-stacks: wrote %" PRIu64 " samples (%" PRIu64 " dump-window "
             "markers)\n", g_written, g_markers);
@@ -189,6 +251,7 @@ void sf_stacks_init(void)
     const char *hz_s = getenv("SF_STACK_HZ");
     const char *out = getenv("SF_STACK_OUT");
     const char *ftab_path;
+    const char *koff_path;
     struct kvm_sf_stack_arm arm = { 0 };
     struct kvm_sf_stack_harvest h0;
     SfStackFileHdr hdr = { 0 };   /* pad must go out as 0 */
@@ -218,6 +281,71 @@ void sf_stacks_init(void)
 
     arm.hz = hz;
     arm.max_frames = (uint32_t)strtoul(getenv("SF_STACK_FRAMES") ?: "0", NULL, 10);
+    /* plan 2026-07-29-02 T5: process identity. Needs this guest kernel's struct
+     * offsets ($(KDIR)/vmlinux.sfkoff, build.mk `koff`), so an unset
+     * SF_KERNEL_OFFSETS means identity off — same shape as SF_FRAME_TABLE: the
+     * profile is still valid, user frames just carry no process. A path that IS
+     * set but unusable is a hard error. SF_STACK_IDENT picks the mode
+     * (exact|cached, default exact); costs are in plan 07-29-02 T5. */
+    koff_path = getenv("SF_KERNEL_OFFSETS");
+    if (koff_path && *koff_path) {
+        const char *mode = getenv("SF_STACK_IDENT") ?: "exact";
+        g_autofree char *blob = NULL;
+        GError *err = NULL;
+        char *line;
+
+        if (!strcmp(mode, "exact")) {
+            arm.ident_mode = KVM_SF_IDENT_EXACT;
+        } else if (!strcmp(mode, "cached")) {
+            arm.ident_mode = KVM_SF_IDENT_CACHED;
+        } else {
+            error_report("sf-stacks: SF_STACK_IDENT=\"%s\" — want exact|cached", mode);
+            exit(1);
+        }
+        if (!g_file_get_contents(koff_path, &blob, NULL, &err)) {
+            error_report("sf-stacks: SF_KERNEL_OFFSETS=%s: %s", koff_path, err->message);
+            exit(1);
+        }
+        /* The generator stamps its format as the first line. Checking it is the
+         * only defense against key-name drift the offset checks below can't
+         * see: `current_task` missing reads the same as a legitimate offset 0. */
+        if (!g_str_has_prefix(blob, "# sf-koffsets 1\n")) {
+            error_report("sf-stacks: %s does not start with \"# sf-koffsets 1\" — "
+                         "regenerate it (tools/sf/analysis/gen_kernel_offsets.py, "
+                         "build.mk `koff`)", koff_path);
+            exit(1);
+        }
+        for (line = strtok(blob, "\n"); line; line = strtok(NULL, "\n")) {
+            unsigned long v;
+            char key[64];
+
+            if (sscanf(line, "%63s %lu", key, &v) != 2 || key[0] == '#') {
+                continue;
+            }
+            if (!strcmp(key, "pcpu_hot_percpu")) {
+                arm.koff_pcpu_hot = (uint32_t)v;
+            } else if (!strcmp(key, "current_task")) {
+                arm.koff_current_task = (uint32_t)v;
+            } else if (!strcmp(key, "task_group_leader")) {
+                arm.koff_group_leader = (uint32_t)v;
+            } else if (!strcmp(key, "task_comm")) {
+                arm.koff_task_comm = (uint32_t)v;
+            } else if (!strcmp(key, "task_comm_len")) {
+                arm.koff_comm_len = (uint32_t)v;
+            }
+        }
+        /* pcpu_hot at 0 would be as wrong as a missing key (it is a real per-cpu
+         * offset), current_task at 0 is legitimately its first member. */
+        if (!arm.koff_pcpu_hot || !arm.koff_group_leader || !arm.koff_task_comm ||
+            !arm.koff_comm_len) {
+            error_report("sf-stacks: %s is missing offsets (regenerate with "
+                         "tools/sf/analysis/gen_kernel_offsets.py)", koff_path);
+            exit(1);
+        }
+        g_ident_mode = arm.ident_mode;
+        fprintf(stderr, "sf-stacks: process identity %s (offsets from %s)\n",
+                mode, koff_path);
+    }
     arm.ring_cap = (uint32_t)strtoul(getenv("SF_STACK_RING") ?: "0", NULL, 10);
     g_period_ms = (int64_t)strtoll(getenv("SF_STACK_FLUSH_MS") ?: "100", NULL, 10);
     if (g_period_ms <= 0) {

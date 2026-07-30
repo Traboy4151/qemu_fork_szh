@@ -192,20 +192,6 @@ void hmp_sf_exit(Monitor *mon, const QDict *qdict)
     sf_exit_now(arg && *arg ? (int)g_ascii_strtoll(arg, NULL, 0) : 0);
 }
 
-/* plan 2026-07-29-02 T1. `Drop for Worker` SIGKILLs QEMU (a vCPU parked at the
- * 0x520 boundary sits in cond_wait and never sees SIGTERM), so the builder —
- * the instance that contributes ~92% of the kernel samples — never ran its exit
- * notifier: no final ring drain, no SFSTKEND trailer, and no frame-table
- * counters, seam_bad included. That alarm was therefore never armed on the very
- * samples it exists to guard. The controller now sends this first. HMP runs in
- * the main loop, the same context as the drain timer, and needs nothing from the
- * guest — parked vCPU or not. */
-void hmp_sf_stacks_flush(Monitor *mon, const QDict *qdict)
-{
-    monitor_printf(mon, "%s\n", sf_stacks_flush() ? "sf: stacks flushed"
-                                                  : "sf: stacks sampler not armed");
-}
-
 /* R3 spike (plan 2026-07-06-07 §3): research-only — verify EPT rebuild after a
  * MAP_PRIVATE|MAP_FIXED remap of a guest RAM page. Run under KVM with a guest
  * that writes @gpa (e.g. `sf_r3_spike 0x300000` with the dirty.elf workload).
