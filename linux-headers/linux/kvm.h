@@ -1635,6 +1635,11 @@ struct kvm_sf_frame_table {
 #define KVM_SF_FRAME_TABLE           _IOW(KVMIO, 0xf0, struct kvm_sf_frame_table)
 #define KVM_SF_STACK_ARM             _IOW(KVMIO, 0xee, struct kvm_sf_stack_arm)
 #define KVM_SF_STACK_HARVEST         _IOWR(KVMIO, 0xef, struct kvm_sf_stack_harvest)
+/* sf dump-window (plan 2026-07-29-01 T3): while a dump detour runs, sample without
+ * walking — the tick lands as an nframes=0 empty marker. Arg __u32: 1 = open,
+ * 0 = closed. Distinct from hz=0 on purpose: disarm+re-arm would reset the sampler's
+ * time origin (seq / cyc_guest / arm_tsc_wall) mid-file. */
+#define KVM_SF_STACK_DUMP_WINDOW     _IOW(KVMIO, 0xf1, __u32)
 
 /* Available with KVM_CAP_HYPERV_CPUID (vcpu) / KVM_CAP_SYS_HYPERV_CPUID (system) */
 #define KVM_GET_SUPPORTED_HV_CPUID _IOWR(KVMIO, 0xc1, struct kvm_cpuid2)

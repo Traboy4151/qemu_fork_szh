@@ -7,7 +7,8 @@
  * zero-copy (live sharing via /proc/<qemu-pid>/fd; crossing time via the persist
  * store, see sf_shm_path). Three packed segments: a framework-owned HEADER
  * (this file's schema, written only by QEMU), a framework control segment
- * (reserved, undefined until DUMP_ACK), and a scenario segment (opaque here).
+ * (control word + the framework's own data — see SF_SHM_CTL_* below and
+ * sf/dump.h), and a scenario segment (opaque here).
  * The guest reads the region via /dev/mem at the fixed GPA (memmap= reserved).
  *
  * Exactly one region: the exclusion "table" is this one range. KVM's arena
@@ -69,12 +70,32 @@
  * sf_shm_register enforces that): [HEADER | framework control | scenario].
  * HEADER and the control segment are fixed-size, so the scenario segment starts
  * at a constant too; the sizes still travel through HEADER so a consumer that
- * reads them keeps working if these change. The control segment is reserved
- * here and left undefined — its first consumer is DUMP_ACK (plan 07-29-01 T3).
+ * reads them keeps working if these change.
  * Scenario code owns [SCN_OFF, SCN_OFF+scn_len) and nothing else. */
 #define SF_SHM_HEADER_LEN     64u
-#define SF_SHM_CTL_LEN        512u
+
+/* The framework control segment holds a control word plus the framework's OWN
+ * data — its first content is the maps dump (sf/dump.c). 16K comes from measuring
+ * the filtered payload, not from a guess (2026-07-30, plan 07-29-01 T3): the
+ * heaviest current topology is tidb3 at 5342 B over 8 processes (pd + 3 tikv +
+ * 2 tidb + busybox + driver, ~840 B per process worst case); crdb3 is 3266 B / 5.
+ * 16K ⇒ ~3.1x the heaviest measurement, i.e. room for ~19 more processes — and the
+ * cost of the headroom is nil: these pages are no_restore (out of dirty tracking),
+ * so it is RAM only, 28672 B of region total = 11% of the constant memmap= window.
+ * Too small is NOT a silent truncation (the guest fail-stops, see sf/dump.h), but a
+ * fail-stop still costs a whole run, which is what the headroom buys off. */
+#define SF_SHM_CTL_LEN        16384u
 #define SF_SHM_SCN_OFF        (SF_SHM_HEADER_LEN + SF_SHM_CTL_LEN)
+
+/* Inside the control segment (mirror of sfabi::shm's CTL_*, relative to CTL_OFF).
+ * The control word is framework -> guest and consume-and-clear; payload len is
+ * guest -> framework. Layout is framework-internal: both ends are framework code,
+ * the scenario API cannot reach this segment at all. */
+#define SF_SHM_CTL_REQ_OFF     0u    /* u32 control word (0 = nothing to do) */
+#define SF_SHM_CTL_PAYLEN_OFF  4u    /* u32 payload bytes the guest wrote */
+#define SF_SHM_CTL_DATA_OFF    8u    /* payload start */
+#define SF_SHM_CTL_DATA_MAX    (SF_SHM_CTL_LEN - SF_SHM_CTL_DATA_OFF)
+#define SF_SHM_CTL_REQ_MAPS    1u    /* "dump the filtered /proc/<pid>/maps here" */
 
 /* Scenario-segment size knob (pages), env SF_SHM_SCN_PAGES. Default 2 ⇒ a
  * 3-page region. Only the SETUP run reads it: a cold-started worker takes the
@@ -84,6 +105,14 @@
 /* Full setup on the setup/builder run (machine_done, !cold_start_on_boot):
  * register + memfd remap + stamp HEADER. Persisted into the base snapshot. */
 void sf_shm_setup(void);
+
+/* Host pointer to the framework control segment ([SF_SHM_CTL_*] above), or NULL if
+ * no region is registered. This is the GUEST's view of those bytes (the mapping the
+ * guest writes through /dev/mem at the fixed GPA), deliberately not a memfd read:
+ * under the SF_SHM_NO_REMAP tooth the guest page is NOT backed by the memfd, and
+ * what the framework wants here is exactly what the guest wrote. In every normal run
+ * the two are the same pages (MAP_FIXED), so this is the zero-copy read either way. */
+uint8_t *sf_shm_ctl(void);
 
 /* HEADER-only backfill after cold-start (worker): the region is already
  * re-established by sf_cold_rebuild_shm; stamp this worker's scale. */

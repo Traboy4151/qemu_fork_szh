@@ -43,6 +43,7 @@
 #include "sf/shm.h"            /* sf_shm_setup / sf_shm_stamp_header */
 #include "sf/track/tracker.h"  /* sf_track_validate: gate the mode at startup */
 #include "sf/perf/stacks.h"    /* sf_stacks_init: guest stack sampler sink */
+#include "sf/dump.h"           /* sf_dump_init / sf_dump_offer_hint: the dump detour */
 
 /* sf_cp reply readback for the standalone (TCG) path: snapshot/restore/cold-start
  * all return the node id now (baked into %rax before capture), so g_sf_cp_reply
@@ -125,6 +126,14 @@ bool sf_cp_execute_and_reply(uint32_t val)
          * also baked into %rax before the capture). The driver learns the id it
          * must later restore to. */
         g_sf_cp_reply = sf_active ? sf_active->id : 0;
+        /* dump hint rides on THIS command's ebx (id) — no new outl site. Honored only
+         * when dumping is armed, and the guest cannot tell either way (dump ends in a
+         * restore back to the node just taken). Only the paths where the GUEST executes
+         * the snapshot reach here (standalone + gate=ALLOW); at a host-driven boundary
+         * the host asks with `D` instead. */
+        if (id == SF_CP_ARG_DUMP_HINT) {
+            sf_dump_offer_hint(g_sf_cp_reply);
+        }
         break;
     case SF_CP_RESTORE: {
         /* Restore rolls the vcpu (incl. RIP) back to the snapshot outl site. The
@@ -264,6 +273,10 @@ static void sf_cp_machine_done(Notifier *n, void *unused)
 
     /* Guest stack sampler (plan 2026-07-25-01): off unless SF_STACK_HZ is set. */
     sf_stacks_init();
+
+    /* The dump detour's framework port (plan 07-29-01 T3). After sf_stacks_init: a
+     * dump-window has to be able to reach an already-armed sampler. */
+    sf_dump_init();
 
     /* sf-shm region: on the setup/builder run (no boot cold-start) establish the
      * predefined no_restore region host-side (register + memfd remap + stamp

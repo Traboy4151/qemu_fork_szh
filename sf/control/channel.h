@@ -33,6 +33,13 @@ typedef enum {
      * dispatch (by enum name) follows automatically. */
     SF_CTL_PROMOTE  = 'p',   /* promote [arg=id/active] to private_dir; stay parked */
     SF_CTL_PERSIST  = 'P',   /* persist tree to configured private_dir; stay parked */
+    /* Dump detour (sf/dump.h): drive the framework's get-one-thing-from-the-guest
+     * round trip from THIS parked snapshot node. Only valid at SF_CS_PARKED_SNAPSHOT
+     * — that state is what "the guest is stopped at a node we can restore it back to"
+     * means. Net effect for the host is a continue (the guest dumps, the host restores
+     * it back here, it runs on to the next boundary), so like `r` the reply is the
+     * NEXT boundary's 'c', not an immediate ack. */
+    SF_CTL_DUMP     = 'D',
     SF_CTL_BAD      = 0,     /* unknown op */
 } SfCtlCmdKind;
 
@@ -73,6 +80,7 @@ typedef enum {
     SF_ERR_PROMOTE_FAILED,
     SF_ERR_BAD_COMMAND,
     SF_ERR_BAD_FRAME,
+    SF_ERR_DUMP_NOT_ARMED,   /* `D` without SF_MAPS_DUMP: nowhere to put the payload */
 } SfCtlErr;
 
 /* Look for the control chardev (id "sfctl") and attach handlers. Called once at

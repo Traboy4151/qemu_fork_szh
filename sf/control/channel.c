@@ -55,6 +55,7 @@ static void sf_ctl_decode(const uint8_t *frame, SfCtlCmd *c)
     case SF_CTL_RESTORE:
     case SF_CTL_PERSIST:
     case SF_CTL_PROMOTE:
+    case SF_CTL_DUMP:
         c->kind = (SfCtlCmdKind)frame[0];
         if (arg != SF_CTL_NO_ID) {
             c->has_id = true;

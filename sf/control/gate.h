@@ -31,7 +31,12 @@
 typedef enum {
     SF_CS_RUNNING,            /* resume in flight, timer armed; no host cmd accepted */
     SF_CS_PARKED_CHECKPOINT,   /* vcpu at boundary cond_wait; snapshot OK; owed reply 'c' */
-    SF_CS_PARKED_SNAPSHOT,     /* vcpu at boundary after ALLOW self-snapshot; snapshot OK; owed 's <id>' */
+    SF_CS_PARKED_SNAPSHOT,     /* vcpu at boundary after a HOST snapshot (`s`/`S`); snapshot OK;
+                                * owed 's <id>'. It means "the guest is stopped at a node the host
+                                * can restore back to" — which is why it is the only state the dump
+                                * detour is driven from (arch/control-channel.md「dump 绕行」). An
+                                * ALLOW self-snapshot never reaches it: that path replies and
+                                * resumes without parking. */
     SF_CS_PARKED_CRASH,        /* vcpu at boundary after STRICT panic; snapshot rejected; owed 'x' */
     SF_CS_PARKED_EXIT,         /* vcpu at boundary after guest EXIT; snapshot OK, continue rejected; owed 'q <code>' */
     SF_CS_STOPPED_TIMEOUT,     /* timer fired -> vm_stop; main-loop dispatch; snapshot rejected; owed 't' */
@@ -65,6 +70,14 @@ void sf_gate_recv(SfCtlCmd *out);
  * condvar handoff to the vcpu; STOPPED_TIMEOUT -> main-loop dispatch; RUNNING ->
  * drop (protocol violation). */
 void sf_gate_route(const SfCtlCmd *cmd);
+
+/* The boundary's resume exit (one of the two framework funnels in gate.c; the park
+ * exit stays private — nothing outside parks a boundary). State -> RUNNING, drop the
+ * owed reply, re-arm the resume timeout. Exported for sf/dump.c: after the dump
+ * detour restores back to its node the guest is about to run again, and that must
+ * go through the same exit as every other resume (fresh deadline included) instead
+ * of a hand-copy of the three lines. Callers must NOT hold sf_gate_mtx. */
+void sf_gate_resume_boundary(void);
 
 /* ---- vcpu-thread boundary (called from sf/checkpoint.c) ---- */
 

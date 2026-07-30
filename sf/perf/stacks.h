@@ -83,4 +83,24 @@ void sf_stacks_init(void);
  * closes its file. Idempotent, so the two paths never need to coordinate. */
 bool sf_stacks_flush(void);
 
+/* Open/close the walk-suppression window for a dump detour (sf/dump.c owns the flag;
+ * this is the sampler's side of it). Inside the window a tick still takes a sample —
+ * seq, tsc_wall, cyc_guest, cr3, rip — but does NOT walk the stack: it records an
+ * nframes=0 empty marker.
+ *
+ * Why not walk: that guest work belongs to no measured run (the closing restore
+ * throws the whole detour away). Why still record: dropping the ticks instead would
+ * break Σattributed_guest_time == Σend_cyc_guest (a ~120 ms detour inside a 5 s
+ * window is 2.4%, well past the ±0.1% smoke judge), so one change would force a
+ * second one on the threshold or the denominator.
+ *
+ * Why a flag and not hz=0: re-arming resets sf_cyc_guest / sf_stack_seq /
+ * sf_stack_arm_tsc_wall, i.e. a second time origin inside one file, which breaks seq
+ * continuity and that same self-consistency judge at once.
+ *
+ * No-op when the sampler was never armed. The ioctl is REQUIRED to exist when it was:
+ * a stale kvm module means the window silently would not suppress anything, so this
+ * fails loud instead (sf_stacks_init probes it once at arm time). */
+void sf_stacks_dump_window(bool open);
+
 #endif /* SF_PERF_STACKS_H */

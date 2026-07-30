@@ -2,6 +2,7 @@ system_ss.add(files(
   'sf.c',
   'checkpoint.c',
   'shm.c',
+  'dump.c',
   'perf/hwcounters.c',
   'perf/stacks.c',
   'control/channel.c',

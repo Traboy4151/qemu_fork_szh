@@ -43,6 +43,14 @@ bool sf_shm_get(uint64_t *host_start, uint64_t *size)
     return true;
 }
 
+uint8_t *sf_shm_ctl(void)
+{
+    if (!sf_shm_len) {
+        return NULL;
+    }
+    return (uint8_t *)(uintptr_t)sf_shm_host + SF_SHM_HEADER_LEN;
+}
+
 void sf_shm_clear(void)
 {
     if (g_shm_fd >= 0) {

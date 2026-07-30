@@ -23,9 +23,14 @@
  * RESTORE's longjmp target, and EXIT neither returns nor touches the tree. */
 #define SF_CP_EXIT       3
 
+/* SNAPSHOT's ebx: the dump hint — "this boundary is a good place to dump" (the
+ * framework's dump detour, sf/dump.h). Ignored unless dumping is armed, and honoring
+ * it is invisible to the guest, so a guest must never depend on the dump happening. */
+#define SF_CP_ARG_DUMP_HINT 1u
+
 /* The guest's second sf_cp argument: %ebx — the composite node id for RESTORE,
- * the exit code for EXIT. 0 under TCG (no register readback). Call on the vcpu
- * thread inside the exit handler (current_cpu). */
+ * the exit code for EXIT, the dump hint for SNAPSHOT. 0 under TCG (no register
+ * readback). Call on the vcpu thread inside the exit handler (current_cpu). */
 uint32_t sf_cp_guest_arg(void);
 
 /* Reply the guest reads back (in %rax on KVM, inl readback on TCG): the active

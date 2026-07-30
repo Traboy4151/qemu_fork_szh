@@ -12,6 +12,12 @@
 #define SF_STACK_BATCH 4096    /* samples drained per ioctl (~2.4 MB at 600 B/record) */
 
 static int        g_fd = -1;
+/* dump-window empty markers seen on the way out to the file (nframes == 0 — the
+ * sampler ticked but deliberately did not walk, see sf_stacks_dump_window). Counted
+ * here rather than in KVM so the harvest ABI stays put; reported at flush because
+ * "the window was open and nothing got suppressed" and "the window never closed" are
+ * both silent failures otherwise. */
+static uint64_t   g_markers;
 static QEMUTimer *g_timer;
 static int64_t    g_period_ms;
 static void      *g_batch;
@@ -33,6 +39,11 @@ static void sf_stacks_drain(void)
         }
         if (!h.count) {
             return;
+        }
+        for (uint32_t i = 0; i < h.count; i++) {
+            const struct kvm_sf_stack_sample *rec =
+                (const struct kvm_sf_stack_sample *)g_batch + i;
+            g_markers += rec->nframes == 0;
         }
         want = (ssize_t)((size_t)h.count * sizeof(struct kvm_sf_stack_sample));
         if (write(g_fd, g_batch, want) != want) {
@@ -63,6 +74,25 @@ static void sf_stacks_tick(void *unused)
     }
     sf_stacks_drain();
     timer_mod(g_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + g_period_ms);
+}
+
+void sf_stacks_dump_window(bool open)
+{
+    __u32 on = open ? 1 : 0;
+    int r;
+
+    if (g_fd < 0) {
+        return;   /* sampler never armed: nothing to suppress */
+    }
+    r = kvm_vm_ioctl(kvm_state, KVM_SF_STACK_DUMP_WINDOW, &on);
+    if (r < 0) {
+        error_report("sf-stacks: KVM_SF_STACK_DUMP_WINDOW failed: %s — rebuild and "
+                     "hot-swap the kvm modules (vendor/linux/sf-kvm-npt-dbit/"
+                     "build-and-load.sh); a dump detour would otherwise walk the "
+                     "stack and attribute its frames to the measured run",
+                     strerror(-r));
+        exit(1);
+    }
 }
 
 bool sf_stacks_flush(void)
@@ -140,7 +170,8 @@ bool sf_stacks_flush(void)
             error_report("sf-stacks: trailer write failed: %s", strerror(errno));
         }
     }
-    fprintf(stderr, "sf-stacks: wrote %" PRIu64 " samples\n", g_written);
+    fprintf(stderr, "sf-stacks: wrote %" PRIu64 " samples (%" PRIu64 " dump-window "
+            "markers)\n", g_written, g_markers);
     close(g_fd);
     g_fd = -1;
     return true;
@@ -261,6 +292,12 @@ void sf_stacks_init(void)
         error_report("sf-stacks: header write failed: %s", strerror(errno));
         exit(1);
     }
+
+    /* Probe the dump-window ioctl once, here, rather than discovering at the first
+     * dump that this kvm module does not have it: a missing suppression is silent
+     * (the detour's frames land in the profile as if they were measured work), and
+     * the run it would spoil is minutes in by then. */
+    sf_stacks_dump_window(false);
 
     qemu_add_exit_notifier(&sf_stacks_exit_notifier);
     g_timer = timer_new_ms(QEMU_CLOCK_REALTIME, sf_stacks_tick, NULL);

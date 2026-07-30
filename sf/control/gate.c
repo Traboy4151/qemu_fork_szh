@@ -29,6 +29,7 @@
 #include "sf/control/channel.h"   /* sf_control_reply */
 #include "sf/control/config.h"    /* sf_config: default gate/timeout */
 #include "sf/control/gate.h"
+#include "sf/dump.h"              /* sf_dump_armed / sf_dump_request: verb `D` */
 
 /* ---- sync + state (all under sf_gate_mtx) ---- */
 static QemuMutex sf_gate_mtx;
@@ -78,17 +79,6 @@ static void sf_gate_owe_locked(uint8_t status, uint32_t payload)
     sf_gate_pending = true;
 }
 
-/* Park the vcpu at @state with @status/@payload owed (the flush is the caller's
- * job). Takes the mutex itself — callers are BQL-holding side-effect paths that
- * must not nest sf_gate_mtx under the BQL for longer than the state write. */
-static void sf_gate_park(SfCtlState state, uint8_t status, uint32_t payload)
-{
-    qemu_mutex_lock(&sf_gate_mtx);
-    sf_gate_state = state;
-    sf_gate_owe_locked(status, payload);
-    qemu_mutex_unlock(&sf_gate_mtx);
-}
-
 /* Send the owed reply if connected; callable from vcpu (boundary) or main loop
  * (on_connect). Reads state under the lock, writes the chardev outside it. */
 static void sf_gate_flush(void)
@@ -110,13 +100,42 @@ static void sf_gate_flush(void)
     }
 }
 
-/* Transition to RUNNING (a resume is starting) + arm the timer. Caller holds
- * the lock. No owed reply (the next stop reports the resume's outcome). */
-static void sf_gate_begin_resume_locked(void)
+/* ---- the boundary's two framework exits (one funnel each) ----
+ *
+ * Every verb leaves a boundary through exactly one of these, so framework work
+ * that must happen "whenever the guest stops here" / "whenever the guest is about
+ * to run again" has ONE place to live instead of being hand-copied into each case
+ * (the dump handoff is the first such user: sf/dump.c drives it at the SNAPSHOT
+ * exits and comes back through the resume exit after its restore).
+ *
+ * ⚠ The two funnels must stay context-agnostic — their callers are NOT symmetric:
+ *   - vcpu callers (boundary enter / the parked command loop) run with the BQL
+ *     released by sf_control_boundary, and the guest was never stopped at the
+ *     QEMU level;
+ *   - the main-loop caller (sf_gate_stopped_resume, after a timeout vm_stop) may
+ *     or may not hold the BQL (its own take_bql = !bql_locked() handles that) and
+ *     has already run vm_start().
+ * ⚠ And no call-accumulating function-local statics in here: this code is shared
+ *   by the returns_twice outl path, and a RESTORE longjmps straight through it.
+ */
+static void sf_gate_park_boundary(SfCtlState state, uint8_t status, uint32_t payload)
 {
+    /* Takes the mutex itself: callers are BQL-holding side-effect paths that must not
+     * nest sf_gate_mtx under the BQL for longer than the state write. */
+    qemu_mutex_lock(&sf_gate_mtx);
+    sf_gate_state = state;
+    sf_gate_owe_locked(status, payload);
+    qemu_mutex_unlock(&sf_gate_mtx);
+    sf_gate_flush();   /* emit this boundary's response ('c'/'s <id>'/'x'/'q <code>') */
+}
+
+void sf_gate_resume_boundary(void)
+{
+    qemu_mutex_lock(&sf_gate_mtx);
     sf_gate_state = SF_CS_RUNNING;
-    sf_gate_pending = false;
-    sf_gate_arm_locked();
+    sf_gate_pending = false;   /* no owed reply: the next stop reports this resume's outcome */
+    sf_gate_arm_locked();      /* a host-set deadline applies to the coming flight too */
+    qemu_mutex_unlock(&sf_gate_mtx);
 }
 
 /* ---- restore-failure policy (shared by every restore-failure site) ---- */
@@ -216,16 +235,14 @@ bool sf_gate_boundary_enter(uint64_t val)
          * fires during the next spin. */
         if (val == SF_CP_SNAPSHOT || val == SF_CP_RESTORE || val == SF_CP_EXIT) {
             if (sf_cp_execute_and_reply(val)) {   /* EXIT never returns */
-                qemu_mutex_lock(&sf_gate_mtx);
-                sf_gate_begin_resume_locked();
-                qemu_mutex_unlock(&sf_gate_mtx);
+                sf_gate_resume_boundary();
                 resume = true;
             }
             /* else: a notify-policy restore failure already replied 'e' and left
              * the vcpu parked (resume stays false → command loop). */
         } else {
             /* stop (0) or any unrecognized value: park as a checkpoint */
-            sf_gate_park(SF_CS_PARKED_CHECKPOINT, SF_ST_CHECKPOINT, 0);
+            sf_gate_park_boundary(SF_CS_PARKED_CHECKPOINT, SF_ST_CHECKPOINT, 0);
         }
         break;
 
@@ -233,10 +250,10 @@ bool sf_gate_boundary_enter(uint64_t val)
         if (val == SF_CP_EXIT) {
             /* 'q' + the guest's code: the host learns it wants out and whether
              * this is a clean finish or a fail-stop, and owns what happens next. */
-            sf_gate_park(SF_CS_PARKED_EXIT, SF_ST_EXIT, sf_cp_guest_arg());
+            sf_gate_park_boundary(SF_CS_PARKED_EXIT, SF_ST_EXIT, sf_cp_guest_arg());
         } else {
             /* any other guest cmd yields -> 'c', host decides */
-            sf_gate_park(SF_CS_PARKED_CHECKPOINT, SF_ST_CHECKPOINT, 0);
+            sf_gate_park_boundary(SF_CS_PARKED_CHECKPOINT, SF_ST_CHECKPOINT, 0);
         }
         break;
 
@@ -246,19 +263,19 @@ bool sf_gate_boundary_enter(uint64_t val)
              * guest changing the state tree behind the host's back, and EXIT
              * changes nothing. Judging it 'x' would only cost STRICT the ability
              * to finish cleanly (T3b S5). */
-            sf_gate_park(SF_CS_PARKED_EXIT, SF_ST_EXIT, sf_cp_guest_arg());
+            sf_gate_park_boundary(SF_CS_PARKED_EXIT, SF_ST_EXIT, sf_cp_guest_arg());
         } else if (val == SF_CP_SNAPSHOT || val == SF_CP_RESTORE) {
             /* non-stop intent -> panic -> 'x' (snapshot now rejected) */
-            sf_gate_park(SF_CS_PARKED_CRASH, SF_ST_CRASH, 0);
+            sf_gate_park_boundary(SF_CS_PARKED_CRASH, SF_ST_CRASH, 0);
         } else {
-            sf_gate_park(SF_CS_PARKED_CHECKPOINT, SF_ST_CHECKPOINT, 0);
+            sf_gate_park_boundary(SF_CS_PARKED_CHECKPOINT, SF_ST_CHECKPOINT, 0);
         }
         break;
     }
 
-    if (!resume) {
-        sf_gate_flush();   /* emit the boundary's initial response ('c'/'s <id>'/'x'/'e ...') */
-    }
+    /* No trailing flush: every parking branch above went through the park exit,
+     * which emits the response; the one non-parking, non-resuming path (a
+     * notify-policy restore failure) already replied 'e' itself. */
     return resume;
 }
 
@@ -341,9 +358,7 @@ bool sf_gate_boundary_cmd(const SfCtlCmd *cmd)
             sf_control_reply(SF_ST_ERROR, SF_ERR_INVALID_STATE);
             return false;   /* stay parked; host must snapshot/restore first */
         }
-        qemu_mutex_lock(&sf_gate_mtx);
-        sf_gate_begin_resume_locked();
-        qemu_mutex_unlock(&sf_gate_mtx);
+        sf_gate_resume_boundary();
         return true;
 
     case SF_CTL_SNAPSHOT: {
@@ -357,9 +372,8 @@ bool sf_gate_boundary_cmd(const SfCtlCmd *cmd)
         bql_lock();
         sf_checkpoint_snapshot();
         bql_unlock();
-        sf_gate_park(SF_CS_PARKED_SNAPSHOT, SF_ST_SNAPSHOT,
-                     sf_active ? sf_active->id : 0);
-        sf_gate_flush();
+        sf_gate_park_boundary(SF_CS_PARKED_SNAPSHOT, SF_ST_SNAPSHOT,
+                              sf_active ? sf_active->id : 0);
         return false;
     }
 
@@ -405,9 +419,8 @@ bool sf_gate_boundary_cmd(const SfCtlCmd *cmd)
             sf_control_reply(SF_ST_ERROR, SF_ERR_PERSIST_FAILED);
             return false;
         }
-        sf_gate_park(SF_CS_PARKED_SNAPSHOT, SF_ST_SNAPSHOT,
-                     sf_active ? sf_active->id : 0);
-        sf_gate_flush();
+        sf_gate_park_boundary(SF_CS_PARKED_SNAPSHOT, SF_ST_SNAPSHOT,
+                              sf_active ? sf_active->id : 0);
         return false;
     }
 
@@ -426,9 +439,33 @@ bool sf_gate_boundary_cmd(const SfCtlCmd *cmd)
             error_free(err);
             return sf_restore_fail(id, "restore engine error");
         }
+        sf_gate_resume_boundary();
+        return true;
+    }
+
+    case SF_CTL_DUMP: {
+        /* The dump detour, host-driven (sf/dump.h). Accepted ONLY at
+         * PARKED_SNAPSHOT: everywhere else there is no node to come back to, so the
+         * dump's guest work would stay in the measured run — fail loud rather than
+         * quietly dump into the run. PARKED_EXIT/CHECKPOINT are snapshot-able but are
+         * not AT a node; the just-restored position is a known blind spot (that path
+         * resumes without parking, see arch/control-channel.md). */
         qemu_mutex_lock(&sf_gate_mtx);
-        sf_gate_begin_resume_locked();
+        bool at_node = sf_gate_state == SF_CS_PARKED_SNAPSHOT;
         qemu_mutex_unlock(&sf_gate_mtx);
+        if (!at_node || !sf_active) {
+            sf_control_reply(SF_ST_ERROR, SF_ERR_INVALID_STATE);
+            return false;
+        }
+        if (!sf_dump_armed()) {
+            sf_control_reply(SF_ST_ERROR, SF_ERR_DUMP_NOT_ARMED);
+            return false;
+        }
+        sf_dump_request(sf_active->id);
+        /* Resume like a continue: the guest runs the dump, DUMP_ACK lands in
+         * sf/dump.c, which restores back to this node — the reply the host reads is
+         * the next boundary's. */
+        sf_gate_resume_boundary();
         return true;
     }
 
@@ -486,9 +523,7 @@ static bool sf_gate_stopped_resume(const SfCtlCmd *cmd)
         /* SF_CTL_CONTINUE: just resume. */
         vm_start();
     }
-    qemu_mutex_lock(&sf_gate_mtx);
-    sf_gate_begin_resume_locked();
-    qemu_mutex_unlock(&sf_gate_mtx);
+    sf_gate_resume_boundary();
     return true;
 }
 
@@ -501,7 +536,17 @@ void sf_gate_stopped_cmd(const SfCtlCmd *cmd)
         break;
 
     case SF_CTL_SNAPSHOT:
+    case SF_CTL_SNAPSHOT_PERSIST:
         /* timeout stop is not a persistable boundary (plan §4) */
+        sf_control_reply(SF_ST_ERROR, SF_ERR_INVALID_STATE);
+        break;
+
+    case SF_CTL_DUMP:
+        /* Same reason, one step further: a mid-flight timeout stop is not at a node,
+         * so there is nothing to restore the guest back to after the dump. `S` joins
+         * the case above for the same reason it always should have: it is a known verb
+         * in the wrong state, and answering 'bad-command' points the reader at the
+         * wire format instead of at the state machine. */
         sf_control_reply(SF_ST_ERROR, SF_ERR_INVALID_STATE);
         break;
 
