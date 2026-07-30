@@ -9,40 +9,13 @@
 #include "system/system.h"   /* qemu_add_exit_notifier: final drain */
 #include "sf/perf/stacks.h"
 
-#define SF_STACK_BATCH 4096    /* samples drained per ioctl (~2.4 MB at stride 600) */
+#define SF_STACK_BATCH 4096    /* samples drained per ioctl (~2.4 MB at 600 B/record) */
 
 static int        g_fd = -1;
 static QEMUTimer *g_timer;
 static int64_t    g_period_ms;
 static void      *g_batch;
-static size_t     g_stride;    /* sizeof(sample) + armed stack_bytes */
 static uint64_t   g_written;
-
-/* The kernel ring is fixed-stride (slot i is at i*stride, which is what makes the
- * producer O(1)); the file is not. Only CPL=0 samples carry stack bytes — the rest
- * (the large majority) would each reserve stack_bytes of undefined tail, which at
- * SF_STACK_BYTES=2048 inflated the file ~4.4x. Compact the drained batch in place
- * (the write cursor never overtakes the read cursor) into a run of variable-length
- * records: the fixed part, then exactly nstack bytes. Returns the byte count. */
-static size_t sf_stacks_compact(uint32_t count)
-{
-    const size_t fixed = sizeof(struct kvm_sf_stack_sample);
-    size_t out = 0;
-    uint32_t i;
-
-    if (g_stride == fixed) {          /* nothing reserved — nothing to squeeze out */
-        return (size_t)count * fixed;
-    }
-    for (i = 0; i < count; i++) {
-        const struct kvm_sf_stack_sample *s =
-            (const void *)((char *)g_batch + (size_t)i * g_stride);
-        size_t n = fixed + MIN(s->nstack, g_stride - fixed);
-
-        memmove((char *)g_batch + out, s, n);
-        out += n;
-    }
-    return out;
-}
 
 static void sf_stacks_drain(void)
 {
@@ -61,7 +34,7 @@ static void sf_stacks_drain(void)
         if (!h.count) {
             return;
         }
-        want = (ssize_t)sf_stacks_compact(h.count);
+        want = (ssize_t)((size_t)h.count * sizeof(struct kvm_sf_stack_sample));
         if (write(g_fd, g_batch, want) != want) {
             /* Losing samples silently would make a thin stack look like a real
              * measurement. Stop the sampler for real — the kernel side too:
@@ -185,9 +158,9 @@ void sf_stacks_init(void)
     const char *hz_s = getenv("SF_STACK_HZ");
     const char *out = getenv("SF_STACK_OUT");
     const char *ftab_path;
-    struct kvm_sf_stack_arm arm;
+    struct kvm_sf_stack_arm arm = { 0 };
     struct kvm_sf_stack_harvest h0;
-    SfStackFileHdr hdr;
+    SfStackFileHdr hdr = { 0 };   /* pad must go out as 0 */
     g_autofree char *path = NULL;
     uint32_t hz;
     char *end;
@@ -215,8 +188,6 @@ void sf_stacks_init(void)
     arm.hz = hz;
     arm.max_frames = (uint32_t)strtoul(getenv("SF_STACK_FRAMES") ?: "0", NULL, 10);
     arm.ring_cap = (uint32_t)strtoul(getenv("SF_STACK_RING") ?: "0", NULL, 10);
-    arm.stack_bytes = (uint32_t)strtoul(getenv("SF_STACK_BYTES") ?: "0", NULL, 10);
-    g_stride = sizeof(struct kvm_sf_stack_sample) + arm.stack_bytes;
     g_period_ms = (int64_t)strtoll(getenv("SF_STACK_FLUSH_MS") ?: "100", NULL, 10);
     if (g_period_ms <= 0) {
         g_period_ms = 100;
@@ -263,7 +234,7 @@ void sf_stacks_init(void)
 
     /* plan 2026-07-26-02: arm BEFORE the header write (was after) — the header
      * now carries the arm baseline/tsc_khz, which only exist once armed. */
-    g_batch = g_malloc(SF_STACK_BATCH * g_stride);
+    g_batch = g_malloc(SF_STACK_BATCH * sizeof(struct kvm_sf_stack_sample));
     r = kvm_vm_ioctl(kvm_state, KVM_SF_STACK_ARM, &arm);
     if (r < 0) {
         error_report("sf-stacks: KVM_SF_STACK_ARM failed: %s (sf-kvm patch with the "
@@ -286,7 +257,6 @@ void sf_stacks_init(void)
     hdr.max_frames = arm.max_frames ?: KVM_SF_STACK_MAX_FRAMES;
     hdr.arm_tsc_wall = h0.arm_tsc_wall;
     hdr.tsc_khz = h0.tsc_khz;
-    hdr.stack_bytes = arm.stack_bytes;
     if (write(g_fd, &hdr, sizeof(hdr)) != sizeof(hdr)) {
         error_report("sf-stacks: header write failed: %s", strerror(errno));
         exit(1);
@@ -296,7 +266,7 @@ void sf_stacks_init(void)
     g_timer = timer_new_ms(QEMU_CLOCK_REALTIME, sf_stacks_tick, NULL);
     timer_mod(g_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + g_period_ms);
     fprintf(stderr, "sf-stacks: armed hz=%u frames=%u ring=%u flush=%" PRId64 "ms "
-                     "stack_bytes=%u stride=%zu tsc_khz=%u -> %s\n",
+                     "rec_bytes=%u tsc_khz=%u -> %s\n",
             hz, hdr.max_frames, arm.ring_cap ?: 16384, g_period_ms,
-            arm.stack_bytes, g_stride, hdr.tsc_khz, path);
+            hdr.rec_bytes, hdr.tsc_khz, path);
 }

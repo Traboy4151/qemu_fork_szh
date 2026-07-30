@@ -4,7 +4,7 @@
  * The sampling itself lives in the patched KVM (hrtimer kick -> frame-pointer
  * walk at the vCPU exit boundary, KVM_SF_STACK_ARM / _HARVEST). This file is
  * only the host-side sink: arm from the environment, drain the kernel ring on a
- * timer, append fixed-stride records to a file that `sf-symbolize --stacks`
+ * timer, append fixed-size records to a file that `sf-symbolize --stacks`
  * reads. Off unless SF_STACK_HZ is set.
  *
  * Env:
@@ -20,19 +20,10 @@
  *                      pointer chain skips in frameless code and in prologue
  *                      windows. Unset = walk without it; set-but-unreadable, or
  *                      rejected by KVM = hard error, never a silent downgrade.
- *   SF_STACK_BYTES     raw guest kernel-stack bytes captured per CPL=0 sample
- *                      (default 0 = off). Feeds offline ORC unwinding — the
- *                      frame-pointer walk cannot cross into ORC-built kernel
- *                      code. Costs ring memory (cap * stride, fixed stride so the
- *                      producer stays O(1)); on disk only the CPL=0 records pay.
  *
- * File format (SFSTACK5): a 32-byte header, then VARIABLE-LENGTH records — each is
- * a struct kvm_sf_stack_sample (hdr.rec_bytes) followed by exactly its own nstack
- * bytes of raw guest kernel stack (0 for user-mode samples) — then an optional
- * 40-byte trailer. hdr.stack_bytes is the armed SF_STACK_BYTES, i.e. the upper
- * bound on any record's nstack; it is provenance, not a stride. A reader walks
- * records forward and cannot seek to record i without reading i-1 (nobody does).
- * The header carries the KVM_SF_STACK_ARM baseline (arm_tsc_wall) and the
+ * File format (SFSTACK6): a 32-byte header, then a plain array of
+ * struct kvm_sf_stack_sample (hdr.rec_bytes each), then an optional 40-byte
+ * trailer. The header carries the KVM_SF_STACK_ARM baseline (arm_tsc_wall) and the
  * host TSC frequency (tsc_khz) — both needed to turn every record's
  * tsc_wall/cyc_guest into a time-weighted profile, and both otherwise only
  * readable live via KVM_SF_STACK_HARVEST, which an offline analyzer reading
@@ -47,12 +38,14 @@
 #ifndef SF_PERF_STACKS_H
 #define SF_PERF_STACKS_H
 
-/* SFSTACK5 (plan 2026-07-29-02 T2): the record grew n_kframes out of pad[3], so the
- * fixed part is still 600 bytes and an SFSTACK4 file would parse "successfully" with
- * n_kframes read as 0 — i.e. every kernel-head chain silently demoted to a user chain
- * and routed into a guest binary's symbol table. That is exactly the kind of readable
- * wrong answer the magic exists to prevent, so readers reject anything but this. */
-#define SF_STACK_FILE_MAGIC "SFSTACK5"
+/* SFSTACK6 (plan 2026-07-29-02, human 2026-07-30 「栈字节不留」): the raw-kernel-stack
+ * tail is gone, so records are fixed-size again and the header's trailing u32 is pad
+ * instead of the armed byte count. The fixed part is still 600 bytes, so an SFSTACK5
+ * file would parse "successfully" and then read every CPL=0 record's stack tail as the
+ * next record — a readable wrong answer, which is what the magic exists to prevent.
+ * Readers reject anything but this; older archives are not supported (human 2026-07-29
+ * 「旧的东西不要考虑兼容」). */
+#define SF_STACK_FILE_MAGIC "SFSTACK6"
 #define SF_STACK_FILE_TRAILER_MAGIC "SFSTKEND"
 
 typedef struct {
@@ -65,9 +58,7 @@ typedef struct {
     uint32_t tsc_khz;       /* host TSC frequency (KVM_SF_STACK_HARVEST's
                               * tsc_khz) — converts tsc_wall/cyc_guest deltas
                               * to time without a hardcoded constant */
-    uint32_t stack_bytes;   /* the armed SF_STACK_BYTES = upper bound on any
-                              * record's nstack (0 = feature off). Records are
-                              * variable-length: rec_bytes + that record's nstack */
+    uint32_t pad;           /* 0; keeps the header 32 bytes (was stack_bytes) */
 } SfStackFileHdr;
 
 /* Written once after the final drain — see sf_stacks_flush(). Absent only if
