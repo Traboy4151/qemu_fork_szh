@@ -10,7 +10,6 @@
 #include "qobject/qjson.h"
 #include "sf/snap/node.h"
 #include "sf/snap/tripwire.h"
-#include "sf/shm.h"
 #include "sf/snap/persist.h"
 
 #define SF_MANIFEST_VERSION 1
@@ -85,7 +84,7 @@ static uint32_t sf_dev_crc(const SfDevCapture *dev)
 
 /* ---- manifest field builders (single source of truth for the on-disk schema;
  * both sf_snap_persist (full tree) and sf_snap_promote (connected prefix) use
- * these so the node/block/shm layout only ever lives in one place). ---- */
+ * these so the node/block layout only ever lives in one place). ---- */
 
 static void sf_manifest_put_blocks(QDict *man)
 {
@@ -103,7 +102,7 @@ static void sf_manifest_put_blocks(QDict *man)
 /*
  * Node records live in an append-only log (<dir>/nodes.log), one node per line,
  * NOT in manifest.json. manifest.json keeps only the tree-level header
- * (version/page_size/blocks/root_ram_len/shm). The record is the single
+ * (version/page_size/blocks/root_ram_len). The record is the single
  * on-disk contract shared by sf_snap_persist (full-tree sequential write) and
  * sf_snap_promote (one-line append = commit point) — snapshot-tree.md «root file-backed + seal».
  *
@@ -194,10 +193,6 @@ out:
     return ret;
 }
 
-/* NO_RESTORE region → manifest as a block-relative offset (defined below; forward
- * declared so the header writer can call it). */
-static void sf_manifest_put_shm(QDict *man);
-
 /* manifest.json header (NO nodes — those are in nodes.log). Written atomically
  * (tmp+rename via g_file_set_contents). Used by sf_snap_persist and by promote
  * on the root (the first promote of a workdir, which establishes the header).
@@ -220,7 +215,6 @@ static int sf_manifest_write_header(const char *dir, uint64_t root_ram_len,
         qdict_put_int(man, "root_ram_len", (int64_t)root_ram_len);
     }
     sf_manifest_put_blocks(man);
-    sf_manifest_put_shm(man);
 
     json = qobject_to_json_pretty(QOBJECT(man), true);
     mpath = g_build_filename(dir, "manifest.json", NULL);
@@ -228,67 +222,6 @@ static int sf_manifest_write_header(const char *dir, uint64_t root_ram_len,
     g_free(mpath);
     g_string_free(json, TRUE);
     qobject_unref(man);
-    return ret;
-}
-
-/* NO_RESTORE region → manifest as a block-relative offset (block,off,size).
- * The range lives here, the bytes live next door in shm.buf (sf_persist_put_shm)
- * — sf_cold_remap_shm pairs them back up. Host bases differ per process, so a
- * cold-started worker rebuilds the host address from (block,off). §4.2-3: without
- * this record a worker resuming from snapshot X has no excluded region and
- * restore rolls back its task buffer. */
-static void sf_manifest_put_shm(QDict *man)
-{
-    size_t psize = qemu_real_host_page_size();
-    uint64_t host_start, size;
-    SfPageKey key;
-    QDict *e;
-
-    if (!sf_shm_get(&host_start, &size) ||
-        !sf_host_to_key_safe((void *)(uintptr_t)host_start, &key)) {
-        return;
-    }
-    e = qdict_new();
-    qdict_put_int(e, "block", SF_KEY_BLOCK(key));
-    qdict_put_int(e, "off", (int64_t)(SF_KEY_PFN(key) * psize));
-    qdict_put_int(e, "size", (int64_t)size);
-    qdict_put(man, "shm", e);
-}
-
-/* NO_RESTORE region content → <dir>/shm.buf, beside the manifest that records its
- * range. The live backing is a memfd (07-29-01 T1), which dies with this process,
- * so this artifact is the only way the content crosses time: cold start seeds a
- * fresh memfd from it. Written atomically (tmp+rename), the same durability class
- * as the manifest. Read from the memfd rather than the guest page so the
- * SF_SHM_NO_REMAP tooth cannot smuggle the unmapped page in. */
-static int sf_persist_put_shm(const char *dir, Error **errp)
-{
-    uint64_t host, size;
-    uint8_t *tmp;
-    char *path;
-    ssize_t got;
-    int fd, ret;
-
-    if (!sf_shm_get(&host, &size)) {
-        return 0;
-    }
-    fd = sf_shm_fd();
-    if (fd < 0) {
-        error_setg(errp, "sf_persist: shm region has no memfd backing");
-        return -1;
-    }
-    tmp = g_malloc(size);
-    got = pread(fd, tmp, size, 0);
-    if (got != (ssize_t)size) {
-        error_setg_errno(errp, errno, "sf_persist: read shm (%zd/%" PRIu64 ")",
-                         got, size);
-        g_free(tmp);
-        return -1;
-    }
-    path = sf_shm_path(dir);
-    ret = sf_write_file(path, tmp, size, errp);
-    g_free(path);
-    g_free(tmp);
     return ret;
 }
 
@@ -510,13 +443,6 @@ int sf_snap_promote(SfSnapNode *node, const char *dir, const char *common_ref,
     if (sf_persist_ensure_dirs(dir, errp) < 0) {
         return -1;
     }
-    /* Refresh the NO_RESTORE region artifact on every promote: it is the live
-     * content at this moment, not tree-level like the manifest header, and both
-     * `P` (persist) and `S` (durable snapshot) reach the store through here. */
-    if (sf_persist_put_shm(dir, errp) < 0) {
-        return -1;
-    }
-
     if (!node->parent) {
         if (sf_promote_root_ram(node, dir, errp) < 0) {
             return -1;
@@ -1035,55 +961,3 @@ void sf_snap_free_loaded(SfSnapNode *root)
     g_free(root);
 }
 
-int sf_shm_reload(const char *dir, Error **errp)
-{
-    char *mpath = g_build_filename(dir, "manifest.json", NULL);
-    gchar *jstr = NULL;
-    gsize jlen = 0;
-    GError *gerr = NULL;
-    QObject *o;
-    QDict *man, *ed;
-    uint32_t bid;
-    uint64_t off, size;
-    int ret = -1;
-
-    if (!g_file_get_contents(mpath, &jstr, &jlen, &gerr)) {
-        error_setg(errp, "sf_shm_reload: read manifest: %s", gerr->message);
-        g_error_free(gerr);
-        g_free(mpath);
-        return -1;
-    }
-    g_free(mpath);
-
-    o = qobject_from_json(jstr, errp);
-    g_free(jstr);
-    if (!o) {
-        return -1;
-    }
-    man = qobject_to(QDict, o);
-    if (!man) {
-        error_setg(errp, "sf_shm_reload: manifest is not a JSON object");
-        goto out;
-    }
-
-    /* Rebuild the region from a clean slate: block-relative (block,off) → live
-     * host base. Content is NOT restored here — sf_cold_remap_shm seeds the fresh
-     * memfd from shm.buf right after this reload. No "shm" record → no-op. */
-    sf_shm_clear();
-    ed = qobject_to(QDict, qdict_get(man, "shm"));
-    if (ed) {
-        bid = (uint32_t)qdict_get_try_int(ed, "block", 0);
-        off = (uint64_t)qdict_get_try_int(ed, "off", 0);
-        size = (uint64_t)qdict_get_try_int(ed, "size", 0);
-        if (bid >= sf_n_blocks || off + size > sf_blocks[bid].len) {
-            error_setg(errp, "sf_shm_reload: range out of block bounds");
-            goto out;
-        }
-        sf_shm_register((uint64_t)(uintptr_t)((uint8_t *)sf_blocks[bid].host + off),
-                        size);
-    }
-    ret = 0;
-out:
-    qobject_unref(o);
-    return ret;
-}

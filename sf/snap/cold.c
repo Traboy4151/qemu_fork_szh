@@ -126,33 +126,39 @@ static char *sf_shm_store_lookup(const char *overlay, const char *base)
 }
 
 /*
- * Re-establish the memfd backing of the shm region after the block MAP_PRIVATE
- * remap (sf_cold_remap_live_ram) clobbered it (M1 §8 order ①). Driven by the
- * region just rebuilt by sf_shm_reload. A memfd dies with the process that made
- * it, so content comes from the persist store (<dir>/shm.buf, written by
- * sf_snap_promote) — that store IS the cross-time channel.
+ * Rebuild the shm region for this process: the block MAP_PRIVATE remap
+ * (sf_cold_remap_live_ram) just clobbered its memfd backing (M1 §8 order ①), and
+ * a worker that cold-starts never ran sf_shm_setup, so it has no region at all.
  *
- * fail-loud (07-29-01 T4): the manifest already says this tree has the region,
- * so a missing or short store file is a broken tree, not a case to skip. The old
- * "no file → leave the plain excluded page" silently handed the worker root.ram's
- * stale bytes.
+ * Both halves come from constants plus the store file, no manifest record:
+ *   where — SF_SHM_GPA is a compile-time constant (the guest's memmap= window is
+ *           literal too), so sf_gpa_to_host resolves the host address directly;
+ *   how big — shm.buf holds exactly the scenario segment, so the whole region is
+ *           ROUND_UP(SF_SHM_SCN_OFF + file length).
+ * The seed is the three segments: a freshly stamped HEADER (QEMU is its only
+ * source, and building it into the seed leaves no window where the region reads
+ * magic == 0), a zeroed framework control segment (its consume-and-clear
+ * instructions must not cross time), and the stored scenario segment.
+ *
+ * fail-loud (07-29-01 T4): every tree is expected to carry the region, so a
+ * missing or unusable store copy is a broken tree, not a case to skip. Silently
+ * leaving the plain excluded page hands the worker root.ram's stale bytes.
  */
-static int sf_cold_remap_shm(const char *overlay, const char *base, Error **errp)
+static int sf_cold_rebuild_shm(const char *overlay, const char *base, Error **errp)
 {
-    uint64_t host, size;
+    size_t psize = qemu_real_host_page_size();
+    void *host = sf_gpa_to_host(SF_SHM_GPA);
     gchar *content = NULL;
+    uint8_t *seed;
+    uint64_t size;
     gsize len = 0;
     char *path;
     int ret;
 
-    if (!sf_shm_get(&host, &size)) {
-        return 0;
-    }
     path = sf_shm_store_lookup(overlay, base);
     if (!path) {
-        error_setg(errp, "sf_cold_start: the manifest's shm region has no store "
-                   "copy under %s%s%s", base,
-                   overlay ? " or " : "", overlay ? overlay : "");
+        error_setg(errp, "sf_cold_start: no shm store copy (shm.buf) under %s%s%s",
+                   base, overlay ? " or " : "", overlay ? overlay : "");
         return -1;
     }
     if (!g_file_get_contents(path, &content, &len, NULL)) {
@@ -160,14 +166,23 @@ static int sf_cold_remap_shm(const char *overlay, const char *base, Error **errp
         g_free(path);
         return -1;
     }
-    if (len != size) {
-        error_setg(errp, "sf_cold_start: %s is %zu bytes, the shm region is %"
-                   PRIu64, path, (size_t)len, size);
+    size = ROUND_UP(SF_SHM_SCN_OFF + (uint64_t)len, psize);
+    if (!len || size > SF_SHM_MAX_SIZE || !host ||
+        !sf_gpa_to_host(SF_SHM_GPA + size - 1)) {
+        error_setg(errp, "sf_cold_start: %s is %zu bytes ⇒ a %" PRIu64
+                   "-byte region at gpa 0x%x, which is not in RAM / outside the "
+                   "memmap= window (%u)", path, (size_t)len, size, SF_SHM_GPA,
+                   SF_SHM_MAX_SIZE);
         g_free(content);
         g_free(path);
         return -1;
     }
-    ret = sf_shm_remap(content, true, errp);
+    seed = g_malloc0(size);
+    sf_shm_fill_header(seed, (uint32_t)size);
+    memcpy(seed + SF_SHM_SCN_OFF, content, len);
+    sf_shm_register((uint64_t)(uintptr_t)host, size);
+    ret = sf_shm_remap(seed, true, errp);
+    g_free(seed);
     g_free(content);
     g_free(path);
     return ret;
@@ -266,17 +281,13 @@ int sf_cold_start(const char *common_dir, const char *private_dir,
     if (overlay_dir && sf_snap_load_overlay(overlay_dir, loaded, errp) < 0) {
         goto out;
     }
-    /* Rebuild the NO_RESTORE region from the manifest before restore. It is
-     * registered once per process by sf_shm_setup() at machine_done; a worker
-     * that cold-starts into an existing snapshot never runs that path, so
-     * without this reload it has no excluded region and restore rolls back its
-     * task buffer (§4.2-3). */
-    if (sf_shm_reload(base_dir, errp) < 0) {
-        goto out;
-    }
-    /* Re-establish the region's memfd backing AFTER the block remap above blew it
-     * away (plan 04 §2.4 order ①), filling it from the store. */
-    if (sf_cold_remap_shm(overlay_dir, base_dir, errp) < 0) {
+    /* Rebuild the NO_RESTORE region (registration + memfd backing + content)
+     * before restore: the region is registered once per process by sf_shm_setup()
+     * at machine_done, which a cold-starting worker never runs, and the block
+     * remap above blew away any existing backing (plan 04 §2.4 order ①). Without
+     * it the worker has no excluded region and restore rolls back its scenario
+     * segment (§4.2-3). */
+    if (sf_cold_rebuild_shm(overlay_dir, base_dir, errp) < 0) {
         goto out;
     }
     if (sf_rootstore_open_file(&loaded->ram, root_path, errp) < 0) {

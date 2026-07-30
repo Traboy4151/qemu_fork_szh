@@ -168,11 +168,14 @@ void sf_gate_recv(SfCtlCmd *out)
 
 /* True iff snapshot is allowed at the current parked state (plan §4: only a
  * checkpoint/snapshot boundary is persistable; timeout/crash stops reject).
- * Caller holds sf_gate_mtx. */
+ * PARKED_EXIT qualifies: it is an ordinary I/O-exit boundary with the guest
+ * quiescent, and a terminal snapshot there is the strongest thing the host can
+ * take away from a run (T3b S5). Caller holds sf_gate_mtx. */
 static bool sf_gate_snapshot_ok_locked(void)
 {
     return sf_gate_state == SF_CS_PARKED_CHECKPOINT
-        || sf_gate_state == SF_CS_PARKED_SNAPSHOT;
+        || sf_gate_state == SF_CS_PARKED_SNAPSHOT
+        || sf_gate_state == SF_CS_PARKED_EXIT;
 }
 
 /*
@@ -211,8 +214,8 @@ bool sf_gate_boundary_enter(uint64_t val)
          * Only a STOP/yield parks, so the host still gets that boundary. The timer
          * was disarmed above; begin_resume re-arms it, so a host-set deadline still
          * fires during the next spin. */
-        if (val == SF_CP_SNAPSHOT || val == SF_CP_RESTORE) {
-            if (sf_cp_execute_and_reply(val)) {
+        if (val == SF_CP_SNAPSHOT || val == SF_CP_RESTORE || val == SF_CP_EXIT) {
+            if (sf_cp_execute_and_reply(val)) {   /* EXIT never returns */
                 qemu_mutex_lock(&sf_gate_mtx);
                 sf_gate_begin_resume_locked();
                 qemu_mutex_unlock(&sf_gate_mtx);
@@ -227,12 +230,24 @@ bool sf_gate_boundary_enter(uint64_t val)
         break;
 
     case SF_CTL_GATE_DISABLE:
-        /* any guest cmd yields -> 'c', host decides */
-        sf_gate_park(SF_CS_PARKED_CHECKPOINT, SF_ST_CHECKPOINT, 0);
+        if (val == SF_CP_EXIT) {
+            /* 'q' + the guest's code: the host learns it wants out and whether
+             * this is a clean finish or a fail-stop, and owns what happens next. */
+            sf_gate_park(SF_CS_PARKED_EXIT, SF_ST_EXIT, sf_cp_guest_arg());
+        } else {
+            /* any other guest cmd yields -> 'c', host decides */
+            sf_gate_park(SF_CS_PARKED_CHECKPOINT, SF_ST_CHECKPOINT, 0);
+        }
         break;
 
     case SF_CTL_GATE_STRICT:
-        if (val == SF_CP_SNAPSHOT || val == SF_CP_RESTORE) {
+        if (val == SF_CP_EXIT) {
+            /* Same 'q' as DISABLE, NOT a crash verdict: STRICT's 'x' is for a
+             * guest changing the state tree behind the host's back, and EXIT
+             * changes nothing. Judging it 'x' would only cost STRICT the ability
+             * to finish cleanly (T3b S5). */
+            sf_gate_park(SF_CS_PARKED_EXIT, SF_ST_EXIT, sf_cp_guest_arg());
+        } else if (val == SF_CP_SNAPSHOT || val == SF_CP_RESTORE) {
             /* non-stop intent -> panic -> 'x' (snapshot now rejected) */
             sf_gate_park(SF_CS_PARKED_CRASH, SF_ST_CRASH, 0);
         } else {
@@ -316,8 +331,11 @@ bool sf_gate_boundary_cmd(const SfCtlCmd *cmd)
          * longjmp (its code after the call is unreachable); if it asked to
          * SNAPSHOT it expects a real node id back. Reject the continue unless the
          * host already honored the intent (a SNAPSHOT leaves PARKED_SNAPSHOT).
-         * A NOP/park boundary carries no such expectation → free. */
+         * If it asked to EXIT, the code after the call is unreachable too — the
+         * host may snapshot/persist here, but letting the guest run on is
+         * undefined behavior. A NOP/park boundary carries no such expectation → free. */
         if (sf_gate_guest_intent == SF_CP_RESTORE ||
+            sf_gate_guest_intent == SF_CP_EXIT ||
             (sf_gate_guest_intent == SF_CP_SNAPSHOT &&
              sf_gate_state != SF_CS_PARKED_SNAPSHOT)) {
             sf_control_reply(SF_ST_ERROR, SF_ERR_INVALID_STATE);
@@ -592,7 +610,7 @@ void sf_gate_route(const SfCtlCmd *cmd)
     qemu_mutex_lock(&sf_gate_mtx);
     st = sf_gate_state;
     if (st == SF_CS_PARKED_CHECKPOINT || st == SF_CS_PARKED_SNAPSHOT
-        || st == SF_CS_PARKED_CRASH) {
+        || st == SF_CS_PARKED_CRASH || st == SF_CS_PARKED_EXIT) {
         /* hand the command to the parked vcpu via the condvar */
         sf_gate_cmd = *cmd;
         sf_gate_have_cmd = true;

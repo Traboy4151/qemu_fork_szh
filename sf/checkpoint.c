@@ -96,6 +96,11 @@ out:
     }
 }
 
+uint32_t sf_cp_guest_arg(void)
+{
+    return kvm_enabled() ? (uint32_t)sf_kvm_get_rbx(current_cpu) : 0;
+}
+
 bool sf_cp_execute_and_reply(uint32_t val)
 {
     /* The region is lockless_io (see sf_cp_machine_done): under KVM this runs
@@ -105,10 +110,11 @@ bool sf_cp_execute_and_reply(uint32_t val)
      * BQL_LOCK_GUARD), so only take it when not already held. */
     bool take_bql = !bql_locked();
 
-    /* ABI: eax = command (val), ebx = the full 32-bit composite node id (RESTORE).
+    /* ABI: eax = command (val), ebx = the composite node id (RESTORE) / exit code
+     * (EXIT).
      * The reply goes back in %rax on the SAME outl (Nyx +a model): no inl, no
      * second vmexit; TCG reads g_sf_cp_reply via the inl read handler instead. */
-    uint32_t id = kvm_enabled() ? (uint32_t)sf_kvm_get_rbx(current_cpu) : 0;
+    uint32_t id = sf_cp_guest_arg();
 
     switch (val) {
     case SF_CP_SNAPSHOT:
@@ -143,6 +149,15 @@ bool sf_cp_execute_and_reply(uint32_t val)
          * ignores park()'s value); reply the active node id for consistency. */
         g_sf_cp_reply = sf_active ? sf_active->id : 0;
         break;
+    case SF_CP_EXIT:
+        /* Does not return: the exit hooks run and the process ends with the
+         * guest's code. No reply — the guest's next instruction is unreachable.
+         * The hooks run on THIS vcpu thread while the main loop is still live, so
+         * take the BQL first: a main-loop callback mid-flight (the stack sampler's
+         * drain timer writing the same fd) would otherwise interleave with them.
+         * Same lock order the snapshot/restore cases above already use. */
+        if (take_bql) { bql_lock(); }
+        sf_exit_now((int)id);
     default:
         fprintf(stderr, "sf-cp: unknown cmd %u\n", val);
         g_sf_cp_reply = 0xFFFFFFFFu;
@@ -209,9 +224,9 @@ static void sf_boot_cold_start_bh(void *opaque)
                      error_get_pretty(err));
         exit(1);
     }
-    /* Backfill the sf-shm HEADER with THIS worker's scale: cold_remap_live_ram
-     * loaded the base RAM (setup's HEADER) and cold_remap_bufs re-established the
-     * region; stamp the worker's own scale over it so real_sleep reads it. */
+    /* Backfill the sf-shm HEADER with THIS worker's scale: sf_cold_rebuild_shm
+     * re-established the region with a HEADER stamped from the config as loaded;
+     * stamp the worker's own scale over it so real_sleep reads it. */
     sf_shm_stamp_header();
     fprintf(stderr, "sf-config: boot cold-start ok common=%s private=%s node=%u\n",
             c->common_dir[0] ? c->common_dir : "(none)",
@@ -253,11 +268,15 @@ static void sf_cp_machine_done(Notifier *n, void *unused)
     /* sf-shm region: on the setup/builder run (no boot cold-start) establish the
      * predefined no_restore region host-side (register + memfd remap + stamp
      * HEADER) so it persists into the base snapshot and phase2/real_sleep read
-     * it. Workers (cold_start_on_boot) get the region back via sf_shm_reload +
-     * cold_remap_shm and the boot cold-start BH backfills its HEADER. */
+     * it. Workers (cold_start_on_boot) get the region back from the store in
+     * sf_cold_rebuild_shm and the boot cold-start BH backfills its HEADER. */
     if (!sf_config()->cold_start_on_boot) {
         sf_shm_setup();
     }
+    /* exit hook ②: the scenario segment into the store on the way out (opt-in,
+     * SF_SHM_SAVE). Registered on both paths — a cold-started worker can be the
+     * one producing content for the next run (T3b S6). */
+    sf_shm_save_on_exit();
 
     /* Boot cold-start (§2.3): schedule it on a main-loop BH rather than inline.
      * This notifier fires from qdev_machine_creation_done() BEFORE

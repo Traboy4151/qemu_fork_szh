@@ -5,7 +5,9 @@
 #include "qemu/osdep.h"
 #include "qemu/error-report.h"
 #include "qemu/memfd.h"
+#include "qemu/notify.h"
 #include "qapi/error.h"
+#include "system/system.h"       /* qemu_add_exit_notifier: the save-on-exit hook */
 #include "sf/shm.h"
 #include "sf/snap/node.h"        /* sf_gpa_to_host */
 #include "sf/control/config.h"   /* sf_config: tsc_khz / scale_ppm / scale_str */
@@ -61,6 +63,71 @@ char *sf_shm_path(const char *dir)
 int sf_shm_fd(void)
 {
     return g_shm_fd;
+}
+
+int sf_shm_save(const char *dir)
+{
+    uint64_t host, size;
+    GError *gerr = NULL;
+    uint8_t *scn;
+    size_t scn_len;
+    char *path;
+    ssize_t got;
+    int fd, ret = -1;
+
+    if (!sf_shm_get(&host, &size)) {
+        error_report("sf-shm: save: no region registered");
+        return -1;
+    }
+    fd = sf_shm_fd();
+    if (fd < 0) {
+        error_report("sf-shm: save: region has no memfd backing");
+        return -1;
+    }
+    scn_len = size - SF_SHM_SCN_OFF;
+    scn = g_malloc(scn_len);
+    path = sf_shm_path(dir);
+    got = pread(fd, scn, scn_len, SF_SHM_SCN_OFF);
+    if (got != (ssize_t)scn_len) {
+        error_report("sf-shm: save: read scenario segment (%zd/%zu): %s",
+                     got, scn_len, strerror(errno));
+        goto out;
+    }
+    /* g_file_set_contents is tmp+rename: a torn shm.buf would fail every worker
+     * cold-starting off this store. */
+    if (!g_file_set_contents(path, (const char *)scn, scn_len, &gerr)) {
+        error_report("sf-shm: save: write %s: %s", path, gerr->message);
+        g_error_free(gerr);
+        goto out;
+    }
+    fprintf(stderr, "sf-shm: saved scenario segment (%zu bytes) -> %s\n",
+            scn_len, path);
+    ret = 0;
+out:
+    g_free(path);
+    g_free(scn);
+    return ret;
+}
+
+static void sf_shm_save_exit(Notifier *n, void *unused)
+{
+    const char *dir = sf_config()->private_dir;
+
+    if (!dir[0]) {
+        error_report("sf-shm: SF_SHM_SAVE is set but there is no SF_PRIVATE_DIR — "
+                     "the scenario segment was NOT saved");
+        return;
+    }
+    sf_shm_save(dir);   /* reports its own failures; an exit hook must not abort */
+}
+
+static Notifier sf_shm_save_notifier = { .notify = sf_shm_save_exit };
+
+void sf_shm_save_on_exit(void)
+{
+    if (getenv("SF_SHM_SAVE")) {
+        qemu_add_exit_notifier(&sf_shm_save_notifier);
+    }
 }
 
 static int sf_shm_write_all(int fd, const void *buf, size_t len)
@@ -148,17 +215,10 @@ static uint32_t sf_shm_total_for(uint32_t scn_pages)
     return (uint32_t)total;
 }
 
-/* Stamp HEADER into both views of the region. Writing @host is enough in the
- * normal case (it IS the memfd, MAP_FIXED), but under the SF_SHM_NO_REMAP tooth
- * it is not — and that tooth isolates the remap, not the HEADER's reachability:
- * a control process must still be able to read the layout out of the memfd
- * (it does, to find the scenario segment) and then observe that its write does
- * not reach the guest. Same bytes twice in the normal case, harmless. */
-static void sf_shm_write_header(void *host, uint32_t total)
+void sf_shm_fill_header(void *hdr_out, uint32_t total)
 {
     const SfConfig *c = sf_config();
-    uint8_t hdr[SF_SHM_HEADER_LEN];
-    uint8_t *p = hdr;
+    uint8_t *p = hdr_out;
     uint32_t magic = SF_SHM_MAGIC;
     uint64_t khz = c->tsc_khz;
     uint32_t ppm = c->scale_ppm;
@@ -166,7 +226,7 @@ static void sf_shm_write_header(void *host, uint32_t total)
     uint32_t scn_off = SF_SHM_SCN_OFF, scn_len = total - SF_SHM_SCN_OFF;
     char str[SF_SHM_SCALE_STR_LEN];
 
-    memset(hdr, 0, sizeof(hdr));
+    memset(p, 0, SF_SHM_HEADER_LEN);
     memset(str, 0, sizeof(str));
     g_strlcpy(str, c->scale_str, sizeof(str)); /* NUL-terminated; rest stays 0 */
 
@@ -179,7 +239,19 @@ static void sf_shm_write_header(void *host, uint32_t total)
     memcpy(p + SF_SHM_CTL_LEN_OFF, &ctl_len, sizeof(ctl_len));
     memcpy(p + SF_SHM_SCN_OFF_OFF, &scn_off, sizeof(scn_off));
     memcpy(p + SF_SHM_SCN_LEN_OFF, &scn_len, sizeof(scn_len));
+}
 
+/* Stamp HEADER into both views of the region. Writing @host is enough in the
+ * normal case (it IS the memfd, MAP_FIXED), but under the SF_SHM_NO_REMAP tooth
+ * it is not — and that tooth isolates the remap, not the HEADER's reachability:
+ * a control process must still be able to read the layout out of the memfd
+ * (it does, to find the scenario segment) and then observe that its write does
+ * not reach the guest. Same bytes twice in the normal case, harmless. */
+static void sf_shm_write_header(void *host, uint32_t total)
+{
+    uint8_t hdr[SF_SHM_HEADER_LEN];
+
+    sf_shm_fill_header(hdr, total);
     memcpy(host, hdr, sizeof(hdr));
     if (g_shm_fd >= 0 && pwrite(g_shm_fd, hdr, sizeof(hdr), 0) != (ssize_t)sizeof(hdr)) {
         error_report("sf-shm: stamping HEADER into the memfd failed: %s",

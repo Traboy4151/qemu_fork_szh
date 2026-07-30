@@ -86,8 +86,37 @@
 void sf_shm_setup(void);
 
 /* HEADER-only backfill after cold-start (worker): the region is already
- * re-established by sf_shm_reload + sf_cold_remap_shm; stamp this worker's scale. */
+ * re-established by sf_cold_rebuild_shm; stamp this worker's scale. */
 void sf_shm_stamp_header(void);
+
+/* Compose the HEADER of a @total-byte region into @hdr (SF_SHM_HEADER_LEN bytes).
+ * For a caller that builds the region's initial content in a buffer: cold start
+ * seeds the new memfd with [HEADER | zeroed control | stored scenario], so there
+ * is no window where a consumer could read magic == 0. */
+void sf_shm_fill_header(void *hdr, uint32_t total);
+
+/* Write the region's SCENARIO segment (SF_SHM_SCN_OFF .. end) to <dir>/shm.buf,
+ * atomically (tmp+rename). THE cross-time channel for scenario content: the live
+ * backing is a memfd that dies with the process, and cold start rebuilds the
+ * region from this file's length and seeds the scenario segment from its bytes.
+ *
+ * HEADER and the framework control segment are deliberately NOT stored. HEADER is
+ * QEMU's alone (stamped per run, per worker scale) — storing it would create a
+ * second source of truth; the control segment holds consume-and-clear
+ * instructions, which must not come back to life in a later run.
+ *
+ * Reads through the memfd, not the guest page, so the SF_SHM_NO_REMAP tooth
+ * cannot smuggle in the unmapped page. Returns 0, or -1 after error_report'ing
+ * (both callers — the exit hook and selftest 8 — want loud, not silent).
+ */
+int sf_shm_save(const char *dir);
+
+/* Register the exit hook that runs sf_shm_save(sf_config()->private_dir) on the
+ * way out (T3b hook ②). Opt-in via env SF_SHM_SAVE, default OFF, because
+ * cold-start prefers a worker's own private copy over the base's: a worker that
+ * saved on exit would hand the next run of the same private dir its own stale
+ * scenario segment, silently. Exactly the builder-class instances turn it on. */
+void sf_shm_save_on_exit(void);
 
 /*
  * Register the region [host_start, host_start + size) (page-aligned, enforced).
@@ -115,8 +144,8 @@ static inline bool sf_shm_contains(const void *host)
 
 /* Store path of the region's persisted content: <dir>/shm.buf. Caller frees
  * (g_free). The convention is the single source — no manifest path field. This
- * file is a snapshot artifact (written by promote, read by cold start), NOT the
- * live backing: the live region is a memfd, see sf_shm_remap. */
+ * file is a snapshot artifact (written by sf_shm_save, read by cold start), NOT
+ * the live backing: the live region is a memfd, see sf_shm_remap. */
 char *sf_shm_path(const char *dir);
 
 /* Live memfd, or -1 if the region has none. In-process users only; a control

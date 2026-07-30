@@ -17,6 +17,15 @@
 #define SF_CP_NOP        0    /* boundary only (channel mode); no save/restore */
 #define SF_CP_SNAPSHOT   1
 #define SF_CP_RESTORE    2
+/* EXIT: the guest is done — run the exit hooks and end the process, ebx = exit
+ * code (see sf_exit_now). It shares the single outl site: that rule protects
+ * RESTORE's longjmp target, and EXIT neither returns nor touches the tree. */
+#define SF_CP_EXIT       3
+
+/* The guest's second sf_cp argument: %ebx — the composite node id for RESTORE,
+ * the exit code for EXIT. 0 under TCG (no register readback). Call on the vcpu
+ * thread inside the exit handler (current_cpu). */
+uint32_t sf_cp_guest_arg(void);
 
 /* Reply the guest reads back (in %rax on KVM, inl readback on TCG): the active
  * node id for every cmd. It is baked into %rax before the snapshot capture, so

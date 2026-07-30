@@ -1,9 +1,10 @@
 /*
  * sf/snap/persist — snapshot-tree persistence (T6, plan 07 §1/§2, 方案 B).
  * Serialize a tree to a directory and load it back:
- *   <dir>/manifest.json     version/page_size/blocks/root_ram_len/shm
- *                           (NO_RESTORE ranges as block-relative block/off/size).
- *                           Header only — NO nodes here.
+ *   <dir>/manifest.json     version/page_size/blocks/root_ram_len. Header only —
+ *                           NO nodes here. The NO_RESTORE region is NOT recorded:
+ *                           its GPA is a compile-time constant and its size falls
+ *                           out of shm.buf's length (sf_cold_rebuild_shm).
  *   <dir>/nodes.log         append-only node log, one record per line:
  *                           id(parent composite)/parent/kind/depth/kvm_tsc/
  *                           dev_len/dev_crc + trailing crc32c; load drops a
@@ -74,10 +75,5 @@ char *sf_snap_read_common_ref(const char *dir);
 
 /* Free a tree returned by sf_snap_load (no tripwire side effects). */
 void sf_snap_free_loaded(SfSnapNode *root);
-
-/* Cold-start only: re-read @dir/manifest.json's "shm" record and rebuild the live
- * NO_RESTORE region from its block-relative offset (host = live block base +
- * off). Requires the live block registry to be enumerated first. §4.2-3. */
-int  sf_shm_reload(const char *dir, Error **errp);
 
 #endif /* SF_SNAP_PERSIST_H */

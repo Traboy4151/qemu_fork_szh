@@ -33,6 +33,7 @@ typedef enum {
     SF_CS_PARKED_CHECKPOINT,   /* vcpu at boundary cond_wait; snapshot OK; owed reply 'c' */
     SF_CS_PARKED_SNAPSHOT,     /* vcpu at boundary after ALLOW self-snapshot; snapshot OK; owed 's <id>' */
     SF_CS_PARKED_CRASH,        /* vcpu at boundary after STRICT panic; snapshot rejected; owed 'x' */
+    SF_CS_PARKED_EXIT,         /* vcpu at boundary after guest EXIT; snapshot OK, continue rejected; owed 'q <code>' */
     SF_CS_STOPPED_TIMEOUT,     /* timer fired -> vm_stop; main-loop dispatch; snapshot rejected; owed 't' */
 } SfCtlState;
 
@@ -69,7 +70,8 @@ void sf_gate_route(const SfCtlCmd *cmd);
 
 /* Apply the gate to the guest's port-write value, emit the boundary's initial
  * response, and perform side effects (BQL save for ALLOW self-snapshot, BQL
- * restore for ALLOW self-restore). Disarms the timeout timer (we reached a
+ * restore for ALLOW self-restore, process exit for ALLOW EXIT — that one does
+ * not return at all). Disarms the timeout timer (we reached a
  * boundary before it fired). Returns true iff the guest resumes (ALLOW self-
  * restore: sf/checkpoint.c returns); false iff parked (sf/checkpoint.c enters
  * the command loop). If the timer already won the race (state STOPPED), defers:

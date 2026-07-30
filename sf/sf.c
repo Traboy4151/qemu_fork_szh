@@ -175,6 +175,23 @@ void hmp_sf_config(Monitor *mon, const QDict *qdict)
     }
 }
 
+/* The exit point of both EXIT paths (guest sf_cp EXIT / HMP sf_exit). See sf.h
+ * for why this is a bare exit() and not a shutdown request. */
+G_NORETURN void sf_exit_now(int code)
+{
+    exit(code);
+}
+
+/* Host abort channel (plan 2026-07-29-01 T3b S5). No reply: the process is gone
+ * before the monitor could write one back, so the controller reads the exit
+ * status instead. Valid in any state — a parked vcpu does not need to move. */
+void hmp_sf_exit(Monitor *mon, const QDict *qdict)
+{
+    const char *arg = qdict_get_try_str(qdict, "code");
+
+    sf_exit_now(arg && *arg ? (int)g_ascii_strtoll(arg, NULL, 0) : 0);
+}
+
 /* plan 2026-07-29-02 T1. `Drop for Worker` SIGKILLs QEMU (a vCPU parked at the
  * 0x520 boundary sits in cond_wait and never sees SIGTERM), so the builder —
  * the instance that contributes ~92% of the kernel samples — never ran its exit

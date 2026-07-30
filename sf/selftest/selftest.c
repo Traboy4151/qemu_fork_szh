@@ -57,6 +57,11 @@
 #define SF_ST_NPAGES    4096
 #define SF_ST_WATCH     64      /* subset checked in the plain correctness case */
 
+/* Scenario-segment marker of the sf-shm cold-start case ("SFRN"), and the poison
+ * for the segments that must NOT come back from the store. */
+#define SF_ST_SHM_MARKER  0x4e525346U
+#define SF_ST_SHM_POISON  0xdeadbeefU
+
 static uint32_t sf_rd32(hwaddr gpa)
 {
     uint32_t v = 0;
@@ -1539,6 +1544,11 @@ static void sf_selftest_persist(Monitor *mon, bool *all_ok)
                 if (sf_snap_promote(fC, fdir, NULL, &err) < 0) {
                     prom_ok = false; error_free(err); err = NULL; break;
                 }
+                /* Every store a cold-start reads needs its shm.buf (T3b S6/S7:
+                 * the region's size and content live only in that file). */
+                if (sf_shm_save(fdir) < 0) {
+                    prom_ok = false; break;
+                }
                 if (sf_cold_start(fdir, NULL, b_id, false, &err) < 0) {
                     error_free(err); err = NULL; break;
                 }
@@ -1633,6 +1643,8 @@ static void sf_selftest_cold_start(Monitor *mon, bool *all_ok)
     char buf[192];
     Error *err = NULL;
     SfSnapNode *L1, *L2, *root;
+    uint64_t shm_host, shm_size;
+    uint8_t *hx;
     char *dir;
     uint32_t v1, hot, cold, l2_id;
 
@@ -1666,30 +1678,32 @@ static void sf_selftest_cold_start(Monitor *mon, bool *all_ok)
     while (root->parent) {
         root = root->parent;
     }
-    /* §4.2-3 teeth: a NO_RESTORE range must survive persist → cold-start, with its
-     * content flowing from the persist store's shm.buf, not from a persisted
-     * exclude.ram (deleted in S7) nor from root.ram. Use a page other than the
-     * marker page so it does not perturb the RAM equivalence assert below. */
-    sf_shm_clear();
-    {
-        void *hx = sf_gpa_to_host(SF_ST_BASE + SF_ST_PAGE);
-        if (hx) {
-            sf_shm_register((uint64_t)(uintptr_t)hx, SF_ST_PAGE);
-            /* Back it with a memfd, as sf_shm_setup does. */
-            if (sf_shm_remap(hx, true, &err) < 0) {
-                report(mon, all_ok, "8 shm-remap", false, error_get_pretty(err));
-                error_free(err);
-                goto out;
-            }
-            /* Written AFTER the root snapshot, so root.ram holds the pre-write
-             * value: reading this back post cold-start proves the content came
-             * from the store, not from the restored RAM. */
-            *(uint32_t *)hx = 0x4e525346U;
-        }
+    /* §4.2-3 + T3b teeth: the NO_RESTORE region must survive persist → cold-start
+     * with its SCENARIO segment flowing from the store's shm.buf, while the
+     * framework's own segments (HEADER, control) do NOT. The region lives at the
+     * fixed SF_SHM_GPA and is memfd-backed by sf_shm_setup — the same path
+     * production takes, since that constant plus shm.buf's length are all
+     * cold-start has to rebuild from. */
+    if (!sf_shm_get(&shm_host, &shm_size)) {
+        report(mon, all_ok, "8 shm region armed", false,
+               "no sf-shm region — does guest RAM cover SF_SHM_GPA?");
+        goto out;
     }
+    hx = (uint8_t *)(uintptr_t)shm_host;
+    /* Written AFTER the root snapshot, so root.ram holds the pre-write value:
+     * reading this back post cold-start proves the content came from the store,
+     * not from the restored RAM. */
+    *(uint32_t *)(hx + SF_SHM_SCN_OFF) = SF_ST_SHM_MARKER;
+
     if (sf_snap_persist(root, dir, NULL, &err) < 0) {
         report(mon, all_ok, "8 cold-start", false, error_get_pretty(err));
         error_free(err);
+        goto out;
+    }
+    /* The store copy is written HERE, explicitly — no longer a side effect of
+     * promote (T3b S6: in production this is the exit hook). */
+    if (sf_shm_save(dir) < 0) {
+        report(mon, all_ok, "8 shm save", false, "sf_shm_save failed (see stderr)");
         goto out;
     }
 
@@ -1699,15 +1713,14 @@ static void sf_selftest_cold_start(Monitor *mon, bool *all_ok)
         goto out;
     }
     hot = sf_rd32(SF_ST_BASE);
-    /* Poison the LIVE buffer after persist. The store copy was taken at persist
-     * time, so this 0xdeadbeef must NOT come back: seeing it would mean cold start
-     * inherited the still-open memfd instead of re-seeding from the store. */
-    {
-        void *hx = sf_gpa_to_host(SF_ST_BASE + SF_ST_PAGE);
-        if (hx) {
-            *(uint32_t *)hx = 0xdeadbeefU;
-        }
-    }
+    /* Poison the framework's own segments in the LIVE region, after the save. The
+     * store copy holds neither of them, so cold start must come back with a
+     * freshly stamped HEADER and a zeroed control segment. Either poison
+     * surviving means it seeded the region from the file at offset 0 (HEADER as a
+     * second source of truth / the whole region stored) or inherited the
+     * still-open memfd instead of re-seeding from the store. */
+    *(uint32_t *)hx = SF_ST_SHM_POISON;                        /* HEADER magic */
+    *(uint32_t *)(hx + SF_SHM_HEADER_LEN) = SF_ST_SHM_POISON;  /* control segment */
 
     if (sf_cold_start(dir, NULL, L1->id, false, &err) < 0) {
         report(mon, all_ok, "8 cold-start", false, error_get_pretty(err));
@@ -1720,25 +1733,29 @@ static void sf_selftest_cold_start(Monitor *mon, bool *all_ok)
     report(mon, all_ok, "8 cold-start equivalence",
            hot == v1 && cold == hot, buf);
 
-    /* §4.2-3 teeth: cold-start rebuilt the NO_RESTORE table from the manifest
-     * (block-relative → this process's live host base). */
+    /* §4.2-3 teeth: cold-start rebuilt the region from the GPA constant plus
+     * shm.buf's length (no manifest record), field-wise the same region as the one
+     * registered before persist. "there is one" is vacuous — there is only ever one. */
     {
-        void *hx = sf_gpa_to_host(SF_ST_BASE + SF_ST_PAGE);
+        void *want = sf_gpa_to_host(SF_SHM_GPA);
         uint64_t rh = 0, rs = 0;
-        /* Field-wise: the rebuilt region must be the one registered before
-         * persist. "there is one" is vacuous now that there is only ever one. */
-        bool excl_ok = hx && sf_shm_get(&rh, &rs) &&
-                       rh == (uint64_t)(uintptr_t)hx && rs == SF_ST_PAGE &&
-                       sf_shm_contains(hx);
+        bool excl_ok = want && sf_shm_get(&rh, &rs) &&
+                       rh == (uint64_t)(uintptr_t)want && rs == shm_size &&
+                       sf_shm_contains(want);
         snprintf(buf, sizeof(buf), "host=0x%" PRIx64 " want=%p size=%" PRIu64
-                 " want=%u", rh, hx, rs, (unsigned)SF_ST_PAGE);
-        report(mon, all_ok, "8 shm region rebuilt from manifest", excl_ok, buf);
-        /* Content flows from the store: 0x4e525346 (persisted) beats both root.ram
-         * (pre-write value) and the live memfd (0xdeadbeef, poisoned post-persist). */
-        bool content_ok = hx && *(uint32_t *)hx == 0x4e525346U;
-        snprintf(buf, sizeof(buf), "value=0x%08x want=0x4e525346 (0xdeadbeef = "
-                 "stale live memfd)", hx ? *(uint32_t *)hx : 0);
-        report(mon, all_ok, "8 buffer content restored from persist store",
+                 " want=%" PRIu64, rh, want, rs, shm_size);
+        report(mon, all_ok, "8 shm region rebuilt from gpa+store", excl_ok, buf);
+        /* Segment-wise: the scenario marker beats root.ram (pre-write value) and
+         * the live memfd, while HEADER comes back stamped by QEMU and the control
+         * segment comes back zeroed. */
+        uint32_t scn = *(uint32_t *)(hx + SF_SHM_SCN_OFF);
+        uint32_t magic = *(uint32_t *)hx;
+        uint32_t ctl = *(uint32_t *)(hx + SF_SHM_HEADER_LEN);
+        bool content_ok = scn == SF_ST_SHM_MARKER && magic == SF_SHM_MAGIC && !ctl;
+        snprintf(buf, sizeof(buf), "scn=0x%08x want=0x%08x magic=0x%08x want=0x%08x "
+                 "ctl=0x%08x want=0 (0x%08x = whole region stored / stale memfd)",
+                 scn, SF_ST_SHM_MARKER, magic, SF_SHM_MAGIC, ctl, SF_ST_SHM_POISON);
+        report(mon, all_ok, "8 scenario segment from store, HEADER/control not",
                content_ok, buf);
     }
 
@@ -1751,7 +1768,8 @@ static void sf_selftest_cold_start(Monitor *mon, bool *all_ok)
     }
 
 out:
-    sf_shm_clear();
+    /* The region stays registered: like production, every cold-start from here on
+     * rebuilds it, and the cases below need it to write their own shm.buf. */
     sf_rmrf_persist_dir(dir);
     g_free(dir);
 }
@@ -1804,6 +1822,12 @@ static void sf_selftest_cold_start_twodir(Monitor *mon, bool *all_ok)
     if (sf_snap_persist(root, cdir, NULL, &err) < 0) {
         report(mon, all_ok, "2dir common persist", false, error_get_pretty(err));
         error_free(err);
+        goto out;
+    }
+    /* The common base carries the shm store copy; the private overlay does not
+     * (cold-start looks overlay-first, then falls back to base — T3b S6/gate E). */
+    if (sf_shm_save(cdir) < 0) {
+        report(mon, all_ok, "2dir common shm save", false, "see stderr");
         goto out;
     }
 
@@ -2024,6 +2048,10 @@ static void sf_selftest_durable_snapshot(Monitor *mon, bool *all_ok)
     report(mon, all_ok, "S durable-snapshot node persisted+file-backed",
            n_s->state == SF_SNAP_PERSISTED && n_s->ram.backing == SF_BACKING_FILE, buf);
 
+    if (sf_shm_save(dir) < 0) {   /* the store this cold-start rebuilds from */
+        report(mon, all_ok, "S durable-snapshot shm save", false, "see stderr");
+        goto out;
+    }
     if (sf_cold_start(dir, NULL, n_s->id, false, &err) < 0) {
         report(mon, all_ok, "S durable-snapshot cold-start", false, error_get_pretty(err));
         error_free(err); goto out;
@@ -2237,6 +2265,10 @@ bool sf_selftest_all(Monitor *mon, Error **errp)
     sf_selftest_tripwire(mon, &all_ok);
     sf_selftest_track(mon, &all_ok);            /* R3 flat store logic; host-only */
     sf_selftest_ramstore_file(mon, &all_ok);   /* host-only; runs under TCG + KVM */
+    /* The tripwire cases above register/clear their own fake ranges; put the real
+     * region back, because every cold-start below rebuilds it from SF_SHM_GPA plus
+     * the store's shm.buf and fails loud without it. */
+    sf_shm_setup();
     sf_selftest_persist(mon, &all_ok);          /* needs KVM + dirty ring */
     sf_selftest_cold_start(mon, &all_ok);       /* needs KVM + dirty ring; destructive */
     sf_selftest_cold_start_twodir(mon, &all_ok); /* S3 闸① common/private; destructive */

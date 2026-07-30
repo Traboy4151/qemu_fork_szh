@@ -59,6 +59,7 @@ typedef enum {
     SF_ST_TIMEOUT    = 't',   /* mid-flight timeout stop */
     SF_ST_CRASH      = 'x',   /* STRICT panic / crash */
     SF_ST_SNAPSHOT   = 's',   /* snapshot done; payload = new node id */
+    SF_ST_EXIT       = 'q',   /* guest asked to exit; payload = its exit code */
     SF_ST_OK         = 'o',   /* config-class ok (persist/promote) */
     SF_ST_ERROR      = 'e',   /* payload = SfCtlErr */
 } SfCtlStatus;

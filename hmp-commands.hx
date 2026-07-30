@@ -395,6 +395,14 @@ ERST
     },
 
     {
+        .name       = "sf_exit",
+        .args_type  = "code:s?",
+        .params     = "[code]",
+        .help       = "sf (T3b): run the exit hooks and end the process with [code] (default 0); no reply — works with a parked vCPU, where `quit` hangs",
+        .cmd        = hmp_sf_exit,
+    },
+
+    {
         .name       = "loadvm",
         .args_type  = "name:s",
         .params     = "tag",
