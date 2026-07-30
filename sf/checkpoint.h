@@ -1,8 +1,9 @@
 /*
  * sf/checkpoint — guest→host CHECKPOINT channel ABI.
  *
- * Shared conceptually with the guest probe (tools/sf/test/initramfs/guest-src/probe.c keeps
- * its own copy of these constants — keep them in sync).
+ * Authoritative for the command codes; the guest side mirrors them in exactly two
+ * places — tools/sf/sfabi/csrc/sfabi.h (C: both static probes) and
+ * tools/sf/sfabi/src/lib.rs (Rust). Keep them in sync.
  */
 #ifndef SF_CHECKPOINT_H
 #define SF_CHECKPOINT_H
