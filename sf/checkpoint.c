@@ -189,6 +189,15 @@ static void sf_cp_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
         return;
     }
 
+    /* DUMP_ACK is not a boundary: the host asked for this work and the guest is
+     * answering, so the gate has no say (a park here would strand a detour the host
+     * itself started, in every gate mode). Dispatch it before the gate; it does not
+     * return to the guest's ACK site — the closing restore replaces the vcpu state. */
+    if (val == SF_CP_DUMP_ACK) {
+        sf_dump_ack();
+        return;
+    }
+
     /* Channel attached → the gate decides (host-driven for DISABLE/STRICT, and
      * ALLOW self-executes snapshot/restore via sf_cp_execute_and_reply from the
      * gate boundary — see gate.c). Otherwise the standalone guest-driven path
@@ -274,7 +283,7 @@ static void sf_cp_machine_done(Notifier *n, void *unused)
     /* Guest stack sampler (plan 2026-07-25-01): off unless SF_STACK_HZ is set. */
     sf_stacks_init();
 
-    /* The dump detour's framework port (plan 07-29-01 T3). After sf_stacks_init: a
+    /* The dump detour's arming knob (plan 07-29-01 T3). After sf_stacks_init: a
      * dump-window has to be able to reach an already-armed sampler. */
     sf_dump_init();
 

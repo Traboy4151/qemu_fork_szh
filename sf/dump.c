@@ -6,15 +6,13 @@
 #include "qemu/error-report.h"
 #include "qemu/main-loop.h"        /* bql_lock/bql_unlock */
 #include "qemu/notify.h"
-#include "system/memory.h"
-#include "system/address-spaces.h"
 #include "system/system.h"         /* qemu_add_exit_notifier */
 #include "system/kvm.h"            /* kvm_enabled */
-#include "hw/core/cpu.h"           /* current_cpu / first_cpu */
+#include "hw/core/cpu.h"           /* current_cpu */
 #include "sf/dump.h"
 #include "sf/shm.h"
 #include "sf/checkpoint.h"         /* sf_checkpoint_restore */
-#include "sf/kvm_tsc.h"            /* sf_kvm_skip_checkpoint_outl */
+#include "sf/kvm_tsc.h"            /* sf_kvm_get_rip: the same-site invariant */
 #include "sf/control/channel.h"    /* sf_control_active */
 #include "sf/control/gate.h"       /* sf_gate_resume_boundary / sf_restore_fail */
 #include "sf/perf/stacks.h"        /* sf_stacks_dump_window: the sampler's side */
@@ -69,15 +67,20 @@ void sf_dump_offer_hint(uint32_t node_id)
     sf_dump_request(node_id);
 }
 
-/* DUMP_ACK: read the payload out of the region, land it, close the window, and
- * restore back to the node the detour started from. */
-static void sf_dump_collect_and_return(void)
+void sf_dump_ack(void)
 {
     uint8_t *ctl = sf_shm_ctl();
     GError *gerr = NULL;
     uint32_t len;
     bool take_bql;
+    uint64_t ack_rip = 0;
 
+    /* current_cpu is non-NULL only on a vcpu thread inside its exit handler — the
+     * boundary property the restore below depends on (same as sf_cp_write). */
+    if (!current_cpu) {
+        error_report("sf-dump: DUMP_ACK on NON-VCPU-THREAD");
+        exit(1);
+    }
     if (!g_window_open) {
         /* Nobody asked. The guest only ACKs after consuming a control word we wrote,
          * and the closing restore rolls its vcpu back past the ACK site, so a second
@@ -108,11 +111,14 @@ static void sf_dump_collect_and_return(void)
             "node=%u\n", len, g_dump_path, g_dumps_done, g_back_to);
 
     /* Back to the node. Same vcpu-thread restore the gate's `r` does (BQL only
-     * around the engine call), plus one thing cold start also needs and a same-outl
-     * restore does not: the pending PIO completion belongs to THIS outl, so KVM's
-     * complete_fast_pio_out sees a moved RIP (kvm_is_linear_rip fails) and skips its
-     * skip — the guest would re-execute the checkpoint outl and issue a second
-     * SNAPSHOT. Advance past it ourselves, exactly like sf_cold_start. */
+     * around the engine call). Nothing skips the RIP by hand here: the ACK came off
+     * the single-site checkpoint outl and the restore lands the vcpu on that same
+     * outl, so KVM's complete_fast_pio_out finds the RIP unmoved and completes the
+     * pending PIO itself — exactly like a RESTORE issued from that site. (Cold start
+     * is the case that does need the manual skip: no PIO is in flight there.) */
+    if (kvm_enabled()) {
+        ack_rip = sf_kvm_get_rip(current_cpu);
+    }
     take_bql = !bql_locked();
     if (take_bql) {
         bql_lock();
@@ -125,46 +131,26 @@ static void sf_dump_collect_and_return(void)
         sf_restore_fail(g_back_to, "dump detour: restore back to the dump node");
         return;
     }
-    if (kvm_enabled() && sf_kvm_skip_checkpoint_outl(first_cpu) < 0) {
-        error_report("sf-dump: restored RIP is not the checkpoint outl — refusing to "
-                     "resume (a second SNAPSHOT would be issued)");
-        exit(1);
+    /* THE invariant the missing skip rests on: the ACK site and the restored site
+     * are the same instruction. If a future caller ever ACKs from another outl (a
+     * second sf_cp copy in another process, a kernel-side one), KVM would silently
+     * decline to complete the PIO and the guest would re-execute the checkpoint
+     * outl — a second SNAPSHOT, or an "unknown cmd" if the node id is not one.
+     * Loud here beats debugging a tree that grew a node. */
+    if (kvm_enabled()) {
+        uint64_t node_rip = sf_kvm_get_rip(current_cpu);
+        if (ack_rip != node_rip) {
+            error_report("sf-dump: DUMP_ACK came from RIP 0x%" PRIx64 " but the dump "
+                         "node resumes at 0x%" PRIx64 " — the ACK must be issued from "
+                         "the checkpoint outl (sf_cp), or the guest will replay it",
+                         ack_rip, node_rip);
+            exit(1);
+        }
     }
     if (sf_control_active()) {
         sf_gate_resume_boundary();   /* the boundary's resume exit: state + fresh deadline */
     }
 }
-
-static void sf_dump_port_write(void *opaque, hwaddr addr, uint64_t val,
-                               unsigned size)
-{
-    /* current_cpu is non-NULL only on a vcpu thread inside its exit handler — the
-     * boundary property the restore below depends on (same as sf_cp_write). */
-    if (!current_cpu) {
-        error_report("sf-dump: framework signal %" PRIu64 " on NON-VCPU-THREAD", val);
-        exit(1);
-    }
-    if (val != SF_FW_DUMP_ACK) {
-        error_report("sf-dump: unknown framework signal %" PRIu64, val);
-        exit(1);
-    }
-    sf_dump_collect_and_return();
-}
-
-static uint64_t sf_dump_port_read(void *opaque, hwaddr addr, unsigned size)
-{
-    return 0;   /* write-only channel; the host's answer is the restore itself */
-}
-
-static const MemoryRegionOps sf_dump_ops = {
-    .read = sf_dump_port_read,
-    .write = sf_dump_port_write,
-    .valid.min_access_size = 1,
-    .valid.max_access_size = 4,
-    .endianness = DEVICE_LITTLE_ENDIAN,
-};
-
-static MemoryRegion sf_fw_io;
 
 /* A window still open at exit means the task went out and the guest never answered
  * (a guest that does not consume the control word). Loud, because the symptom
@@ -185,21 +171,10 @@ void sf_dump_init(void)
 {
     const char *p = getenv("SF_MAPS_DUMP");
 
-    /* The port is registered either way: an ACK that arrives without a task must be
-     * loud, and dropping the write into unassigned I/O would be silence. It stays
-     * inert unless armed — nothing writes it until a task goes out. */
-    memory_region_init_io(&sf_fw_io, NULL, &sf_dump_ops, NULL, "sf-framework",
-                          SF_FW_PORT_SIZE);
-    /* Same BQL-free dispatch as sf-checkpoint: the handler takes the BQL itself
-     * around the restore. */
-    memory_region_enable_lockless_io(&sf_fw_io);
-    memory_region_add_subregion(get_system_io(), SF_FW_PORT, &sf_fw_io);
-
     if (!p || !*p) {
         return;   /* disarmed */
     }
     g_dump_path = p;
     qemu_add_exit_notifier(&sf_dump_exit_notifier);
-    fprintf(stderr, "sf-dump: armed -> %s (framework port 0x%x)\n", g_dump_path,
-            SF_FW_PORT);
+    fprintf(stderr, "sf-dump: armed -> %s\n", g_dump_path);
 }

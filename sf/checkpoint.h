@@ -22,6 +22,16 @@
  * code (see sf_exit_now). It shares the single outl site: that rule protects
  * RESTORE's longjmp target, and EXIT neither returns nor touches the tree. */
 #define SF_CP_EXIT       3
+/* DUMP_ACK: "the dump is in the control segment, come get it" — the guest's answer
+ * to a dump task (sf/dump.h). It shares the single outl site for the mirror image of
+ * RESTORE's reason: the detour ends in a restore back to the dump node, which lands
+ * the vcpu on THIS outl, so KVM's complete_fast_pio_out sees an unmoved RIP and
+ * completes the pending PIO itself. From any other outl address the host would have
+ * to advance the RIP by hand or the guest would replay the checkpoint outl.
+ * It is NOT a boundary: sf_cp_write dispatches it before the gate (the framework is
+ * answering itself, not the guest expressing intent) and it has no reply — the
+ * restore is the answer. */
+#define SF_CP_DUMP_ACK   4
 
 /* SNAPSHOT's ebx: the dump hint — "this boundary is a good place to dump" (the
  * framework's dump detour, sf/dump.h). Ignored unless dumping is armed, and honoring

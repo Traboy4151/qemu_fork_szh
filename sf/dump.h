@@ -7,9 +7,9 @@
  *
  *   SNAPSHOT boundary (guest hint / host `D`) -> write the control word + open the
  *   dump-window -> continue -> guest consume-and-clears, walks /proc/<pid>/maps,
- *   writes the framework control segment -> DUMP_ACK -> host reads it out of the
- *   memfd, lands it as a base-level artifact, closes the window -> RESTORE back to
- *   that node.
+ *   writes the framework control segment -> DUMP_ACK (SF_CP_DUMP_ACK on the single-
+ *   site outl, sf/checkpoint.h) -> host reads it out of the memfd, lands it as a
+ *   base-level artifact, closes the window -> RESTORE back to that node.
  *
  * Mechanically it IS a continue: one control word before, one ACK after. The shape
  * explains three things at once — the payload must live in the no_restore framework
@@ -26,16 +26,7 @@
 #ifndef SF_DUMP_H
 #define SF_DUMP_H
 
-/* Framework signal port: the guest's "I put the dump there, come get it". Right
- * after SF_CP_PORT's 4 bytes, and deliberately NOT on it — the framework's own
- * signals are not a kind of checkpoint (arch/control-channel.md「框架命令与
- * checkpoint 那几个命令码完全分开」), and DUMP_ACK has no returns_twice semantics,
- * so sharing sf_cp's single site would only inherit the longjmp constraints. */
-#define SF_FW_PORT       0x524
-#define SF_FW_PORT_SIZE  4
-#define SF_FW_DUMP_ACK   1u
-
-/* Register the framework port. Call once at machine_init_done, after
+/* Read SF_MAPS_DUMP (the arming knob). Call once at machine_init_done, after
  * sf_stacks_init (a dump-window has to be able to reach the sampler) — sf/checkpoint.c. */
 void sf_dump_init(void);
 
@@ -58,5 +49,12 @@ void sf_dump_offer_hint(uint32_t node_id);
  * to" — and checks sf_dump_armed() itself so it can answer 'e dump-not-armed'), the
  * guest-hint path goes through sf_dump_offer_hint above. */
 void sf_dump_request(uint32_t node_id);
+
+/* The guest answered: read the payload out of the region, land it, close the window
+ * and restore back to the node the detour started from. Called from the vcpu-thread
+ * port write on SF_CP_DUMP_ACK (sf/checkpoint.c), BEFORE the gate — this is the
+ * framework answering itself, not a guest boundary the gate gets a say in.
+ * Does not return to the guest's ACK site: the restore replaces the vcpu state. */
+void sf_dump_ack(void);
 
 #endif /* SF_DUMP_H */

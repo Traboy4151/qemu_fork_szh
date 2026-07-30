@@ -47,6 +47,11 @@ void sf_kvm_put_rax(CPUState *cs, uint64_t value);
 /* Read the guest's %RBX (pull from KVM first). */
 uint64_t sf_kvm_get_rbx(CPUState *cs);
 
+/* Read the guest's %RIP (pull from KVM first). At a PIO exit it still points AT the
+ * outl; the dump detour uses it to assert the ACK site and the restored site are the
+ * same instruction (sf/dump.c). */
+uint64_t sf_kvm_get_rip(CPUState *cs);
+
 /* Cold-start has already completed the checkpoint I/O in the host. Verify that
  * the restored RIP points at `outl %eax,%dx` (opcode 0xEF), then advance past
  * it so resume does not issue a second SNAPSHOT. */

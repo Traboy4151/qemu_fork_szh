@@ -3963,6 +3963,16 @@ uint64_t sf_kvm_get_rbx(CPUState *cs)
     return X86_CPU(cs)->env.regs[R_EBX];
 }
 
+/* Read the guest's %RIP (pull from KVM first). At a PIO exit this is the outl
+ * instruction itself — KVM skips it on the way back in, not before the exit — so
+ * the dump detour can compare its ACK site against the site the closing restore
+ * lands on (sf/dump.c). */
+uint64_t sf_kvm_get_rip(CPUState *cs)
+{
+    cpu_synchronize_state(cs);
+    return X86_CPU(cs)->env.eip;
+}
+
 int sf_kvm_skip_checkpoint_outl(CPUState *cs)
 {
     struct kvm_regs regs;
