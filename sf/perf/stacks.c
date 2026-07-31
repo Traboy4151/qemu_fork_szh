@@ -356,6 +356,8 @@ void sf_stacks_init(void)
                 arm.koff_comm_len = (uint32_t)v;
             } else if (!strcmp(key, "task_stack")) {
                 arm.koff_task_stack = (uint32_t)v;
+            } else if (!strcmp(key, "task_tgid")) {
+                arm.koff_task_tgid = (uint32_t)v;
             }
         }
         /* pcpu_hot at 0 would be as wrong as a missing key (it is a real per-cpu
@@ -363,8 +365,11 @@ void sf_stacks_init(void)
          * task_stack (plan 2026-07-31-03) has no such exception: struct
          * thread_info must be task_struct's first member (asm reads it that
          * way), so `stack` right after it is never legitimately at offset 0. */
+        /* task_tgid shares task_stack's no-zero-exception argument: struct
+         * thread_info is task_struct's first member, so no real field after
+         * it sits at offset 0. */
         if (!arm.koff_pcpu_hot || !arm.koff_group_leader || !arm.koff_task_comm ||
-            !arm.koff_comm_len || !arm.koff_task_stack) {
+            !arm.koff_comm_len || !arm.koff_task_stack || !arm.koff_task_tgid) {
             error_report("sf-stacks: %s is missing offsets (regenerate with "
                          "tools/sf/analysis/gen_kernel_offsets.py)", koff_path);
             exit(1);

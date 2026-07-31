@@ -28,7 +28,7 @@ typedef struct {
 } SfUtabHdr;
 
 typedef struct {
-    char     comm[16];       /* NUL-padded, truncated to 15 + NUL — same as SFIDENT1 */
+    char     comm[16];       /* NUL-padded, truncated to 15 + NUL — same as the SFIDENT section */
     uint32_t route_off;      /* index of this comm's first route in routes[] */
     uint32_t route_cnt;
 } SfUtabComm;

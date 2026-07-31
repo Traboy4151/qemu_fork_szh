@@ -743,6 +743,11 @@ struct kvm_sf_stack_arm {
 	 * really the one the walker is standing on — see KVM_SF_IDENT_MISATTRIB
 	 * below. Required when ident_mode != OFF, same as the fields above. */
 	__u32 koff_task_stack;
+	/* `tgid` within struct task_struct: the process id stored per ident
+	 * slot (kvm_sf_ident.tgid). Read off the group leader together with
+	 * comm, so it is covered by the same switch-window anchor check.
+	 * Required when ident_mode != OFF, same as the fields above. */
+	__u32 koff_task_tgid;
 };
 
 #define KVM_SF_COMM_LEN 16
@@ -763,6 +768,14 @@ struct kvm_sf_ident {
 					 * process name — a maps dump is keyed by
 					 * /proc/<tgid>/, so a thread's own comm
 					 * (raftstore-1-0) would not match it */
+	__u32 tgid;			/* the process id (task->tgid): cr3 only names
+					 * an address space and pgd pages get recycled;
+					 * tgid pins WHICH process, incl. same-comm
+					 * instances (two tidb-server). In EXACT mode it
+					 * is part of the slot match key, so a recycled
+					 * pgd reused by a same-name process still opens
+					 * a fresh slot instead of merging. */
+	__u32 pad;
 };
 
 /* plan 2026-07-31-03: switch-window identity consistency check. Sentinel value

@@ -47,8 +47,10 @@
 #define SF_STACK_FILE_MAGIC "SFSTACK7"
 #define SF_STACK_FILE_TRAILER_MAGIC "SFSTKEND"
 /* Identity section: written after the trailer, so a reader that only knows records +
- * trailer still stops in the right place. Absent when identity resolution was off. */
-#define SF_STACK_FILE_IDENT_MAGIC "SFIDENT1"
+ * trailer still stops in the right place. Absent when identity resolution was off.
+ * SFIDENT2: entries grew a tgid (struct kvm_sf_ident, 24 -> 32 bytes); readers keep
+ * SFIDENT1 (no tgid) parseable — the sections are archives, unlike SFSTACK records. */
+#define SF_STACK_FILE_IDENT_MAGIC "SFIDENT2"
 
 typedef struct {
     char     magic[8];      /* SF_STACK_FILE_MAGIC, no NUL */
@@ -73,7 +75,7 @@ typedef struct {
     uint64_t dropped;        /* cumulative ring-full drops (kernel-side) */
 } SfStackFileTrailer;
 
-/* Identity section header, then `count` x struct kvm_sf_ident (cr3 + comm). A
+/* Identity section header, then `count` x struct kvm_sf_ident (cr3 + comm + tgid). A
  * sample's `ident` indexes this array directly; slot 0 is reserved as "unknown"
  * (identity off, or the comm read failed its sanity check). Slots are allocated
  * monotonically and never reused, so the same number means the same process for
