@@ -738,6 +738,11 @@ struct kvm_sf_stack_arm {
 	__u32 koff_group_leader; /* in: `group_leader` within struct task_struct */
 	__u32 koff_task_comm;	 /* in: `comm` within struct task_struct */
 	__u32 koff_comm_len;	 /* in: sizeof(comm); must be <= KVM_SF_COMM_LEN */
+	/* plan 2026-07-31-03: `stack` (the thread's kernel-stack base) within
+	 * struct task_struct. Used to verify the task read via current_task is
+	 * really the one the walker is standing on — see KVM_SF_IDENT_MISATTRIB
+	 * below. Required when ident_mode != OFF, same as the fields above. */
+	__u32 koff_task_stack;
 };
 
 #define KVM_SF_COMM_LEN 16
@@ -759,6 +764,33 @@ struct kvm_sf_ident {
 					 * /proc/<tgid>/, so a thread's own comm
 					 * (raftstore-1-0) would not match it */
 };
+
+/* plan 2026-07-31-03: switch-window identity consistency check. Sentinel value
+ * for kvm_sf_stack_sample.ident, guaranteed to never collide with a real slot
+ * (slots are < KVM_SF_IDENT_MAX == 1024, this is the top of the u16 range).
+ *
+ * Context: during __switch_to_asm..__switch_to+0x15c, rsp/rbp/cr3 already
+ * belong to the INCOMING task but gs:current_task still names the OUTGOING
+ * one (tools/sf/arch/stack-sampler.md 「已知边界」/「[未落地] 切换窗身份修法」
+ * candidate A) — a sample taken in that window gets a call chain that is
+ * real, tagged with the wrong process. The walker catches this before
+ * committing a slot: after reading current_task it also reads task->stack
+ * and checks task->stack + THREAD_SIZE − sizeof(struct pt_regs) against the
+ * pt_regs address it independently recovered at the user/kernel boundary
+ * crossing (register-frame CFA, or the top-of-stack shortcut) — those two
+ * MUST agree when current_task names the task the walker is actually
+ * standing on. A mismatch means the window was hit; the sample's frames stay
+ * intact (nothing about the chain is wrong), only its identity is withheld
+ * — this sentinel is stamped instead of a slot, and the sample does NOT open
+ * a new (cr3, comm) entry in the ident table. Distinguished on purpose from
+ * ident == 0 ("unknown" — armed differently, empty chain, all-kernel chain,
+ * or a genuine unreadable comm; see stack-sampler.md's four-way ident==0
+ * split) so downstream can bucket it apart rather than fold it into
+ * [unresolved]. Crossings with NO pt_regs to check against (the syscall
+ * entry/exit window — see the walker's third-crossing comment) are not
+ * run through this check at all: they resolve normally and are counted
+ * separately via kvm_sf_stack_harvest.ident_no_anchor. */
+#define KVM_SF_IDENT_MISATTRIB	0xffffu
 
 struct kvm_sf_stack_harvest {
 	__u64 buf;	/* in: user struct kvm_sf_stack_sample[cap] */
@@ -837,6 +869,17 @@ struct kvm_sf_stack_harvest {
 				 * (comm failed its sanity check, or the table was
 				 * full). Nonzero with ident_mode != OFF means some
 				 * user frames cannot be attributed to a process. */
+	/* plan 2026-07-31-03: switch-window consistency check (KVM_SF_IDENT_MISATTRIB
+	 * above). Split from ident_miss on purpose — a miss is "could not read a
+	 * comm"; a misattrib is "read a perfectly good comm for the wrong task". */
+	__u64 ident_misattrib;	/* out: task->stack vs. crossing pt_regs mismatched —
+				 * identity withheld, sample stamped
+				 * KVM_SF_IDENT_MISATTRIB rather than a slot */
+	__u64 ident_no_anchor;	/* out: crossed into user mode with no pt_regs to
+				 * check against (the syscall entry/exit window —
+				 * see the walker's third-crossing comment); resolved
+				 * normally (not counted in ident_misattrib), counted
+				 * here so the check's blind spot stays visible */
 };
 
 /* for KVM_SET_SIGNAL_MASK */

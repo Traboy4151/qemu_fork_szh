@@ -30,6 +30,12 @@ static uint64_t   g_written;
 static struct kvm_sf_ident g_ident[KVM_SF_IDENT_MAX];
 static uint32_t   g_ident_count;
 static uint64_t   g_ident_miss;
+/* plan 2026-07-31-03: switch-window consistency check counters (see
+ * KVM_SF_IDENT_MISATTRIB in linux-headers/linux/kvm.h). Same
+ * read-every-drain-keep-the-last-value pattern as g_ident_miss above —
+ * these are KVM-side cumulative counters, not deltas. */
+static uint64_t   g_ident_misattrib;
+static uint64_t   g_ident_no_anchor;
 static uint32_t   g_ident_mode;   /* KVM_SF_IDENT_* as armed */
 
 static void sf_stacks_drain(void)
@@ -63,6 +69,8 @@ static void sf_stacks_drain(void)
         }
         g_ident_count = h.ident_count;
         g_ident_miss = h.ident_miss;
+        g_ident_misattrib = h.ident_misattrib;
+        g_ident_no_anchor = h.ident_no_anchor;
         if (!h.count) {
             return;
         }
@@ -232,6 +240,19 @@ bool sf_stacks_flush(void)
         }
         fprintf(stderr, "sf-stacks: %u process identities (%" PRIu64 " samples "
                 "unresolved)\n", g_ident_count, g_ident_miss);
+        /* plan 2026-07-31-03: switch-window consistency check verdict. Shout
+         * like the frame-table/top-of-stack counters above, not a trailer
+         * field — same "diagnostic, not part of the sample stream" treatment
+         * as g_ident_miss just above. misattrib withheld a real chain's
+         * identity on purpose (see KVM_SF_IDENT_MISATTRIB); no_anchor is the
+         * check's known blind spot (the syscall entry/exit crossing has no
+         * pt_regs to verify against) passing through unchecked. */
+        if (g_ident_misattrib || g_ident_no_anchor) {
+            fprintf(stderr, "sf-stacks: switch-window check: %" PRIu64
+                    " misattributed (identity withheld), %" PRIu64
+                    " crossed with no anchor to check (resolved anyway)\n",
+                    g_ident_misattrib, g_ident_no_anchor);
+        }
     }
     fprintf(stderr, "sf-stacks: wrote %" PRIu64 " samples (%" PRIu64 " dump-window "
             "markers)\n", g_written, g_markers);
@@ -333,12 +354,17 @@ void sf_stacks_init(void)
                 arm.koff_task_comm = (uint32_t)v;
             } else if (!strcmp(key, "task_comm_len")) {
                 arm.koff_comm_len = (uint32_t)v;
+            } else if (!strcmp(key, "task_stack")) {
+                arm.koff_task_stack = (uint32_t)v;
             }
         }
         /* pcpu_hot at 0 would be as wrong as a missing key (it is a real per-cpu
-         * offset), current_task at 0 is legitimately its first member. */
+         * offset), current_task at 0 is legitimately its first member.
+         * task_stack (plan 2026-07-31-03) has no such exception: struct
+         * thread_info must be task_struct's first member (asm reads it that
+         * way), so `stack` right after it is never legitimately at offset 0. */
         if (!arm.koff_pcpu_hot || !arm.koff_group_leader || !arm.koff_task_comm ||
-            !arm.koff_comm_len) {
+            !arm.koff_comm_len || !arm.koff_task_stack) {
             error_report("sf-stacks: %s is missing offsets (regenerate with "
                          "tools/sf/analysis/gen_kernel_offsets.py)", koff_path);
             exit(1);
