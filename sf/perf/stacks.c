@@ -8,6 +8,7 @@
 #include "system/kvm.h"
 #include "system/system.h"   /* qemu_add_exit_notifier: final drain */
 #include "sf/perf/stacks.h"
+#include "sf/perf/utab.h"
 
 #define SF_STACK_BATCH 4096    /* samples drained per ioctl (~2.4 MB at 600 B/record) */
 
@@ -390,6 +391,13 @@ void sf_stacks_init(void)
         fprintf(stderr, "sf-stacks: frame table %s (%zu bytes)\n",
                 ftab_path, (size_t)blob_len);
     }
+
+    /* plan 2026-07-29-02 T8.2: the user-space frame table union (SFUTAB1), one
+     * upload covering every binary the maps artifact knows about. Same "unset is
+     * legal, set-but-broken is fatal" convention as SF_FRAME_TABLE above; see
+     * sf/perf/utab.h. Must land before KVM_SF_STACK_ARM for the same reason the
+     * kernel table does — KVM only accepts a table upload while disarmed. */
+    sf_utab_init();
 
     /* plan 2026-07-26-02: arm BEFORE the header write (was after) — the header
      * now carries the arm baseline/tsc_khz, which only exist once armed. */

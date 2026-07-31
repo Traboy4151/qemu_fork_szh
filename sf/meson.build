@@ -5,6 +5,7 @@ system_ss.add(files(
   'dump.c',
   'perf/hwcounters.c',
   'perf/stacks.c',
+  'perf/utab.c',
   'control/channel.c',
   'control/gate.c',
   'control/config.c',

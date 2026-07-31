@@ -1727,6 +1727,18 @@ struct kvm_sf_frame_table {
  * No-op under KVM_SF_IDENT_EXACT, which never consults the cache. */
 #define KVM_SF_IDENT_FLUSH           _IO(KVMIO, 0xf2)
 
+/* sf user-space frame tables (plan 2026-07-29-02 T8.2): one SFUTAB1 union blob
+ * (per-comm directory + routes + per-binary interval tables) uploaded once by
+ * QEMU before arming. Route key is comm (resolved online via the ident
+ * mechanism); cr3 is only the entry point. See tools/sf/arch/stack-sampler.md
+ * "SFUTAB1 契约". */
+struct kvm_sf_user_frame_table {
+	__u64 blob;	/* in: user pointer to the SFUTAB1 image; 0 = drop */
+	__u32 len;	/* in: image bytes (0 with blob=0 to drop) */
+	__u32 pad;
+};
+#define KVM_SF_USER_FRAME_TABLE      _IOW(KVMIO, 0xf3, struct kvm_sf_user_frame_table)
+
 /* Available with KVM_CAP_HYPERV_CPUID (vcpu) / KVM_CAP_SYS_HYPERV_CPUID (system) */
 #define KVM_GET_SUPPORTED_HV_CPUID _IOWR(KVMIO, 0xc1, struct kvm_cpuid2)
 
