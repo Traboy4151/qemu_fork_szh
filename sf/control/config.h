@@ -21,6 +21,11 @@
  *                          the guest is powerless, so fail loud at the host level.
  *   SF_COLD_START_ON_BOOT  1 = auto cold-start at boot; 0 = fresh boot (default 0)
  *   SF_INITIAL_NODE        cold-start restore target node id (default 0)
+ *   SF_OFFER_DIR           OFFER self-execute sink dir (empty = default: park and
+ *                          hand a memfd fd to the host). Set + gate ALLOW ⇒ an
+ *                          SF_CP_OFFER lands as <dir>/offer-n<node>-i<seq>.bin on
+ *                          the vcpu thread and the guest resumes without a host
+ *                          round-trip (arch/control-channel.md「大块数据出境」).
  *
  * Include qemu/osdep.h before this header. Clean-room: no QEMU-Nyx code.
  */
@@ -45,6 +50,7 @@ typedef struct {
     SfRestoreFailPolicy restore_fail_policy;
     bool          cold_start_on_boot;
     uint32_t      initial_node;
+    char          offer_dir[1024];   /* OFFER self-execute sink; empty = hand fd */
     /* sf-shm HEADER source (single-source: QEMU stamps these into the region).
      * SF_TSC_KHZ = guest-believed TSC kHz; SF_TSC_SCALE = perceived-time scale. */
     uint64_t      tsc_khz;

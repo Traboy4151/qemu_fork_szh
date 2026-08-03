@@ -61,6 +61,7 @@ void sf_config_load(void)
     }
     copy_env_str(sf_cfg.common_dir, sizeof(sf_cfg.common_dir), "SF_COMMON_DIR");
     copy_env_str(sf_cfg.private_dir, sizeof(sf_cfg.private_dir), "SF_PRIVATE_DIR");
+    copy_env_str(sf_cfg.offer_dir, sizeof(sf_cfg.offer_dir), "SF_OFFER_DIR");
 
     const char *t = getenv("SF_RESUME_TIMEOUT_MS");
     sf_cfg.resume_timeout_ms = (t && t[0]) ? g_ascii_strtoll(t, NULL, 10) : 0;

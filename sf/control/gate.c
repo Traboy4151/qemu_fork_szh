@@ -259,16 +259,24 @@ bool sf_gate_boundary_enter(uint64_t val)
 
     if (val == SF_CP_OFFER) {
         /* Guest-initiated bulk export (arch/control-channel.md「大块数据出境」):
-         * the fifth guest intent, uniform across all 3 gate modes — like EXIT it
-         * does not touch the state tree, so unlike SNAPSHOT/RESTORE it never
-         * self-executes under ALLOW and never crashes STRICT. Every mode already
-         * parks an unrecognized boundary value as a checkpoint (the switch below);
-         * OFFER just carries a richer reply (status + fd) instead of the bare
-         * 'c'. sf_offer_boundary reads (VA,len) from the sf-shm framework control
-         * segment, builds the memfd on this vcpu thread, and parks via
-         * sf_gate_park_offer — the ①b guest-intent guard in sf_gate_boundary_cmd
-         * already treats a bare continue as OFFER's normal close (SF_CP_OFFER
-         * matches none of RESTORE/EXIT/un-parked-SNAPSHOT). */
+         * the fifth guest intent. It does not touch the state tree, so it never
+         * crashes STRICT. Two sinks (sf/offer.h):
+         * - SF_OFFER_DIR set + ALLOW: self-execute — the range lands as a file on
+         *   this vcpu thread, no reply frame, no park; resume exactly like ALLOW's
+         *   SNAPSHOT/RESTORE self-execution (the「落盘落法」: a self-driven dump
+         *   loop pays no per-round host round-trip).
+         * - otherwise (DISABLE/STRICT, or ALLOW without the dir): park as a
+         *   checkpoint like any unrecognized boundary value, just with a richer
+         *   reply (status + memfd fd) instead of the bare 'c'.
+         * Both read (VA,len) from the sf-shm framework control segment on this
+         * vcpu thread; the ①b guest-intent guard in sf_gate_boundary_cmd already
+         * treats a bare continue as OFFER's normal close (SF_CP_OFFER matches
+         * none of RESTORE/EXIT/un-parked-SNAPSHOT). */
+        if (mode == SF_CTL_GATE_ALLOW && sf_config()->offer_dir[0]) {
+            sf_offer_selfexec();
+            sf_gate_resume_boundary();
+            return true;
+        }
         sf_offer_boundary();
         return false;
     }

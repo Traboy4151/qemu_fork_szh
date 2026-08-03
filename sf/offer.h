@@ -6,9 +6,15 @@
  *   guest stages (VA,len) in the sf-shm framework control segment (SF_SHM_CTL_
  *   OFFER_VA_OFF/LEN_OFF, sf/shm.h) -> outl SF_CP_OFFER (sf/checkpoint.h) -> QEMU,
  *   ON THE VCPU'S OWN THREAD (inside the outl write handler), translates the range
- *   page by page into host-address iovecs and pwritev()s them into a freshly built
- *   memfd -> parks at a checkpoint boundary and replies SF_ST_OFFER with the memfd
- *   riding the same frame via SCM_RIGHTS -> host recvmsg's the fd, mmaps, reads, closes.
+ *   page by page into host-address iovecs and pwritev()s them into a target fd.
+ *   Two sinks, picked at the gate intercept (sf_gate_boundary_enter):
+ *   - hand-off (default): a freshly built memfd -> park at a checkpoint boundary,
+ *     reply SF_ST_OFFER with the memfd riding the same frame via SCM_RIGHTS ->
+ *     host recvmsg's the fd, mmaps, reads, closes;
+ *   - self-execute (SF_OFFER_DIR set + gate ALLOW): an O_EXCL-created file
+ *     <dir>/offer-n<node>-i<seq>.bin -> no reply frame, no park, the guest
+ *     resumes — saves the per-round host round-trip for self-driven dump loops
+ *     (arch/control-channel.md「大块数据出境」落盘落法).
  *
  * The transfer keeps NO intermediate buffer (the kernel copies guest RAM straight
  * into the target fd), which is only sound because the guest is stopped and no
@@ -40,5 +46,11 @@
  * never a silent truncation or a soft protocol error the guest could mistake for
  * success. */
 void sf_offer_boundary(void);
+
+/* The self-execute sink (SF_OFFER_DIR + ALLOW; caller = the same OFFER intercept,
+ * which then resumes the boundary itself — this one does NOT park). Same vcpu-
+ * thread requirement and the same fail-loud discipline as sf_offer_boundary;
+ * additionally an existing target file is a fail-stop (O_EXCL — never mix runs). */
+void sf_offer_selfexec(void);
 
 #endif /* SF_OFFER_H */

@@ -11,8 +11,9 @@
 #include "system/hw_accel.h"       /* cpu_synchronize_state */
 #include "sf/offer.h"
 #include "sf/shm.h"
-#include "sf/snap/node.h"          /* sf_gpa_to_host */
+#include "sf/snap/node.h"          /* sf_gpa_to_host, sf_active */
 #include "sf/control/gate.h"       /* sf_gate_park_offer */
+#include "sf/control/config.h"     /* sf_config()->offer_dir (self-execute sink) */
 
 /* 64 MiB — "guest 报个荒唐的 len 会打爆 host 内存" (arch/control-channel.md). Not a
  * hard ABI constant, just a sane default; SF_OFFER_MAX_BYTES overrides it (same
@@ -150,13 +151,13 @@ out:
     return ret;
 }
 
-void sf_offer_boundary(void)
+/* Read + validate the guest-staged (VA,len) descriptor from the sf-shm framework
+ * control segment. Shared by both sinks (memfd hand-off / self-execute file);
+ * every failure is fail-loud exit(1) — see the trust-boundary comments inline. */
+static void sf_offer_read_desc(uint64_t *va, uint32_t *len)
 {
     uint8_t *ctl = sf_shm_ctl();
-    uint64_t va;
-    uint32_t len, cap;
-    int fd;
-    Error *err = NULL;
+    uint32_t cap;
 
     if (!ctl) {
         /* The guest issued OFFER but there is no sf-shm region to have staged
@@ -165,19 +166,29 @@ void sf_offer_boundary(void)
         error_report("sf-offer: SF_CP_OFFER with no sf-shm region");
         exit(1);
     }
-    memcpy(&va, ctl + SF_SHM_CTL_OFFER_VA_OFF, sizeof(va));
-    memcpy(&len, ctl + SF_SHM_CTL_OFFER_LEN_OFF, sizeof(len));
+    memcpy(va, ctl + SF_SHM_CTL_OFFER_VA_OFF, sizeof(*va));
+    memcpy(len, ctl + SF_SHM_CTL_OFFER_LEN_OFF, sizeof(*len));
 
     /* Trust boundary: the guest wrote both fields. A bogus length must not turn
-     * into an oversized memfd (host OOM) or an empty transfer that looks like
-     * success. Fail-loud, not a silent clamp — the ADR is explicit that this is
-     * not in the simplification budget. */
+     * into an oversized memfd/file (host OOM / disk bomb) or an empty transfer
+     * that looks like success. Fail-loud, not a silent clamp — the ADR is
+     * explicit that this is not in the simplification budget. */
     cap = sf_offer_max_bytes();
-    if (len == 0 || len > cap) {
+    if (*len == 0 || *len > cap) {
         error_report("sf-offer: SF_CP_OFFER len=%u out of (0, %u] (SF_OFFER_MAX_BYTES)",
-                     len, cap);
+                     *len, cap);
         exit(1);
     }
+}
+
+void sf_offer_boundary(void)
+{
+    uint64_t va;
+    uint32_t len;
+    int fd;
+    Error *err = NULL;
+
+    sf_offer_read_desc(&va, &len);
 
     fd = qemu_memfd_create("sf-offer", len, false, 0, 0, &err);
     if (fd < 0) {
@@ -189,4 +200,43 @@ void sf_offer_boundary(void)
         exit(1);   /* the helper already reported which page/call failed */
     }
     sf_gate_park_offer(len, fd);   /* takes ownership of fd: sends it, then closes it */
+}
+
+void sf_offer_selfexec(void)
+{
+    /* Per-node dump sequence numbers (「多次 dump 依次编号」— the reconciliation
+     * key is (node, seq), so the counter is per node, not process-global). Host
+     * process memory: naturally NO_RESTORE, survives every guest restore. */
+    static GHashTable *seq_by_node;
+    uint32_t node = sf_active ? sf_active->id : 0;
+    uint64_t va;
+    uint32_t len, seq;
+    char *path;
+    int fd;
+
+    sf_offer_read_desc(&va, &len);
+
+    if (!seq_by_node) {
+        seq_by_node = g_hash_table_new(NULL, NULL);
+    }
+    seq = GPOINTER_TO_UINT(g_hash_table_lookup(seq_by_node, GUINT_TO_POINTER(node)));
+    g_hash_table_insert(seq_by_node, GUINT_TO_POINTER(node), GUINT_TO_POINTER(seq + 1));
+
+    /* O_EXCL: a colliding name means a stale run's products are being mixed into
+     * this one — refuse loudly (跑挂现场不许删 / non-empty-out fail-stop discipline),
+     * never overwrite experiment data. */
+    path = g_strdup_printf("%s/offer-n%u-i%u.bin", sf_config()->offer_dir, node, seq);
+    fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    if (fd < 0) {
+        error_report("sf-offer: open(%s): %s", path, strerror(errno));
+        exit(1);
+    }
+    if (sf_offer_write_guest(fd, va, len) < 0) {
+        close(fd);
+        exit(1);
+    }
+    close(fd);
+    fprintf(stderr, "sf-offer: self-executed %u bytes -> %s (node=%u seq=%u)\n",
+            len, path, node, seq);
+    g_free(path);
 }
