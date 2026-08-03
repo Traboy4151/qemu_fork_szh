@@ -6,9 +6,12 @@
 #include "qemu/error-report.h"
 #include "qemu/memfd.h"
 #include "qapi/error.h"
-#include "hw/core/cpu.h"           /* current_cpu, cpu_memory_rw_debug */
+#include "exec/target_page.h"
+#include "hw/core/cpu.h"           /* current_cpu, cpu_get_phys_page_attrs_debug */
+#include "system/hw_accel.h"       /* cpu_synchronize_state */
 #include "sf/offer.h"
 #include "sf/shm.h"
+#include "sf/snap/node.h"          /* sf_gpa_to_host */
 #include "sf/control/gate.h"       /* sf_gate_park_offer */
 
 /* 64 MiB — "guest 报个荒唐的 len 会打爆 host 内存" (arch/control-channel.md). Not a
@@ -25,13 +28,134 @@ static uint32_t sf_offer_max_bytes(void)
     return SF_OFFER_MAX_DEFAULT;
 }
 
+/*
+ * Copy [va, va+len) of the current vcpu's guest address space into @fd.
+ *
+ * No intermediate buffer: each target page of the range is translated
+ * VA -> GPA (cpu_get_phys_page_attrs_debug) -> host VA (sf_gpa_to_host), the
+ * physically adjacent ones are merged, and the resulting iovec array is handed
+ * straight to pwritev(). The kernel does the one and only copy, out of guest RAM
+ * into the target fd. @fd may be a memfd or an ordinary file — nothing here
+ * assumes either.
+ *
+ * ⚠ PRECONDITION of the zero-buffer form: the host pointers must stay valid AND
+ * their contents unchanged for the whole call. That holds only because (a) we run
+ * on this vcpu's own thread with the guest stopped inside its outl, so no guest
+ * code can rewrite the pages, and (b) no restore happens in between — a restore
+ * MAP_FIXED-remaps root.ram, which swaps the pages out from under exactly these
+ * addresses. Both are properties of the ONE call site (the OFFER intercept in
+ * sf_gate_boundary_enter, before the boundary parks), not defaults: move OFFER to
+ * another point in the control flow and this has to be re-proven.
+ *
+ * pwritev (not writev) because the IOV_MAX batching below needs an explicit
+ * offset: a 16k-segment range (64 MiB of 4 KiB pages, the cap) takes 16 calls,
+ * and an implicit file offset would have to be tracked anyway.
+ *
+ * Returns 0 on success (and logs the segment/call counts), -1 after reporting why.
+ */
+static int sf_offer_write_guest(int fd, uint64_t va, uint32_t len)
+{
+    CPUState *cpu = current_cpu;
+    size_t psize = qemu_target_page_size();
+    uint64_t pmask = ~(uint64_t)(psize - 1);
+    /* One segment per target page touched is the ceiling; merging only shrinks it. */
+    int max_iov = (int)(((uint64_t)len + (va & (psize - 1)) + psize - 1) / psize);
+    struct iovec *iov = g_new(struct iovec, max_iov);
+    uint64_t addr = va;
+    uint32_t left = len;
+    int n = 0, calls = 0, i = 0, ret = -1;
+    off_t off = 0;
+
+    /* cpu_get_phys_page_attrs_debug walks the guest page tables out of the vcpu's
+     * register state (CR3 & co), so that state must be synchronized first. We are
+     * on this vcpu's own thread, so cpu_synchronize_state's run_on_cpu self-branch
+     * executes inline — that is the whole reason this path exists (offer.h). */
+    cpu_synchronize_state(cpu);
+
+    while (left > 0) {
+        MemTxAttrs attrs;
+        uint64_t page = addr & pmask;
+        hwaddr gpa = cpu_get_phys_page_attrs_debug(cpu, page, &attrs);
+        uint32_t l;
+        uint8_t *host;
+
+        if (gpa == (hwaddr)-1) {
+            error_report("sf-offer: guest VA 0x%" PRIx64 " is not mapped", addr);
+            goto out;
+        }
+        l = (uint32_t)MIN((uint64_t)left, page + psize - addr);
+        /* sf_gpa_to_host resolves against get_system_memory(), the same address
+         * space the snapshot engine walks — guest RAM by construction. A GPA that
+         * is not RAM (MMIO) has no host pointer to hand pwritev, so it fails loud
+         * rather than silently transferring zeros. */
+        host = sf_gpa_to_host(gpa + (addr - page));
+        if (!host) {
+            error_report("sf-offer: GPA 0x%" HWADDR_PRIx " (guest VA 0x%" PRIx64
+                         ") is not RAM", gpa + (addr - page), addr);
+            goto out;
+        }
+        if (n > 0 && (uint8_t *)iov[n - 1].iov_base + iov[n - 1].iov_len == host) {
+            iov[n - 1].iov_len += l;    /* host-adjacent — one segment, not two */
+        } else {
+            iov[n].iov_base = host;
+            iov[n].iov_len = l;
+            n++;
+        }
+        addr += l;
+        left -= l;
+    }
+
+    while (i < n) {
+        int cnt = MIN(n - i, IOV_MAX);
+        ssize_t w = pwritev(fd, iov + i, cnt, off);
+
+        if (w < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            error_report("sf-offer: pwritev(%d iov, off=%" PRId64 "): %s",
+                         cnt, (int64_t)off, strerror(errno));
+            goto out;
+        }
+        if (w == 0) {
+            error_report("sf-offer: pwritev wrote 0 bytes at off=%" PRId64
+                         " (%d segments left)", (int64_t)off, n - i);
+            goto out;
+        }
+        calls++;
+        off += w;
+        /* Short writes are legal: drop the fully written segments, trim the one
+         * that got cut in half, and re-issue from there. */
+        while (w > 0) {
+            if ((size_t)w >= iov[i].iov_len) {
+                w -= iov[i].iov_len;
+                i++;
+            } else {
+                iov[i].iov_base = (uint8_t *)iov[i].iov_base + w;
+                iov[i].iov_len -= (size_t)w;
+                w = 0;
+            }
+        }
+    }
+    if (off != (off_t)len) {
+        error_report("sf-offer: wrote %" PRId64 " of %u bytes", (int64_t)off, len);
+        goto out;
+    }
+    fprintf(stderr, "sf-offer: staged %u bytes from guest VA 0x%" PRIx64
+            " via %d iovec segment(s) in %d pwritev call(s) (IOV_MAX=%d)\n",
+            len, va, n, calls, (int)IOV_MAX);
+    ret = 0;
+out:
+    g_free(iov);
+    return ret;
+}
+
 void sf_offer_boundary(void)
 {
     uint8_t *ctl = sf_shm_ctl();
     uint64_t va;
     uint32_t len, cap;
     int fd;
-    void *map;
     Error *err = NULL;
 
     if (!ctl) {
@@ -60,26 +184,9 @@ void sf_offer_boundary(void)
         error_report("sf-offer: memfd_create(%u bytes): %s", len, error_get_pretty(err));
         exit(1);
     }
-    map = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (map == MAP_FAILED) {
-        error_report("sf-offer: mmap memfd (%u bytes): %s", len, strerror(errno));
+    if (sf_offer_write_guest(fd, va, len) < 0) {
         close(fd);
-        exit(1);
+        exit(1);   /* the helper already reported which page/call failed */
     }
-    /* current_cpu IS the vcpu whose outl we are inside (sf_control_boundary's
-     * caller already asserted this) — cpu_memory_rw_debug's cpu_synchronize_state
-     * therefore self-targets and executes inline (offer.h). cpu_memory_rw_debug
-     * itself walks the translation page by page internally; one call covers the
-     * whole [va, va+len) range. */
-    if (cpu_memory_rw_debug(current_cpu, va, map, len, false) != 0) {
-        error_report("sf-offer: cpu_memory_rw_debug(va=0x%" PRIx64 ", len=%u) failed "
-                     "— bad or unmapped guest VA", va, len);
-        munmap(map, len);
-        close(fd);
-        exit(1);
-    }
-    munmap(map, len);
-    fprintf(stderr, "sf-offer: staged %u bytes from guest VA 0x%" PRIx64 " into a fresh memfd\n",
-            len, va);
     sf_gate_park_offer(len, fd);   /* takes ownership of fd: sends it, then closes it */
 }
