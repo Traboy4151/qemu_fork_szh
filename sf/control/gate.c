@@ -518,8 +518,9 @@ bool sf_gate_boundary_cmd(const SfCtlCmd *cmd)
             return false;
         }
         sf_dump_request(sf_active->id);
-        /* Resume like a continue: the guest runs the dump, DUMP_ACK lands in
-         * sf/dump.c, which restores back to this node — the reply the host reads is
+        /* Resume like a continue: the guest runs the dump, its answering OFFER
+         * lands in sf/dump.c (checkpoint.c routes it there while the window is
+         * open), which restores back to this node — the reply the host reads is
          * the next boundary's. */
         sf_gate_resume_boundary();
         return true;

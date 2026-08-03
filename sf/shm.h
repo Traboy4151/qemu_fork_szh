@@ -74,47 +74,41 @@
  * Scenario code owns [SCN_OFF, SCN_OFF+scn_len) and nothing else. */
 #define SF_SHM_HEADER_LEN     64u
 
-/* The framework control segment holds a control word plus the framework's OWN
- * data — its first content is the maps dump (sf/dump.c). 16K comes from measuring
- * the filtered payload, not from a guess (2026-07-30, plan 07-29-01 T3): the
- * heaviest current topology is tidb3 at 5342 B over 8 processes (pd + 3 tikv +
- * 2 tidb + busybox + driver, ~840 B per process worst case); crdb3 is 3266 B / 5.
- * 16K ⇒ ~3.1x the heaviest measurement, i.e. room for ~19 more processes — and the
- * cost of the headroom is nil: these pages are no_restore (out of dirty tracking),
- * so it is RAM only, 28672 B of region total = 11% of the constant memmap= window.
- * Too small is NOT a silent truncation (the guest fail-stops, see sf/dump.h), but a
- * fail-stop still costs a whole run, which is what the headroom buys off. */
+/* The framework control segment: a task word at the head plus small fixed fields
+ * at the tail. Bulk data does NOT live here since 2026-08-03 (plan 2026-08-03-02):
+ * the maps dump — the segment's original payload tenant, and the reason it was
+ * sized at 16K in the first place (plan 07-29-01 T3 measured tidb3 at 5342 B) —
+ * now leaves the guest as an OFFER out of ordinary guest RAM, so the middle of
+ * the segment is unused. The 16K size stays: every persisted base's HEADER and
+ * the scenario segment's constant start are laid out against it, and the cost is
+ * nil (no_restore pages, RAM only). */
 #define SF_SHM_CTL_LEN        16384u
 #define SF_SHM_SCN_OFF        (SF_SHM_HEADER_LEN + SF_SHM_CTL_LEN)
 
 /* Inside the control segment (mirror of sfabi::shm's CTL_*, relative to CTL_OFF).
- * The control word is framework -> guest and consume-and-clear; payload len is
- * guest -> framework. Layout is framework-internal: both ends are framework code,
- * the scenario API cannot reach this segment at all. */
-#define SF_SHM_CTL_REQ_OFF     0u    /* u32 control word (0 = nothing to do) */
-#define SF_SHM_CTL_PAYLEN_OFF  4u    /* u32 payload bytes the guest wrote (dump) */
-#define SF_SHM_CTL_DATA_OFF    8u    /* payload start (dump's maps payload) */
+ * The task word is framework -> guest and consume-and-clear. Layout is framework-
+ * internal: both ends are framework code, the scenario API cannot reach this
+ * segment at all. (PAYLEN/DATA — the old dump payload area at offsets 4/8 — are
+ * retired, see the segment comment above; the offsets are left unassigned so a
+ * stale reader shows up as zeros, not as someone else's field.) */
+#define SF_SHM_CTL_REQ_OFF     0u    /* u32 task word (0 = nothing to do) */
 /* Guest->host OFFER descriptor (SF_CP_OFFER, arch/control-channel.md「大块数据出
- * 境」). Direction is the REVERSE of CTL_REQ_OFF/CTL_PAYLEN_OFF above (those are
+ * 境」). Direction is the REVERSE of CTL_REQ_OFF above (that one is
  * framework->guest, consume-and-clear): here the GUEST writes fresh before every
  * OFFER outl and the host only reads. There is no consume-and-clear step —
  * "consume and clear" exists to stop a leftover instruction from being redone
  * across a restore, and these bytes are never a leftover instruction, just data
  * staged for the read the host is about to do synchronously in the same outl
  * that follows. The guest is responsible for overwriting both fields before
- * every OFFER; the host never writes or clears them.
+ * every OFFER (the dump detour's requester additionally zeroes them when it
+ * posts the task, so a guest that never stages fails loud on len=0 instead of
+ * replaying a stale descriptor — sf/dump.c).
  *
- * Lives at the TAIL of the segment, not spliced between PAYLEN and DATA:
- * inserting it there would move SF_SHM_CTL_DATA_OFF, and every existing
- * dump-protocol address is relative to it. A base built with the old layout
- * paired with a QEMU on the new one (or vice versa) would then have
- * SF_SHM_CTL_PAYLEN_OFF read a byte count that's still correct (its own offset
- * didn't move) while the payload bytes it describes are read from 12 bytes off
- * from where the other side wrote them — no magic check catches that, it's a
- * silent shift, not a crash. Keeping DATA_OFF fixed at 8 and reserving the
- * segment's last 12 bytes for OFFER instead means every existing dump-protocol
- * offset stays byte-identical across this change; DATA_MAX below already
- * excludes the reserved tail so dump's payload writer can never grow into it. */
+ * Lives at the TAIL of the segment: tail offsets are anchored to SF_SHM_CTL_LEN,
+ * so they stay byte-identical no matter what comes and goes in the middle — a
+ * base built years apart from the QEMU it runs under still agrees on where the
+ * descriptor is. That anchoring is what made retiring the payload area a no-op
+ * for every other field. */
 #define SF_SHM_CTL_OFFER_DESC_SIZE  12u   /* u64 VA + u32 len, reserved at the tail */
 #define SF_SHM_CTL_OFFER_VA_OFF   (SF_SHM_CTL_LEN - SF_SHM_CTL_OFFER_DESC_SIZE)  /* u64 */
 #define SF_SHM_CTL_OFFER_LEN_OFF  (SF_SHM_CTL_LEN - 4u)                          /* u32 */
@@ -123,7 +117,7 @@
  * arch/control-channel.md「carrierdump 武装位」): host->guest, mirror of sfabi::shm's
  * CTL_CARRIERDUMP_N_OFF. u32, 0 = off, >0 = on and the value is the dump repeat count N.
  * Sits immediately BEFORE the OFFER descriptor (same tail-placement rationale as OFFER
- * above: splicing it elsewhere would move SF_SHM_CTL_DATA_OFF). Direction matches
+ * above: tail offsets anchor to SF_SHM_CTL_LEN and never move). Direction matches
  * SF_SHM_CTL_REQ_OFF (host->guest) but it is deliberately NOT consume-and-clear: the guest's
  * carrier_dump_loop reads it across N rounds of restore->dump->restore in one arming, and
  * "read once, clear" would disarm it after round one. QEMU C code never touches this field —
@@ -132,9 +126,7 @@
  * mirrors the offset of. */
 #define SF_SHM_CTL_CARRIERDUMP_N_SIZE  4u    /* u32, reserved just before the OFFER descriptor */
 #define SF_SHM_CTL_CARRIERDUMP_N_OFF  (SF_SHM_CTL_OFFER_VA_OFF - SF_SHM_CTL_CARRIERDUMP_N_SIZE)
-#define SF_SHM_CTL_DATA_MAX    (SF_SHM_CTL_LEN - SF_SHM_CTL_DATA_OFF - SF_SHM_CTL_OFFER_DESC_SIZE \
-                                 - SF_SHM_CTL_CARRIERDUMP_N_SIZE)
-#define SF_SHM_CTL_REQ_MAPS    1u    /* "dump the filtered /proc/<pid>/maps here" */
+#define SF_SHM_CTL_REQ_MAPS    1u    /* "dump the filtered /proc/<pid>/maps, OFFER it" */
 
 /* Scenario-segment size knob (pages), env SF_SHM_SCN_PAGES. Default 2 ⇒ a
  * 3-page region. Only the SETUP run reads it: a cold-started worker takes the

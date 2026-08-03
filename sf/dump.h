@@ -2,21 +2,22 @@
  * sf/dump — the dump detour: a framework-owned round trip that gets ONE piece of
  * state only the guest can produce, without letting that work into the measured
  * run. Design (authoritative): arch/control-channel.md「dump 绕行:SNAPSHOT 上的
- * hint + DUMP_ACK + restore 回原点」; the consumer side of the data (maps identity
+ * hint + 应答 OFFER + restore 回原点」; the consumer side of the data (maps identity
  * for user frames) is arch/stack-sampler.md「maps 身份」.
  *
  *   SNAPSHOT boundary (guest hint / host `D`) -> write the control word + open the
  *   dump-window -> continue -> guest consume-and-clears, walks /proc/<pid>/maps,
- *   writes the framework control segment -> DUMP_ACK (SF_CP_DUMP_ACK on the single-
- *   site outl, sf/checkpoint.h) -> host reads it out of the memfd, merges/dedups it
- *   into a routing table, lands it as a base-level artifact, closes the window ->
- *   RESTORE back to that node.
+ *   builds the wire format in its own memory and stages (VA,len) as an OFFER
+ *   (sf/offer.h; the descriptor rides the sf-shm tail) -> QEMU consumes it on the
+ *   vcpu thread (checkpoint.c routes an OFFER to sf_dump_consume_offer while the
+ *   window is open), merges/dedups it into a routing table, lands it as a
+ *   base-level artifact, closes the window -> RESTORE back to that node.
  *
- * Mechanically it IS a continue: one control word before, one ACK after. The shape
- * explains three things at once — the payload must live in the no_restore framework
- * segment (the closing restore would wipe ordinary RAM), the sampler must not walk
- * during the window (that guest work belongs to no measured run), and the detour
- * adds no snapshot node.
+ * Mechanically it IS a continue: one control word before, one answering OFFER
+ * after. The buffer lives in ordinary guest RAM — the bytes are copied out
+ * synchronously inside the OFFER's outl, before the closing restore can wipe them;
+ * the sampler must not walk during the window (that guest work belongs to no
+ * measured run); and the detour adds no snapshot node.
  *
  * ARMING is a boolean env knob, SF_MAPS_DUMP (unset/empty = disarmed, and then a
  * guest hint is simply ignored — "没有 perf 的时候可以忽略 dump"; any other value
@@ -62,11 +63,17 @@ void sf_dump_offer_hint(uint32_t node_id);
  * guest-hint path goes through sf_dump_offer_hint above. */
 void sf_dump_request(uint32_t node_id);
 
-/* The guest answered: read the payload out of the region, land it, close the window
- * and restore back to the node the detour started from. Called from the vcpu-thread
- * port write on SF_CP_DUMP_ACK (sf/checkpoint.c), BEFORE the gate — this is the
- * framework answering itself, not a guest boundary the gate gets a say in.
- * Does not return to the guest's ACK site: the restore replaces the vcpu state. */
-void sf_dump_ack(void);
+/* Is a detour in flight? checkpoint.c's pre-gate dispatch uses this to route an
+ * OFFER: window open = the detour's answer (below), window closed = the fifth
+ * guest intent (sf/control/gate.c). */
+bool sf_dump_window_open(void);
+
+/* The guest answered: consume its staged OFFER (copy the range out of guest RAM),
+ * land the artifact, close the window and restore back to the node the detour
+ * started from. Called from the vcpu-thread port write on SF_CP_OFFER while the
+ * window is open (sf/checkpoint.c), BEFORE the gate — this is the framework
+ * answering itself, not a guest boundary the gate gets a say in. Does not return
+ * to the guest's offer site: the restore replaces the vcpu state. */
+void sf_dump_consume_offer(void);
 
 #endif /* SF_DUMP_H */

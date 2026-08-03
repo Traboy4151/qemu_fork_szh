@@ -22,27 +22,27 @@
  * code (see sf_exit_now). It shares the single outl site: that rule protects
  * RESTORE's longjmp target, and EXIT neither returns nor touches the tree. */
 #define SF_CP_EXIT       3
-/* DUMP_ACK: "the dump is in the control segment, come get it" — the guest's answer
- * to a dump task (sf/dump.h). It shares the single outl site for the mirror image of
- * RESTORE's reason: the detour ends in a restore back to the dump node, which lands
- * the vcpu on THIS outl, so KVM's complete_fast_pio_out sees an unmoved RIP and
- * completes the pending PIO itself. From any other outl address the host would have
- * to advance the RIP by hand or the guest would replay the checkpoint outl.
- * It is NOT a boundary: sf_cp_write dispatches it before the gate (the framework is
- * answering itself, not the guest expressing intent) and it has no reply — the
- * restore is the answer. */
-#define SF_CP_DUMP_ACK   4
+/* Verb 4 (DUMP_ACK) retired 2026-08-03 (plan 2026-08-03-02): the dump detour's
+ * answer is an OFFER issued while the dump-window is open — same staging, same
+ * outl, one egress mechanism. Do NOT reuse the number: a stale guest snapshot
+ * built before the retirement would still issue 4, and it must fail loud as an
+ * unknown cmd, not alias into something new. */
 /* OFFER: "I staged (VA,len) in the sf-shm framework control segment, come read
  * it" — guest-initiated bulk data export (arch/control-channel.md「大块数据出
- * 境」). Shares the single outl site (same reason as EXIT: no new machinery).
- * Unlike DUMP_ACK it IS a boundary (the gate sees it, ①b's guest-intent guard
- * applies) and unlike SNAPSHOT/RESTORE it never self-executes and never crashes
- * STRICT — it does not touch the state tree, so every gate mode just parks it
- * (the "fifth intent", sibling to EXIT's precedent). Host reads the (VA,len)
- * pair the guest staged, translates+copies on the vcpu thread into a fresh
- * memfd, and replies SF_ST_OFFER with the fd attached (SCM_RIGHTS) instead of
- * the bare 'c'. A plain continue is the normal close — the guest keeps running
- * afterward, unlike EXIT where the call site is unreachable. */
+ * 境」). Shares the single outl site (same reason as EXIT: no new machinery —
+ * and the dump detour additionally depends on it: the detour ends in a restore
+ * back to the dump node, which lands the vcpu on THIS outl, so KVM's
+ * complete_fast_pio_out sees an unmoved RIP and completes the pending PIO).
+ * Three consumers, routed by context:
+ * - dump-window open (sf/dump.h): the detour's answer — sf_cp_write dispatches
+ *   it BEFORE the gate (the framework answering itself, not guest intent); no
+ *   reply, the closing restore is the answer;
+ * - gate, SF_OFFER_DIR set + ALLOW: self-execute — lands as a file on the vcpu
+ *   thread, no reply frame, no park, the guest resumes;
+ * - gate, otherwise: a boundary (①b's guest-intent guard applies) that never
+ *   crashes STRICT (it does not touch the state tree) — parks with SF_ST_OFFER
+ *   + a fresh memfd riding the frame (SCM_RIGHTS); a plain continue is the
+ *   normal close, the guest keeps running afterward (unlike EXIT). */
 #define SF_CP_OFFER      5
 
 /* SNAPSHOT's ebx: the dump hint — "this boundary is a good place to dump" (the

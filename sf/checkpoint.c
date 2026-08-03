@@ -189,12 +189,14 @@ static void sf_cp_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
         return;
     }
 
-    /* DUMP_ACK is not a boundary: the host asked for this work and the guest is
-     * answering, so the gate has no say (a park here would strand a detour the host
-     * itself started, in every gate mode). Dispatch it before the gate; it does not
-     * return to the guest's ACK site — the closing restore replaces the vcpu state. */
-    if (val == SF_CP_DUMP_ACK) {
-        sf_dump_ack();
+    /* An OFFER inside the dump-window is the detour's answer, not a boundary: the
+     * host asked for this work and the guest is answering, so the gate has no say
+     * (a park here would strand a detour the host itself started, in every gate
+     * mode). Dispatch it before the gate; it does not return to the guest's offer
+     * site — the closing restore replaces the vcpu state. An OFFER with the window
+     * closed falls through to the gate as the fifth guest intent (sf/control/gate.c). */
+    if (val == SF_CP_OFFER && sf_dump_window_open()) {
+        sf_dump_consume_offer();
         return;
     }
 

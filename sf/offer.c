@@ -54,18 +54,20 @@ static uint32_t sf_offer_max_bytes(void)
  *
  * Returns 0 on success (and logs the segment/call counts), -1 after reporting why.
  */
-static int sf_offer_write_guest(int fd, uint64_t va, uint32_t len)
+/* Translate [va, va+len) of the current vcpu's guest address space into host-VA
+ * iovec segments (physically adjacent pages merged). Fills @iov (caller sizes it
+ * at one entry per touched page — merging only shrinks the count), returns the
+ * segment count, or -1 after reporting the unmapped/non-RAM page. Shared by the
+ * pwritev sink below and sf_offer_read_guest (the dump detour's in-memory
+ * consumer) — one walk, two sinks. */
+static int sf_offer_iov_build(uint64_t va, uint32_t len, struct iovec *iov)
 {
     CPUState *cpu = current_cpu;
     size_t psize = qemu_target_page_size();
     uint64_t pmask = ~(uint64_t)(psize - 1);
-    /* One segment per target page touched is the ceiling; merging only shrinks it. */
-    int max_iov = (int)(((uint64_t)len + (va & (psize - 1)) + psize - 1) / psize);
-    struct iovec *iov = g_new(struct iovec, max_iov);
     uint64_t addr = va;
     uint32_t left = len;
-    int n = 0, calls = 0, i = 0, ret = -1;
-    off_t off = 0;
+    int n = 0;
 
     /* cpu_get_phys_page_attrs_debug walks the guest page tables out of the vcpu's
      * register state (CR3 & co), so that state must be synchronized first. We are
@@ -82,18 +84,18 @@ static int sf_offer_write_guest(int fd, uint64_t va, uint32_t len)
 
         if (gpa == (hwaddr)-1) {
             error_report("sf-offer: guest VA 0x%" PRIx64 " is not mapped", addr);
-            goto out;
+            return -1;
         }
         l = (uint32_t)MIN((uint64_t)left, page + psize - addr);
         /* sf_gpa_to_host resolves against get_system_memory(), the same address
          * space the snapshot engine walks — guest RAM by construction. A GPA that
-         * is not RAM (MMIO) has no host pointer to hand pwritev, so it fails loud
+         * is not RAM (MMIO) has no host pointer to hand the sink, so it fails loud
          * rather than silently transferring zeros. */
         host = sf_gpa_to_host(gpa + (addr - page));
         if (!host) {
             error_report("sf-offer: GPA 0x%" HWADDR_PRIx " (guest VA 0x%" PRIx64
                          ") is not RAM", gpa + (addr - page), addr);
-            goto out;
+            return -1;
         }
         if (n > 0 && (uint8_t *)iov[n - 1].iov_base + iov[n - 1].iov_len == host) {
             iov[n - 1].iov_len += l;    /* host-adjacent — one segment, not two */
@@ -104,6 +106,26 @@ static int sf_offer_write_guest(int fd, uint64_t va, uint32_t len)
         }
         addr += l;
         left -= l;
+    }
+    return n;
+}
+
+/* One iovec entry per touched target page is the ceiling for sf_offer_iov_build. */
+static int sf_offer_max_iov(uint64_t va, uint32_t len)
+{
+    size_t psize = qemu_target_page_size();
+    return (int)(((uint64_t)len + (va & (psize - 1)) + psize - 1) / psize);
+}
+
+static int sf_offer_write_guest(int fd, uint64_t va, uint32_t len)
+{
+    struct iovec *iov = g_new(struct iovec, sf_offer_max_iov(va, len));
+    int n, calls = 0, i = 0, ret = -1;
+    off_t off = 0;
+
+    n = sf_offer_iov_build(va, len, iov);
+    if (n < 0) {
+        goto out;
     }
 
     while (i < n) {
@@ -151,10 +173,33 @@ out:
     return ret;
 }
 
+/* Copy [va, va+len) of the current vcpu's guest address space into @dst — the
+ * dump detour's sink (sf/dump.c consumes the bytes in memory: merge + land as a
+ * file artifact). Same walk, same preconditions, same fail-loud discipline as the
+ * fd sinks; returns 0 or -1 after reporting. */
+int sf_offer_read_guest(void *dst, uint64_t va, uint32_t len)
+{
+    struct iovec *iov = g_new(struct iovec, sf_offer_max_iov(va, len));
+    uint8_t *p = dst;
+    int n = sf_offer_iov_build(va, len, iov);
+
+    if (n < 0) {
+        g_free(iov);
+        return -1;
+    }
+    for (int i = 0; i < n; i++) {
+        memcpy(p, iov[i].iov_base, iov[i].iov_len);
+        p += iov[i].iov_len;
+    }
+    g_free(iov);
+    return 0;
+}
+
 /* Read + validate the guest-staged (VA,len) descriptor from the sf-shm framework
- * control segment. Shared by both sinks (memfd hand-off / self-execute file);
- * every failure is fail-loud exit(1) — see the trust-boundary comments inline. */
-static void sf_offer_read_desc(uint64_t *va, uint32_t *len)
+ * control segment. Shared by every sink (memfd hand-off / self-execute file /
+ * dump-detour consume); every failure is fail-loud exit(1) — see the
+ * trust-boundary comments inline. */
+void sf_offer_read_desc(uint64_t *va, uint32_t *len)
 {
     uint8_t *ctl = sf_shm_ctl();
     uint32_t cap;

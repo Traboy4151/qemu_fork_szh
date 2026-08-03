@@ -53,4 +53,13 @@ void sf_offer_boundary(void);
  * additionally an existing target file is a fail-stop (O_EXCL — never mix runs). */
 void sf_offer_selfexec(void);
 
+/* Building blocks for a third consumer, the dump detour (sf/dump.c — an OFFER
+ * issued while the dump-window is open is the detour's answer, consumed in QEMU
+ * and never parked; see checkpoint.c's pre-gate dispatch):
+ * read + validate the staged (VA,len) descriptor (fail-loud exit(1) on a missing
+ * region or a bogus len), and copy the range into a host buffer. Both must run on
+ * the vcpu's own thread, inside the outl handler. */
+void sf_offer_read_desc(uint64_t *va, uint32_t *len);
+int sf_offer_read_guest(void *dst, uint64_t va, uint32_t len);
+
 #endif /* SF_OFFER_H */
