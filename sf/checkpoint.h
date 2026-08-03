@@ -32,6 +32,18 @@
  * answering itself, not the guest expressing intent) and it has no reply — the
  * restore is the answer. */
 #define SF_CP_DUMP_ACK   4
+/* OFFER: "I staged (VA,len) in the sf-shm framework control segment, come read
+ * it" — guest-initiated bulk data export (arch/control-channel.md「大块数据出
+ * 境」). Shares the single outl site (same reason as EXIT: no new machinery).
+ * Unlike DUMP_ACK it IS a boundary (the gate sees it, ①b's guest-intent guard
+ * applies) and unlike SNAPSHOT/RESTORE it never self-executes and never crashes
+ * STRICT — it does not touch the state tree, so every gate mode just parks it
+ * (the "fifth intent", sibling to EXIT's precedent). Host reads the (VA,len)
+ * pair the guest staged, translates+copies on the vcpu thread into a fresh
+ * memfd, and replies SF_ST_OFFER with the fd attached (SCM_RIGHTS) instead of
+ * the bare 'c'. A plain continue is the normal close — the guest keeps running
+ * afterward, unlike EXIT where the call site is unreachable. */
+#define SF_CP_OFFER      5
 
 /* SNAPSHOT's ebx: the dump hint — "this boundary is a good place to dump" (the
  * framework's dump detour, sf/dump.h). Ignored unless dumping is armed, and honoring

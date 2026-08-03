@@ -96,6 +96,15 @@ bool sf_gate_boundary_enter(uint64_t guest_cmd);
  * resumes (c/r/C: sf/checkpoint.c returns), false to stay parked. */
 bool sf_gate_boundary_cmd(const SfCtlCmd *cmd);
 
+/* Park after a guest OFFER (arch/control-channel.md「大块数据出境」, sf/offer.c).
+ * Same parked-checkpoint state a NOP/host-driven boundary lands in — a bare
+ * continue closes it, the host may also snapshot/restore/persist/promote from
+ * here — but the reply carries the offered memfd (SF_ST_OFFER) instead of the
+ * bare 'c'. Called on the vcpu thread from sf_gate_boundary_enter's OFFER
+ * intercept (state is already the tentative SF_CS_PARKED_CHECKPOINT claim).
+ * Takes ownership of @fd: sends it then closes the sender's copy. */
+void sf_gate_park_offer(uint32_t len, int fd);
+
 /* ---- main-loop stopped dispatch (called from channel.c read callback) ---- */
 
 /* Execute one command in the STOPPED_TIMEOUT state. Resume-class (c/r/C) does

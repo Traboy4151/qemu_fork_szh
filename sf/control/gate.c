@@ -30,6 +30,7 @@
 #include "sf/control/config.h"    /* sf_config: default gate/timeout */
 #include "sf/control/gate.h"
 #include "sf/dump.h"              /* sf_dump_armed / sf_dump_request: verb `D` */
+#include "sf/offer.h"              /* sf_offer_boundary: SF_CP_OFFER (the 5th intent) */
 
 /* ---- sync + state (all under sf_gate_mtx) ---- */
 static QemuMutex sf_gate_mtx;
@@ -44,9 +45,11 @@ static QEMUTimer *sf_gate_timer;
  * reads race benignly with the main-loop writer (int/enum config knobs; a stale
  * value costs at most one boundary). ponytail: no lock for config knobs. */
 
-/* Owed response at the current parked/stopped state (re-sent on reconnect). */
+/* Owed response at the current parked/stopped state (re-sent on reconnect).
+ * sf_gate_pending_fd is -1 for every verb except OFFER — see sf_gate_flush. */
 static uint8_t  sf_gate_pending_status;
 static uint32_t sf_gate_pending_payload;
+static int      sf_gate_pending_fd = -1;
 static bool sf_gate_pending;
 static bool sf_gate_connected;
 
@@ -71,20 +74,33 @@ static void sf_gate_disarm_locked(void)
     timer_del(sf_gate_timer);
 }
 
-/* Record the owed reply (status + payload) for the parked/stopped state. */
-static void sf_gate_owe_locked(uint8_t status, uint32_t payload)
+/* Record the owed reply (status + payload + optional fd) for the parked/stopped
+ * state. @fd < 0 for every verb except OFFER; caller keeps @fd open — it is not
+ * sent (and not closed) until sf_gate_flush actually writes the chardev, which
+ * may be much later if the host is disconnected right now (sf_gate_on_connect
+ * re-triggers the flush on reconnect, same as every other owed reply). */
+static void sf_gate_owe_fd_locked(uint8_t status, uint32_t payload, int fd)
 {
     sf_gate_pending_status = status;
     sf_gate_pending_payload = payload;
+    sf_gate_pending_fd = fd;
     sf_gate_pending = true;
 }
 
+static void sf_gate_owe_locked(uint8_t status, uint32_t payload)
+{
+    sf_gate_owe_fd_locked(status, payload, -1);
+}
+
 /* Send the owed reply if connected; callable from vcpu (boundary) or main loop
- * (on_connect). Reads state under the lock, writes the chardev outside it. */
+ * (on_connect). Reads state under the lock, writes the chardev outside it. An
+ * owed fd is only consumed (sent + closed) on the branch that actually writes —
+ * a disconnected flush leaves it open and still pending for the next connect. */
 static void sf_gate_flush(void)
 {
     uint8_t status;
     uint32_t payload;
+    int fd;
     bool go;
 
     qemu_mutex_lock(&sf_gate_mtx);
@@ -92,11 +108,16 @@ static void sf_gate_flush(void)
     if (go) {
         status = sf_gate_pending_status;
         payload = sf_gate_pending_payload;
+        fd = sf_gate_pending_fd;
+        sf_gate_pending_fd = -1;
         sf_gate_pending = false;
     }
     qemu_mutex_unlock(&sf_gate_mtx);
     if (go) {
-        sf_control_reply(status, payload);
+        sf_control_reply_fd(status, payload, fd);
+        if (fd >= 0) {
+            close(fd);   /* our copy: SCM_RIGHTS duplicated it for the peer */
+        }
     }
 }
 
@@ -118,15 +139,26 @@ static void sf_gate_flush(void)
  * ⚠ And no call-accumulating function-local statics in here: this code is shared
  *   by the returns_twice outl path, and a RESTORE longjmps straight through it.
  */
-static void sf_gate_park_boundary(SfCtlState state, uint8_t status, uint32_t payload)
+static void sf_gate_park_boundary_fd(SfCtlState state, uint8_t status,
+                                     uint32_t payload, int fd)
 {
     /* Takes the mutex itself: callers are BQL-holding side-effect paths that must not
      * nest sf_gate_mtx under the BQL for longer than the state write. */
     qemu_mutex_lock(&sf_gate_mtx);
     sf_gate_state = state;
-    sf_gate_owe_locked(status, payload);
+    sf_gate_owe_fd_locked(status, payload, fd);
     qemu_mutex_unlock(&sf_gate_mtx);
-    sf_gate_flush();   /* emit this boundary's response ('c'/'s <id>'/'x'/'q <code>') */
+    sf_gate_flush();   /* emit this boundary's response ('c'/'s <id>'/'x'/'q <code>'/'f <len>') */
+}
+
+static void sf_gate_park_boundary(SfCtlState state, uint8_t status, uint32_t payload)
+{
+    sf_gate_park_boundary_fd(state, status, payload, -1);
+}
+
+void sf_gate_park_offer(uint32_t len, int fd)
+{
+    sf_gate_park_boundary_fd(SF_CS_PARKED_CHECKPOINT, SF_ST_OFFER, len, fd);
 }
 
 void sf_gate_resume_boundary(void)
@@ -224,6 +256,22 @@ bool sf_gate_boundary_enter(uint64_t val)
 
     sf_gate_guest_intent = val;   /* what the guest asked for at this boundary (①b) */
     bool resume = false;
+
+    if (val == SF_CP_OFFER) {
+        /* Guest-initiated bulk export (arch/control-channel.md「大块数据出境」):
+         * the fifth guest intent, uniform across all 3 gate modes — like EXIT it
+         * does not touch the state tree, so unlike SNAPSHOT/RESTORE it never
+         * self-executes under ALLOW and never crashes STRICT. Every mode already
+         * parks an unrecognized boundary value as a checkpoint (the switch below);
+         * OFFER just carries a richer reply (status + fd) instead of the bare
+         * 'c'. sf_offer_boundary reads (VA,len) from the sf-shm framework control
+         * segment, builds the memfd on this vcpu thread, and parks via
+         * sf_gate_park_offer — the ①b guest-intent guard in sf_gate_boundary_cmd
+         * already treats a bare continue as OFFER's normal close (SF_CP_OFFER
+         * matches none of RESTORE/EXIT/un-parked-SNAPSHOT). */
+        sf_offer_boundary();
+        return false;
+    }
 
     switch (mode) {
     case SF_CTL_GATE_ALLOW:

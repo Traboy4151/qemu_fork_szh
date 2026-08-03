@@ -33,12 +33,20 @@ bool sf_control_active(void)
     return sf_ctl_inited;
 }
 
-void sf_control_reply(uint8_t status, uint32_t payload)
+void sf_control_reply_fd(uint8_t status, uint32_t payload, int fd)
 {
     uint8_t frame[SF_CTL_FRAME_LEN];
     frame[0] = status;
     stl_le_p(&frame[1], payload);
+    if (fd >= 0) {
+        qemu_chr_fe_set_msgfds(&sf_ctl_fe, &fd, 1);
+    }
     qemu_chr_fe_write_all(&sf_ctl_fe, frame, SF_CTL_FRAME_LEN);
+}
+
+void sf_control_reply(uint8_t status, uint32_t payload)
+{
+    sf_control_reply_fd(status, payload, -1);
 }
 
 /* Decode one 5-byte frame into a command (main loop). Unknown op -> SF_CTL_BAD.

@@ -69,6 +69,11 @@ typedef enum {
     SF_ST_EXIT       = 'q',   /* guest asked to exit; payload = its exit code */
     SF_ST_OK         = 'o',   /* config-class ok (persist/promote) */
     SF_ST_ERROR      = 'e',   /* payload = SfCtlErr */
+    /* OFFER reply (sf/offer.h): parked at a checkpoint boundary same as 'c', but
+     * payload = the offered byte length and a memfd rides the SAME frame via
+     * SCM_RIGHTS (qemu_chr_fe_set_msgfds). A bare 'c' closes it — see
+     * SF_CP_OFFER (sf/checkpoint.h). */
+    SF_ST_OFFER      = 'f',
 } SfCtlStatus;
 
 typedef enum {
@@ -92,7 +97,15 @@ void sf_control_init(void);
 bool sf_control_active(void);
 
 /* Send a 5-byte response frame [status:u8][payload:u32 LE]. Called from gate.c
- * (both dispatch contexts). */
+ * (both dispatch contexts). Equivalent to sf_control_reply_fd(status, payload, -1). */
 void sf_control_reply(uint8_t status, uint32_t payload);
+
+/* Same frame, with an fd riding along via SCM_RIGHTS (@fd >= 0) — the OFFER
+ * reply's memfd (sf/offer.h). @fd < 0 means "no fd", identical to
+ * sf_control_reply. Caller keeps ownership of @fd (this does not close it —
+ * qemu_chr_fe_set_msgfds only copies the fd value into the outgoing ancillary
+ * message, sendmsg duplicates a reference for the peer, the original stays
+ * open and must be closed by the caller once sent). */
+void sf_control_reply_fd(uint8_t status, uint32_t payload, int fd);
 
 #endif /* SF_CONTROL_CHANNEL_H */

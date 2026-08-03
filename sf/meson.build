@@ -3,6 +3,7 @@ system_ss.add(files(
   'checkpoint.c',
   'shm.c',
   'dump.c',
+  'offer.c',
   'perf/hwcounters.c',
   'perf/stacks.c',
   'perf/utab.c',
