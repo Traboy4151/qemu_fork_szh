@@ -102,52 +102,11 @@ uint32_t sf_cp_guest_arg(void)
     return kvm_enabled() ? (uint32_t)sf_kvm_get_rbx(current_cpu) : 0;
 }
 
-/* SF_EXIT_DUMP=<path>: at the guest-driven EXIT boundary, write guest RAM flat
- * in block order (== root.ram layout per the manifest) before the process ends.
- * Gives an offline reader (snapshot microscope) the terminal state — e.g. the
- * "baseline + exactly one round" state after race_loop's last round, whose
- * counter delta vs the leaf snapshot is a per-round event count. The vcpu is
- * parked at the I/O exit with the BQL held, so the image is coherent by the
- * same argument as SNAPSHOT at this boundary. Deliberately NOT in sf_exit_now:
- * the HMP sf_exit / teardown path must not dump a mid-flight guest. */
-static void sf_exit_flat_dump(void)
-{
-    const char *path = getenv("SF_EXIT_DUMP");
-    if (!path) {
-        return;
-    }
-    if (!sf_blocks || !sf_n_blocks) {
-        error_report("sf-exit-dump: no block registry (no snapshot tree?)");
-        exit(1);
-    }
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd < 0) {
-        error_report("sf-exit-dump: open %s: %s", path, strerror(errno));
-        exit(1);
-    }
-    uint64_t total = 0;
-    for (size_t i = 0; i < sf_n_blocks; i++) {
-        const SfBlockDesc *b = &sf_blocks[i];
-        uint64_t done = 0;
-        while (done < b->len) {
-            ssize_t w = pwrite(fd, (const char *)b->host + done,
-                               b->len - done, (off_t)(b->root_off + done));
-            if (w <= 0) {
-                error_report("sf-exit-dump: pwrite %s block %zu off %" PRIu64
-                             ": %s", path, i, done, strerror(errno));
-                exit(1);
-            }
-            done += (uint64_t)w;
-        }
-        total += b->len;
-    }
-    if (close(fd) != 0) {
-        error_report("sf-exit-dump: close %s: %s", path, strerror(errno));
-        exit(1);
-    }
-    fprintf(stderr, "sf-exit-dump: wrote %" PRIu64 " bytes (%zu blocks) to %s\n",
-            total, sf_n_blocks, path);
-}
+/* Retired 2026-08-06: SF_EXIT_DUMP (flat 4GiB RAM dump at the EXIT boundary, read
+ * back as a faked single-root tree). The terminal state now comes from an ordinary
+ * checkpoint boundary the guest yields BEFORE it asks to exit — the host takes `S`
+ * there and gets a MB-sized diff node the microscope reads on its main path. See
+ * tools/sf/arch/state-model.md「终态 checkpoint 点位」; the EXIT verb is untouched. */
 
 bool sf_cp_execute_and_reply(uint32_t val)
 {
@@ -213,7 +172,6 @@ bool sf_cp_execute_and_reply(uint32_t val)
          * drain timer writing the same fd) would otherwise interleave with them.
          * Same lock order the snapshot/restore cases above already use. */
         if (take_bql) { bql_lock(); }
-        sf_exit_flat_dump();
         sf_exit_now((int)id);
     default:
         fprintf(stderr, "sf-cp: unknown cmd %u\n", val);
