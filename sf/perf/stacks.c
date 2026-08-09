@@ -433,7 +433,12 @@ static void sf_stacks_drain(void)
         for (uint32_t i = 0; i < h.count; i++) {
             const struct kvm_sf_stack_sample *rec =
                 (const struct kvm_sf_stack_sample *)g_batch + i;
-            g_markers += rec->nframes == 0;
+            /* 只数**dump-window** 的空 marker。装置打的标记(`KVM_SF_PERF_MARK`,
+             * 2026-08-09 起每条 CHECKPOINT 边界一条)同样是 nframes=0,但它与"绕行期间
+             * 抑制了走查"毫无关系 —— 混在一起数,这个读数就恒等于「边界数 + 抑制数」,
+             * 而 e2e/race-loop.sh 的存档命中臂正是靠「一个都没有」判定绕行没跑
+             * (2026-08-10 撞到:cache hit 那趟报 7 个 marker,7 = 那一趟的边界数)。 */
+            g_markers += rec->nframes == 0 && rec->trig_id != KVM_SF_TRIG_MARK;
         }
         want = (ssize_t)((size_t)h.count * sizeof(struct kvm_sf_stack_sample));
         if (write(g_fd, g_batch, want) != want) {
