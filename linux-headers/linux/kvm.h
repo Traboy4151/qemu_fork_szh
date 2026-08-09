@@ -797,16 +797,39 @@ struct kvm_sf_stack_arm {
  */
 #define KVM_SF_TRIG_MAX 4	/* DR0-3 */
 
-/* One reading: value = guest memory at (register + off), zero-extended from
- * @width bytes. Deliberately flat, with no chained dereference: the descriptor
- * says (base register, offset, width) and nothing else, so the guest-layout
- * knowledge (which register holds what, where a field sits in a struct) stays
- * with the caller and this stays a dumb recorder. */
+/* Offsets one collect item may carry. n_off - 1 of them are 8-byte pointer
+ * dereferences and the last is the value read, so this is "at most 3 hops".
+ * Three is what the deepest known target needs (Go's g -> m -> curg -> field);
+ * the cap exists because every hop is a guest page-table walk inside the
+ * sampling path. */
+#define KVM_SF_DEREF_MAX 4
+
+/* One reading, as a dereference CHAIN:
+ *
+ *     v = <register>
+ *     for i in [0, n_off-1):   v = *(u64 *)(v + off[i])     // pointer hop
+ *     value = *(u<width> *)(v + off[n_off-1])               // the read
+ *
+ * n_off == 1 is the flat case (value at register + off[0]) and is what most
+ * items are. The chain exists because the interesting guest structures are
+ * reached through pointers: Go's `runtime.goready` is routinely called on the
+ * g0 stack, where R14 is g0 and the real waker is g0->m->curg — a flat
+ * descriptor can only see g0 there, which is the same answer for every waker.
+ *
+ * The descriptor still says nothing but (register, offsets, width): which
+ * register holds what, and where each field sits, stays the caller's
+ * knowledge and this stays a dumb recorder.
+ *
+ * A hop that reads a NULL pointer, or any read that faults, marks the item in
+ * collect_bad and leaves its value 0 — never a plausible-looking number. NULL
+ * is itself a signal (a waker with no user goroutine behind it), so it has to
+ * be distinguishable from a real 0. */
 struct kvm_sf_collect {
 	__u8  reg;	/* base register, a VCPU_REGS_* index (0 = RAX .. 15 = R15) */
-	__u8  width;	/* 1, 2, 4 or 8 bytes */
-	__u16 pad;
-	__s32 off;	/* signed byte offset from the register's value */
+	__u8  width;	/* 1, 2, 4 or 8 bytes — the FINAL read's width */
+	__u8  n_off;	/* offsets used in off[]: 1..KVM_SF_DEREF_MAX */
+	__u8  pad;
+	__s32 off[KVM_SF_DEREF_MAX];	/* signed byte offsets, applied in order */
 };
 
 struct kvm_sf_trigger {
@@ -1877,7 +1900,14 @@ struct kvm_sf_user_frame_table {
  * Being a NEW ioctl number is also the version handshake for the record layout
  * this patch grew (trig_id + collect[]): a stale kvm module answers -ENOTTY, so
  * QEMU probes it once at arm time instead of writing files whose records the
- * module and the reader disagree about the size of. */
+ * module and the reader disagree about the size of.
+ *
+ * That handshake re-versions itself for free whenever this input side changes:
+ * _IOWR encodes sizeof(struct kvm_sf_triggers), so growing kvm_sf_collect into
+ * a chain (2026-08-09 S2b) already produced a different ioctl number and a
+ * module built before it answers -ENOTTY at the same probe. Nothing extra to
+ * bump — but note this only protects the INPUT struct; the on-disk record still
+ * needs the file magic, which is why the two versioning schemes coexist. */
 #define KVM_SF_TRIGGERS              _IOWR(KVMIO, 0xf4, struct kvm_sf_triggers)
 
 /* Available with KVM_CAP_HYPERV_CPUID (vcpu) / KVM_CAP_SYS_HYPERV_CPUID (system) */

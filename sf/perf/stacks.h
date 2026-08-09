@@ -97,7 +97,9 @@ typedef struct {
  * sampler — re-arming resets the session's time origin (seq / cyc_guest /
  * arm_tsc_wall) and would put a second origin inside one file.
  *
- * sf_stacks_trig_cmd runs the HMP `sf_trig` verb (list / add / del). It only
+ * sf_stacks_trig_cmd runs the HMP `sf_trig` verb (list / add / del); a collect
+ * item is `<reg>:<off>[.<off>...]:<width>`, the offsets being a dereference
+ * chain (all but the last are 8-byte pointer hops). It only
  * edits the desired set; sf_stacks_triggers_apply pushes it to KVM, and the
  * only caller is the CHECKPOINT boundary (sf/checkpoint.c) — that is where the
  * vCPU is parked on its own thread, which is what a per-vCPU debug-register

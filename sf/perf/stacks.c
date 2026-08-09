@@ -123,53 +123,70 @@ static void sf_trig_list(Monitor *mon)
         monitor_printf(mon, "  id=%u addr=0x%" PRIx64 " collect=%u", tr->id,
                        (uint64_t)tr->addr, tr->n_collect);
         for (uint32_t j = 0; j < tr->n_collect; j++) {
-            monitor_printf(mon, " %s:%d:%u", sf_trig_regs[tr->collect[j].reg],
-                           (int)tr->collect[j].off, tr->collect[j].width);
+            const struct kvm_sf_collect *c = &tr->collect[j];
+
+            monitor_printf(mon, " %s:%d", sf_trig_regs[c->reg], (int)c->off[0]);
+            for (uint32_t k = 1; k < c->n_off; k++) {
+                monitor_printf(mon, ".%d", (int)c->off[k]);
+            }
+            monitor_printf(mon, ":%u", c->width);
         }
         monitor_printf(mon, "\n");
     }
 }
 
-/* `<reg>:<off>:<width>` — one rich-collector reading. off is signed and accepts
- * 0x; width is 1/2/4/8 (KVM re-checks, this is only for a readable message). */
+/* `<reg>:<off>[.<off>...]:<width>` — one rich-collector reading. The offsets are
+ * a dereference chain: all but the last are 8-byte pointer hops (see struct
+ * kvm_sf_collect). A single offset is the flat case, so the old two-colon syntax
+ * keeps working unchanged. Offsets are signed and accept 0x; width is 1/2/4/8
+ * (KVM re-checks everything — this is only for a readable message). */
 static bool sf_trig_parse_collect(Monitor *mon, char *spec, struct kvm_sf_collect *out)
 {
+    static const char *want = "want <reg>:<off>[.<off>...]:<width>";
+    g_auto(GStrv) offs = NULL;
     char *off_s, *w_s, *end;
     int reg;
-    gint64 off;
     guint64 w;
+    guint n;
 
     off_s = strchr(spec, ':');
-    if (!off_s) {
-        monitor_printf(mon, "sf_trig: bad collect '%s' — want <reg>:<off>:<width>\n", spec);
+    w_s = off_s ? strrchr(off_s + 1, ':') : NULL;
+    if (!off_s || !w_s) {
+        monitor_printf(mon, "sf_trig: bad collect '%s' — %s\n", spec, want);
         return false;
     }
     *off_s++ = '\0';
-    w_s = strchr(off_s, ':');
-    if (!w_s) {
-        monitor_printf(mon, "sf_trig: bad collect '%s' — want <reg>:<off>:<width>\n", spec);
-        return false;
-    }
     *w_s++ = '\0';
     reg = sf_trig_reg(spec);
     if (reg < 0) {
         monitor_printf(mon, "sf_trig: unknown register '%s'\n", spec);
         return false;
     }
-    off = g_ascii_strtoll(off_s, &end, 0);
-    if (*end || off < INT32_MIN || off > INT32_MAX) {
-        monitor_printf(mon, "sf_trig: bad offset '%s'\n", off_s);
+    offs = g_strsplit(off_s, ".", 0);
+    n = g_strv_length(offs);
+    if (!n || n > KVM_SF_DEREF_MAX) {
+        monitor_printf(mon, "sf_trig: %u offsets in '%s' — 1..%d (each but the last "
+                       "is a pointer hop)\n", n, off_s, KVM_SF_DEREF_MAX);
         return false;
+    }
+    memset(out, 0, sizeof(*out));
+    for (guint i = 0; i < n; i++) {
+        gint64 off = g_ascii_strtoll(offs[i], &end, 0);
+
+        if (!offs[i][0] || *end || off < INT32_MIN || off > INT32_MAX) {
+            monitor_printf(mon, "sf_trig: bad offset '%s'\n", offs[i]);
+            return false;
+        }
+        out->off[i] = (int32_t)off;
     }
     w = g_ascii_strtoull(w_s, &end, 0);
     if (*end || (w != 1 && w != 2 && w != 4 && w != 8)) {
         monitor_printf(mon, "sf_trig: bad width '%s' — want 1|2|4|8\n", w_s);
         return false;
     }
-    memset(out, 0, sizeof(*out));
     out->reg = (uint8_t)reg;
     out->width = (uint8_t)w;
-    out->off = (int32_t)off;
+    out->n_off = (uint8_t)n;
     return true;
 }
 
@@ -199,7 +216,7 @@ void sf_stacks_trig_cmd(Monitor *mon, const char *args)
         char *end;
 
         if (w->len < 2) {
-            monitor_printf(mon, "sf_trig: add <addr> [<reg>:<off>:<width>]...\n");
+            monitor_printf(mon, "sf_trig: add <addr> [<reg>:<off>[.<off>...]:<width>]...\n");
             return;
         }
         if (g_trig.n >= KVM_SF_TRIG_MAX) {
@@ -269,7 +286,8 @@ void sf_stacks_trig_cmd(Monitor *mon, const char *args)
         monitor_printf(mon, "sf_trig: no trigger with id=%" PRIu64 "\n", id);
         return;
     }
-    monitor_printf(mon, "sf_trig: [list] | add <addr> [<reg>:<off>:<width>]... | del <id>|all\n");
+    monitor_printf(mon, "sf_trig: [list] | add <addr> [<reg>:<off>[.<off>...]:<width>]... "
+                   "| del <id>|all\n");
 }
 
 static void sf_stacks_drain(void)
