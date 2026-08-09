@@ -22,8 +22,8 @@
  * 环境变量有歧义…我觉得应该单独一个 allow guest dump 的环境变量"); the artifact no longer
  * takes its own path, it lands beside the perf sampler's output. g_maps_path/g_fp_path
  * are NULL when disarmed. */
-static char *g_maps_path;       /* "<SF_STACK_OUT>.maps" */
-static char *g_fp_path;         /* "<SF_STACK_OUT>.maps.fp" */
+static char *g_maps_path;       /* "<SF_PERF_OUT>.maps" */
+static char *g_fp_path;         /* "<SF_PERF_OUT>.maps.fp" */
 static char *g_fp_value;        /* SF_MAPS_FP, opaque to this file */
 static bool g_cache_hit;        /* an existing artifact's fingerprint already matches */
 
@@ -291,11 +291,11 @@ void sf_dump_init(void)
         return;   /* disarmed */
     }
     /* The artifact no longer takes its own path (plan 07-29-02 T5): it lands beside
-     * the perf sampler's output, so SF_STACK_OUT has to be there to land it beside. */
-    out = getenv("SF_STACK_OUT");
+     * the perf sampler's output, so SF_PERF_OUT has to be there to land it beside. */
+    out = getenv("SF_PERF_OUT");
     if (!out || !out[0]) {
-        error_report("sf-dump: SF_MAPS_DUMP is set but SF_STACK_OUT is missing — the "
-                     "maps artifact lands at \"$SF_STACK_OUT.maps\" (sf/perf/stacks.h), "
+        error_report("sf-dump: SF_MAPS_DUMP is set but SF_PERF_OUT is missing — the "
+                     "maps artifact lands at \"$SF_PERF_OUT.maps\" (sf/perf/stacks.h), "
                      "which has nowhere to go without it");
         exit(1);
     }

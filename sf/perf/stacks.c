@@ -51,6 +51,30 @@ static struct kvm_sf_triggers g_trig;
 static bool     g_trig_dirty;
 static uint64_t g_trig_dr7;
 static uint8_t  g_trig_next_id = 1;   /* 0 is the hrtimer trigger's id */
+/* plan 2026-08-09-01 S2c: the hrtimer trigger is part of the same set, id 0. It
+ * lives in its own variable rather than in g_trig[] because the hardware differs
+ * — KVM takes it through KVM_SF_PERF_TIMER (VM scope, software timer) while the
+ * breakpoints go through the per-vCPU KVM_SF_TRIGGERS, and because trig[i] owning
+ * DR<i> is what makes a #DB's DR6 bit name its trigger with no side table. What
+ * is unified is the model the operator sees: one `sf_trig` verb, one id space. */
+static uint32_t g_trig_hz;
+static bool     g_trig_hz_dirty;
+
+/* The sf_trig verbs report through the monitor when a human typed them and to
+ * stderr when SF_PERF_TRIG did at startup — a parse error that only a monitor
+ * would have seen is a run that samples nothing and says nothing. */
+static G_GNUC_PRINTF(2, 3) void sf_trig_msg(Monitor *mon, const char *fmt, ...)
+{
+    va_list ap;
+
+    va_start(ap, fmt);
+    if (mon) {
+        monitor_vprintf(mon, fmt, ap);
+    } else {
+        vfprintf(stderr, fmt, ap);
+    }
+    va_end(ap);
+}
 
 /* x86 register-number order (VCPU_REGS_*), which is also the instruction
  * encoding order — index == the number KVM_SF_TRIGGERS wants. */
@@ -75,9 +99,32 @@ void sf_stacks_triggers_apply(void)
     bool take_bql;
     int r;
 
+    /* The hrtimer trigger goes first and goes anywhere: it is VM-scope and needs
+     * no parked vCPU, which is what lets sf_stacks_init push a boot-time
+     * `timer:` trigger before any vCPU exists. Without that, every profile would
+     * start at the first CHECKPOINT and boot — the part of the run this project
+     * measures most — would go unsampled. */
+    if (g_trig_hz_dirty) {
+        uint32_t hz = g_trig_hz;
+
+        g_trig_hz_dirty = false;
+        r = kvm_vm_ioctl(kvm_state, KVM_SF_PERF_TIMER, &hz);
+        if (r < 0) {
+            error_report("sf-stacks: KVM_SF_PERF_TIMER(hz=%u) failed: %s",
+                         hz, strerror(-r));
+            exit(1);
+        }
+        fprintf(stderr, "sf-stacks: timer trigger hz=%u\n", hz);
+    }
     /* Unlocked peek. g_trig_dirty is set by the monitor thread under the BQL, so
      * the worst a stale read here can do is defer the change by one boundary. */
     if (!g_trig_dirty) {
+        return;
+    }
+    /* Breakpoints need this vCPU parked (below). At machine_init_done there is
+     * no vCPU at all, so a boot-time breakpoint from SF_PERF_TRIG stays pending
+     * until the first CHECKPOINT — announced there, not silently. */
+    if (!current_cpu) {
         return;
     }
     /* The CHECKPOINT boundary runs BQL-free (lockless_io) while `sf_trig` edits
@@ -100,7 +147,6 @@ void sf_stacks_triggers_apply(void)
      * vCPU exits, which for a running guest is never. The CHECKPOINT boundary is
      * exactly that: current_cpu is the parked vCPU (sf_cp_write refuses to run
      * anywhere else), which is why this has one caller and it is there. */
-    assert(current_cpu);
     r = sf_kvm_triggers(current_cpu, &t);
     if (r < 0) {
         /* A trigger that silently did not arm looks exactly like a trigger whose
@@ -115,23 +161,27 @@ void sf_stacks_triggers_apply(void)
 
 static void sf_trig_list(Monitor *mon)
 {
-    monitor_printf(mon, "sf_trig: %u breakpoint trigger(s), dr7=0x%" PRIx64 "%s\n",
-                   g_trig.n, g_trig_dr7, g_trig_dirty ? " (pending)" : "");
+    sf_trig_msg(mon, "sf_trig: %u trigger(s), dr7=0x%" PRIx64 "%s\n",
+                   g_trig.n + (g_trig_hz ? 1 : 0), g_trig_dr7,
+                   (g_trig_dirty || g_trig_hz_dirty) ? " (pending)" : "");
+    if (g_trig_hz) {
+        sf_trig_msg(mon, "  id=0 timer:%u\n", g_trig_hz);
+    }
     for (uint32_t i = 0; i < g_trig.n; i++) {
         const struct kvm_sf_trigger *tr = &g_trig.trig[i];
 
-        monitor_printf(mon, "  id=%u addr=0x%" PRIx64 " collect=%u", tr->id,
+        sf_trig_msg(mon, "  id=%u addr=0x%" PRIx64 " collect=%u", tr->id,
                        (uint64_t)tr->addr, tr->n_collect);
         for (uint32_t j = 0; j < tr->n_collect; j++) {
             const struct kvm_sf_collect *c = &tr->collect[j];
 
-            monitor_printf(mon, " %s:%d", sf_trig_regs[c->reg], (int)c->off[0]);
+            sf_trig_msg(mon, " %s:%d", sf_trig_regs[c->reg], (int)c->off[0]);
             for (uint32_t k = 1; k < c->n_off; k++) {
-                monitor_printf(mon, ".%d", (int)c->off[k]);
+                sf_trig_msg(mon, ".%d", (int)c->off[k]);
             }
-            monitor_printf(mon, ":%u", c->width);
+            sf_trig_msg(mon, ":%u", c->width);
         }
-        monitor_printf(mon, "\n");
+        sf_trig_msg(mon, "\n");
     }
 }
 
@@ -152,20 +202,20 @@ static bool sf_trig_parse_collect(Monitor *mon, char *spec, struct kvm_sf_collec
     off_s = strchr(spec, ':');
     w_s = off_s ? strrchr(off_s + 1, ':') : NULL;
     if (!off_s || !w_s) {
-        monitor_printf(mon, "sf_trig: bad collect '%s' — %s\n", spec, want);
+        sf_trig_msg(mon, "sf_trig: bad collect '%s' — %s\n", spec, want);
         return false;
     }
     *off_s++ = '\0';
     *w_s++ = '\0';
     reg = sf_trig_reg(spec);
     if (reg < 0) {
-        monitor_printf(mon, "sf_trig: unknown register '%s'\n", spec);
+        sf_trig_msg(mon, "sf_trig: unknown register '%s'\n", spec);
         return false;
     }
     offs = g_strsplit(off_s, ".", 0);
     n = g_strv_length(offs);
     if (!n || n > KVM_SF_DEREF_MAX) {
-        monitor_printf(mon, "sf_trig: %u offsets in '%s' — 1..%d (each but the last "
+        sf_trig_msg(mon, "sf_trig: %u offsets in '%s' — 1..%d (each but the last "
                        "is a pointer hop)\n", n, off_s, KVM_SF_DEREF_MAX);
         return false;
     }
@@ -174,14 +224,14 @@ static bool sf_trig_parse_collect(Monitor *mon, char *spec, struct kvm_sf_collec
         gint64 off = g_ascii_strtoll(offs[i], &end, 0);
 
         if (!offs[i][0] || *end || off < INT32_MIN || off > INT32_MAX) {
-            monitor_printf(mon, "sf_trig: bad offset '%s'\n", offs[i]);
+            sf_trig_msg(mon, "sf_trig: bad offset '%s'\n", offs[i]);
             return false;
         }
         out->off[i] = (int32_t)off;
     }
     w = g_ascii_strtoull(w_s, &end, 0);
     if (*end || (w != 1 && w != 2 && w != 4 && w != 8)) {
-        monitor_printf(mon, "sf_trig: bad width '%s' — want 1|2|4|8\n", w_s);
+        sf_trig_msg(mon, "sf_trig: bad width '%s' — want 1|2|4|8\n", w_s);
         return false;
     }
     out->reg = (uint8_t)reg;
@@ -190,7 +240,7 @@ static bool sf_trig_parse_collect(Monitor *mon, char *spec, struct kvm_sf_collec
     return true;
 }
 
-void sf_stacks_trig_cmd(Monitor *mon, const char *args)
+bool sf_stacks_trig_cmd(Monitor *mon, const char *args)
 {
     g_autofree char *line = g_strdup(args ?: "");
     g_auto(GStrv) tok = g_strsplit_set(line, " \t", 0);
@@ -203,44 +253,72 @@ void sf_stacks_trig_cmd(Monitor *mon, const char *args)
     }
     if (w->len == 0 || !strcmp(g_ptr_array_index(w, 0), "list")) {
         sf_trig_list(mon);
-        return;
+        return true;
     }
     if (g_fd < 0) {
-        /* Triggers feed the sampler's ring; with no sampler there is nothing for
+        /* Triggers feed the session's ring; with no session there is nothing for
          * an event to land in. Say so rather than arm hardware for nobody. */
-        monitor_printf(mon, "sf_trig: the stack sampler is not armed (SF_STACK_HZ)\n");
-        return;
+        sf_trig_msg(mon, "sf_trig: no perf session is open (SF_PERF_OUT)\n");
+        return false;
     }
     if (!strcmp(g_ptr_array_index(w, 0), "add")) {
         struct kvm_sf_trigger *tr;
         char *end;
 
         if (w->len < 2) {
-            monitor_printf(mon, "sf_trig: add <addr> [<reg>:<off>[.<off>...]:<width>]...\n");
-            return;
+            sf_trig_msg(mon, "sf_trig: add timer:<hz> | add <addr> "
+                        "[<reg>:<off>[.<off>...]:<width>]...\n");
+            return false;
+        }
+        /* The frequency sampler is a trigger like any other, added and removed
+         * with the same verb. It carries id 0 — the id a record already uses for
+         * "produced by the hrtimer" — so there is one id space, not two. */
+        if (g_str_has_prefix(g_ptr_array_index(w, 1), "timer:")) {
+            const char *hz_s = (char *)g_ptr_array_index(w, 1) + 6;
+            uint64_t hz = g_ascii_strtoull(hz_s, &end, 0);
+
+            if (w->len > 2) {
+                sf_trig_msg(mon, "sf_trig: the timer trigger takes no collect items "
+                            "— it samples the stack it is standing on\n");
+                return false;
+            }
+            if (!*hz_s || *end || !hz || hz > 100000) {
+                sf_trig_msg(mon, "sf_trig: bad rate '%s' — want 1..100000\n", hz_s);
+                return false;
+            }
+            if (g_trig_hz) {
+                sf_trig_msg(mon, "sf_trig: the timer trigger is already registered "
+                            "at %u Hz — `del 0` first (one rate, one id)\n", g_trig_hz);
+                return false;
+            }
+            g_trig_hz = (uint32_t)hz;
+            g_trig_hz_dirty = true;
+            sf_trig_msg(mon, "sf_trig: added id=0 timer:%u — takes effect at the "
+                        "next checkpoint\n", g_trig_hz);
+            return true;
         }
         if (g_trig.n >= KVM_SF_TRIG_MAX) {
-            monitor_printf(mon, "sf_trig: all %d breakpoint slots are taken "
+            sf_trig_msg(mon, "sf_trig: all %d breakpoint slots are taken "
                            "(hardware debug registers)\n", KVM_SF_TRIG_MAX);
-            return;
+            return false;
         }
         if (w->len - 2 > KVM_SF_COLLECT_MAX) {
-            monitor_printf(mon, "sf_trig: at most %d collect items per trigger\n",
+            sf_trig_msg(mon, "sf_trig: at most %d collect items per trigger\n",
                            KVM_SF_COLLECT_MAX);
-            return;
+            return false;
         }
         tr = &g_trig.trig[g_trig.n];
         memset(tr, 0, sizeof(*tr));
         tr->addr = g_ascii_strtoull(g_ptr_array_index(w, 1), &end, 0);
         if (*end || !tr->addr) {
-            monitor_printf(mon, "sf_trig: bad address '%s'\n",
+            sf_trig_msg(mon, "sf_trig: bad address '%s'\n",
                            (char *)g_ptr_array_index(w, 1));
-            return;
+            return false;
         }
         for (guint i = 2; i < w->len; i++) {
             if (!sf_trig_parse_collect(mon, g_ptr_array_index(w, i),
                                        &tr->collect[i - 2])) {
-                return;
+                return false;
             }
         }
         tr->n_collect = (uint8_t)(w->len - 2);
@@ -252,10 +330,10 @@ void sf_stacks_trig_cmd(Monitor *mon, const char *args)
         tr->id = g_trig_next_id++;
         g_trig.n++;
         g_trig_dirty = true;
-        monitor_printf(mon, "sf_trig: added id=%u addr=0x%" PRIx64
+        sf_trig_msg(mon, "sf_trig: added id=%u addr=0x%" PRIx64
                        " collect=%u — takes effect at the next checkpoint\n",
                        tr->id, (uint64_t)tr->addr, tr->n_collect);
-        return;
+        return true;
     }
     if (!strcmp(g_ptr_array_index(w, 0), "del")) {
         const char *what = w->len > 1 ? g_ptr_array_index(w, 1) : "";
@@ -265,42 +343,56 @@ void sf_stacks_trig_cmd(Monitor *mon, const char *args)
         if (!strcmp(what, "all")) {
             g_trig.n = 0;
             g_trig_dirty = true;
-            monitor_printf(mon, "sf_trig: all removed — takes effect at the next checkpoint\n");
-            return;
+            g_trig_hz = 0;              /* "all" means all: the timer trigger too */
+            g_trig_hz_dirty = true;
+            sf_trig_msg(mon, "sf_trig: all removed — takes effect at the next checkpoint\n");
+            return true;
         }
         id = g_ascii_strtoull(what, &end, 0);
         if (!*what || *end) {
-            monitor_printf(mon, "sf_trig: del <id>|all\n");
-            return;
+            sf_trig_msg(mon, "sf_trig: del <id>|all\n");
+            return false;
+        }
+        if (id == 0) {
+            if (!g_trig_hz) {
+                sf_trig_msg(mon, "sf_trig: the timer trigger is not registered\n");
+                return false;
+            }
+            g_trig_hz = 0;
+            g_trig_hz_dirty = true;
+            sf_trig_msg(mon, "sf_trig: removed id=0 (timer) — takes effect at the "
+                        "next checkpoint\n");
+            return true;
         }
         for (uint32_t i = 0; i < g_trig.n; i++) {
             if (g_trig.trig[i].id == id) {
                 g_trig.trig[i] = g_trig.trig[g_trig.n - 1];
                 g_trig.n--;
                 g_trig_dirty = true;
-                monitor_printf(mon, "sf_trig: removed id=%" PRIu64
+                sf_trig_msg(mon, "sf_trig: removed id=%" PRIu64
                                " — takes effect at the next checkpoint\n", id);
-                return;
+                return true;
             }
         }
-        monitor_printf(mon, "sf_trig: no trigger with id=%" PRIu64 "\n", id);
-        return;
+        sf_trig_msg(mon, "sf_trig: no trigger with id=%" PRIu64 "\n", id);
+        return false;
     }
-    monitor_printf(mon, "sf_trig: [list] | add <addr> [<reg>:<off>[.<off>...]:<width>]... "
-                   "| del <id>|all\n");
+    sf_trig_msg(mon, "sf_trig: [list] | add timer:<hz> "
+                   "| add <addr> [<reg>:<off>[.<off>...]:<width>]... | del <id>|all\n");
+    return false;
 }
 
 static void sf_stacks_drain(void)
 {
     for (;;) {
-        struct kvm_sf_stack_harvest h = {
+        struct kvm_sf_perf_harvest h = {
             .buf = (uint64_t)(uintptr_t)g_batch,
             .cap = SF_STACK_BATCH,
             .ident_buf = (uint64_t)(uintptr_t)g_ident,
             .ident_cap = KVM_SF_IDENT_MAX,
         };
         ssize_t want;
-        int r = kvm_vm_ioctl(kvm_state, KVM_SF_STACK_HARVEST, &h);
+        int r = kvm_vm_ioctl(kvm_state, KVM_SF_PERF_HARVEST, &h);
 
         if (r < 0) {
             error_report("sf-stacks: harvest failed: %s", strerror(-r));
@@ -335,13 +427,13 @@ static void sf_stacks_drain(void)
         if (write(g_fd, g_batch, want) != want) {
             /* Losing samples silently would make a thin stack look like a real
              * measurement. Stop the sampler for real — the kernel side too:
-             * leaving it armed would keep kicking the vCPU at SF_STACK_HZ
+             * leaving it armed would keep kicking the vCPU on every timer tick
              * (pure perturbation) with nobody collecting. The truncated file
              * has no trailer, which is the designed "cannot audit" outcome. */
-            struct kvm_sf_stack_arm off = { .hz = 0 };
+            struct kvm_sf_perf_arm off = { .on = 0 };
 
             error_report("sf-stacks: short write, disarming: %s", strerror(errno));
-            kvm_vm_ioctl(kvm_state, KVM_SF_STACK_ARM, &off);
+            kvm_vm_ioctl(kvm_state, KVM_SF_PERF_ARM, &off);
             close(g_fd);
             g_fd = -1;
             return;
@@ -404,23 +496,23 @@ void sf_stacks_ident_flush(void)
 
 bool sf_stacks_flush(void)
 {
-    struct kvm_sf_stack_arm off = { .hz = 0 };
-    struct kvm_sf_stack_harvest h = { .buf = (uint64_t)(uintptr_t)g_batch, .cap = 0 };
+    struct kvm_sf_perf_arm off = { .on = 0 };
+    struct kvm_sf_perf_harvest h = { .buf = (uint64_t)(uintptr_t)g_batch, .cap = 0 };
     int cpl;
 
     if (g_fd < 0) {
         return false;
     }
-    kvm_vm_ioctl(kvm_state, KVM_SF_STACK_ARM, &off);
+    kvm_vm_ioctl(kvm_state, KVM_SF_PERF_ARM, &off);
     sf_stacks_drain();
     /* cap=0 harvests nothing but returns the counters — a drop is a hole in the
      * profile, so say so rather than let a thinner-than-expected result pass. */
-    if (kvm_vm_ioctl(kvm_state, KVM_SF_STACK_HARVEST, &h) == 0) {
+    if (kvm_vm_ioctl(kvm_state, KVM_SF_PERF_HARVEST, &h) == 0) {
         SfStackFileTrailer tr;
 
         if (h.dropped) {
             error_report("sf-stacks: WARNING %" PRIu64 " samples dropped (ring too small "
-                         "or SF_STACK_FLUSH_MS too long)", (uint64_t)h.dropped);
+                         "or SF_PERF_FLUSH_MS too long)", (uint64_t)h.dropped);
         }
         /* plan 2026-07-28-02: frame-table verdict. seam_bad is not a quality
          * metric to eyeball later — nonzero means the table and the running
@@ -522,48 +614,50 @@ static Notifier sf_stacks_exit_notifier = { .notify = sf_stacks_exit };
 
 void sf_stacks_init(void)
 {
-    const char *hz_s = getenv("SF_STACK_HZ");
-    const char *out = getenv("SF_STACK_OUT");
+    /* plan 2026-08-09-01 S2c: SF_STACK_* became SF_PERF_*, and the rate stopped
+     * being a session setting — it is a trigger now (SF_PERF_TRIG=timer:<hz>).
+     * The old names are refused rather than ignored: a recipe still exporting
+     * SF_STACK_HZ would otherwise produce a run with no profile and no complaint,
+     * which is the exact failure this rig has been bitten by before. */
+    static const char *const retired[] = {
+        "SF_STACK_HZ", "SF_STACK_OUT", "SF_STACK_FRAMES",
+        "SF_STACK_RING", "SF_STACK_FLUSH_MS", "SF_STACK_IDENT",
+    };
+    const char *out = getenv("SF_PERF_OUT");
+    const char *trig_s = getenv("SF_PERF_TRIG");
     const char *ftab_path;
     const char *koff_path;
-    struct kvm_sf_stack_arm arm = { 0 };
-    struct kvm_sf_stack_harvest h0;
+    struct kvm_sf_perf_arm arm = { 0 };
+    struct kvm_sf_perf_harvest h0;
     SfStackFileHdr hdr = { 0 };   /* pad must go out as 0 */
     g_autofree char *path = NULL;
-    uint32_t hz;
-    char *end;
     int r;
 
-    if (!hz_s || !hz_s[0]) {
-        return;
+    for (size_t i = 0; i < ARRAY_SIZE(retired); i++) {
+        if (getenv(retired[i])) {
+            error_report("sf-stacks: %s is retired (plan 2026-08-09-01 S2c) — "
+                         "SF_STACK_* are now SF_PERF_*, and SF_STACK_HZ=<n> is now "
+                         "SF_PERF_TRIG=timer:<n>", retired[i]);
+            exit(1);
+        }
     }
-    /* A typo'd value ("4khz") must not silently mean "off": the recipe's provenance
-     * records the raw env, so a silent no-arm here would leave a fingerprint that
-     * claims the sampler ran when it didn't. Unset/empty/"0" = off; garbage = die. */
-    hz = (uint32_t)strtoul(hz_s, &end, 10);
-    if (*end) {
-        error_report("sf-stacks: SF_STACK_HZ=\"%s\" is not a number", hz_s);
-        exit(1);
-    }
-    if (!hz) {
-        return;
-    }
+    /* The output file IS the session: no path, nothing to open, no ring. Triggers
+     * are a separate question (SF_PERF_TRIG, or `sf_trig add` later on). */
     if (!out || !out[0]) {
-        error_report("sf-stacks: SF_STACK_HZ set but SF_STACK_OUT missing");
-        exit(1);
+        return;
     }
 
-    arm.hz = hz;
-    arm.max_frames = (uint32_t)strtoul(getenv("SF_STACK_FRAMES") ?: "0", NULL, 10);
+    arm.on = 1;
+    arm.max_frames = (uint32_t)strtoul(getenv("SF_PERF_FRAMES") ?: "0", NULL, 10);
     /* plan 2026-07-29-02 T5: process identity. Needs this guest kernel's struct
      * offsets ($(KDIR)/vmlinux.sfkoff, build.mk `koff`), so an unset
      * SF_KERNEL_OFFSETS means identity off — same shape as SF_FRAME_TABLE: the
      * profile is still valid, user frames just carry no process. A path that IS
-     * set but unusable is a hard error. SF_STACK_IDENT picks the mode
+     * set but unusable is a hard error. SF_PERF_IDENT picks the mode
      * (exact|cached, default exact); costs are in plan 07-29-02 T5. */
     koff_path = getenv("SF_KERNEL_OFFSETS");
     if (koff_path && *koff_path) {
-        const char *mode = getenv("SF_STACK_IDENT") ?: "exact";
+        const char *mode = getenv("SF_PERF_IDENT") ?: "exact";
         g_autofree char *blob = NULL;
         GError *err = NULL;
         char *line;
@@ -573,7 +667,7 @@ void sf_stacks_init(void)
         } else if (!strcmp(mode, "cached")) {
             arm.ident_mode = KVM_SF_IDENT_CACHED;
         } else {
-            error_report("sf-stacks: SF_STACK_IDENT=\"%s\" — want exact|cached", mode);
+            error_report("sf-stacks: SF_PERF_IDENT=\"%s\" — want exact|cached", mode);
             exit(1);
         }
         if (!g_file_get_contents(koff_path, &blob, NULL, &err)) {
@@ -630,8 +724,8 @@ void sf_stacks_init(void)
         fprintf(stderr, "sf-stacks: process identity %s (offsets from %s)\n",
                 mode, koff_path);
     }
-    arm.ring_cap = (uint32_t)strtoul(getenv("SF_STACK_RING") ?: "0", NULL, 10);
-    g_period_ms = (int64_t)strtoll(getenv("SF_STACK_FLUSH_MS") ?: "100", NULL, 10);
+    arm.ring_cap = (uint32_t)strtoul(getenv("SF_PERF_RING") ?: "0", NULL, 10);
+    g_period_ms = (int64_t)strtoll(getenv("SF_PERF_FLUSH_MS") ?: "100", NULL, 10);
     if (g_period_ms <= 0) {
         g_period_ms = 100;
     }
@@ -678,16 +772,16 @@ void sf_stacks_init(void)
     /* plan 2026-07-29-02 T8.2: the user-space frame table union (SFUTAB1), one
      * upload covering every binary the maps artifact knows about. Same "unset is
      * legal, set-but-broken is fatal" convention as SF_FRAME_TABLE above; see
-     * sf/perf/utab.h. Must land before KVM_SF_STACK_ARM for the same reason the
+     * sf/perf/utab.h. Must land before KVM_SF_PERF_ARM for the same reason the
      * kernel table does — KVM only accepts a table upload while disarmed. */
     sf_utab_init();
 
     /* plan 2026-07-26-02: arm BEFORE the header write (was after) — the header
      * now carries the arm baseline/tsc_khz, which only exist once armed. */
     g_batch = g_malloc(SF_STACK_BATCH * sizeof(struct kvm_sf_stack_sample));
-    r = kvm_vm_ioctl(kvm_state, KVM_SF_STACK_ARM, &arm);
+    r = kvm_vm_ioctl(kvm_state, KVM_SF_PERF_ARM, &arm);
     if (r < 0) {
-        error_report("sf-stacks: KVM_SF_STACK_ARM failed: %s (sf-kvm patch with the "
+        error_report("sf-stacks: KVM_SF_PERF_ARM failed: %s (sf-kvm patch with the "
                      "stack sampler loaded?)", strerror(-r));
         exit(1);
     }
@@ -695,8 +789,8 @@ void sf_stacks_init(void)
     /* cap=0 harvests no records but still returns the counters — same trick
      * sf_stacks_exit() uses. This is the only place these two values are
      * read; they never change again until the next arm. */
-    h0 = (struct kvm_sf_stack_harvest){ .buf = (uint64_t)(uintptr_t)g_batch, .cap = 0 };
-    r = kvm_vm_ioctl(kvm_state, KVM_SF_STACK_HARVEST, &h0);
+    h0 = (struct kvm_sf_perf_harvest){ .buf = (uint64_t)(uintptr_t)g_batch, .cap = 0 };
+    r = kvm_vm_ioctl(kvm_state, KVM_SF_PERF_HARVEST, &h0);
     if (r < 0) {
         error_report("sf-stacks: post-arm harvest failed: %s", strerror(-r));
         exit(1);
@@ -745,8 +839,33 @@ void sf_stacks_init(void)
     qemu_add_exit_notifier(&sf_stacks_exit_notifier);
     g_timer = timer_new_ms(QEMU_CLOCK_REALTIME, sf_stacks_tick, NULL);
     timer_mod(g_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + g_period_ms);
-    fprintf(stderr, "sf-stacks: armed hz=%u frames=%u ring=%u flush=%" PRId64 "ms "
+    fprintf(stderr, "sf-stacks: armed frames=%u ring=%u flush=%" PRId64 "ms "
                      "rec_bytes=%u tsc_khz=%u -> %s\n",
-            hz, hdr.max_frames, arm.ring_cap ?: 16384, g_period_ms,
+            hdr.max_frames, arm.ring_cap ?: 16384, g_period_ms,
             hdr.rec_bytes, hdr.tsc_khz, path);
+
+    /* Triggers come last: the session — ring, tables, time origin — has to exist
+     * before anything can fire into it. SF_PERF_TRIG is a `;`-separated list of
+     * `sf_trig add` arguments, i.e. the scaffolding form of typing the verb, so
+     * there is one syntax and one parser rather than a privileged env for the
+     * timer and a monitor-only path for everything else. */
+    if (trig_s && *trig_s) {
+        g_auto(GStrv) specs = g_strsplit(trig_s, ";", 0);
+
+        for (char **p = specs; *p; p++) {
+            g_autofree char *cmd = NULL;
+
+            if (!**p) {
+                continue;
+            }
+            cmd = g_strdup_printf("add %s", *p);
+            if (!sf_stacks_trig_cmd(NULL, cmd)) {
+                error_report("sf-stacks: SF_PERF_TRIG: bad trigger \"%s\"", *p);
+                exit(1);
+            }
+        }
+        /* Pushes the timer trigger now (VM-scope). A breakpoint in the env stays
+         * pending until the first CHECKPOINT parks a vCPU — see the apply path. */
+        sf_stacks_triggers_apply();
+    }
 }

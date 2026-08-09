@@ -1,19 +1,30 @@
 /*
- * sf/perf/stacks — guest stack sampler sink (plan 2026-07-25-01).
+ * sf/perf/stacks — guest perf sink (plan 2026-07-25-01; renamed from the stack
+ * sampler by 2026-08-09-01 S2c, when the device became triggers x collectors).
  *
- * The sampling itself lives in the patched KVM (hrtimer kick -> frame-pointer
- * walk at the vCPU exit boundary, KVM_SF_STACK_ARM / _HARVEST). This file is
- * only the host-side sink: arm from the environment, drain the kernel ring on a
- * timer, append fixed-size records to a file that `sf-symbolize --stacks`
- * reads. Off unless SF_STACK_HZ is set.
+ * The sampling itself lives in the patched KVM (a trigger kicks the vCPU, the
+ * frame-pointer walk happens at the vCPU exit boundary, KVM_SF_PERF_ARM /
+ * _HARVEST). This file is only the host-side sink: open the session from the
+ * environment, drain the kernel ring on a timer, append fixed-size records to a
+ * file that `sf-symbolize --stacks` reads. Off unless SF_PERF_OUT is set.
  *
- * Env:
- *   SF_STACK_HZ        sample rate in Hz (unset / 0 = sampler off)
- *   SF_STACK_OUT       output path PREFIX; the file is "<prefix>.<pid>.sfstk"
- *                      so parallel workers sharing one env never collide
- *   SF_STACK_FRAMES    frames per sample (default = the kernel's 64 cap)
- *   SF_STACK_RING      kernel ring size in samples (default 16384)
- *   SF_STACK_FLUSH_MS  drain period (default 100)
+ * Env splits in two: what the SESSION is (below), and which TRIGGERS are
+ * pre-registered (SF_PERF_TRIG — scaffolding for typing `sf_trig add`, not a
+ * session setting; the set is editable at any checkpoint boundary afterwards).
+ *
+ *   SF_PERF_OUT        output path PREFIX; the file is "<prefix>.<pid>.sfstk"
+ *                      so parallel workers sharing one env never collide.
+ *                      Unset = no session at all.
+ *   SF_PERF_TRIG       `;`-separated `sf_trig add` arguments, e.g.
+ *                      "timer:4000" or "timer:4000;0xffffffff81000000 r14:8:8".
+ *                      Unset = a session with no triggers (legal: add them over
+ *                      HMP later). Timer triggers take effect immediately,
+ *                      breakpoints at the first checkpoint (per-vCPU hardware).
+ *   SF_PERF_FRAMES     frames per sample (default = the kernel's 64 cap)
+ *   SF_PERF_RING       kernel ring size in samples (default 16384)
+ *   SF_PERF_FLUSH_MS   drain period (default 100)
+ *   SF_PERF_IDENT      process-identity mode, exact|cached (default exact);
+ *                      needs SF_KERNEL_OFFSETS to do anything
  *   SF_FRAME_TABLE     path to the SFWTAB2 frame table built from THIS guest
  *                      kernel's vmlinux (tools/sf/analysis/gen_frame_table.py).
  *                      Lets the online walk put back the caller that a frame-
@@ -23,10 +34,10 @@
  *
  * File format (SFSTACK6): a 32-byte header, then a plain array of
  * struct kvm_sf_stack_sample (hdr.rec_bytes each), then an optional 40-byte
- * trailer. The header carries the KVM_SF_STACK_ARM baseline (arm_tsc_wall) and the
+ * trailer. The header carries the KVM_SF_PERF_ARM baseline (arm_tsc_wall) and the
  * host TSC frequency (tsc_khz) — both needed to turn every record's
  * tsc_wall/cyc_guest into a time-weighted profile, and both otherwise only
- * readable live via KVM_SF_STACK_HARVEST, which an offline analyzer reading
+ * readable live via KVM_SF_PERF_HARVEST, which an offline analyzer reading
  * an archived .sfstk has no QEMU process left to ask. The trailer carries
  * the final counters (end_tsc_wall/end_cyc_guest/taken/dropped) so a
  * self-consistency check can run without a live ioctl. A QEMU killed
@@ -61,10 +72,10 @@ typedef struct {
     char     magic[8];      /* SF_STACK_FILE_MAGIC, no NUL */
     uint32_t rec_bytes;     /* sizeof(struct kvm_sf_stack_sample) */
     uint32_t max_frames;    /* frames the kernel was told to walk */
-    uint64_t arm_tsc_wall;  /* raw rdtsc() at KVM_SF_STACK_ARM: every record's
-                              * tsc_wall baseline (KVM_SF_STACK_HARVEST's
+    uint64_t arm_tsc_wall;  /* raw rdtsc() at KVM_SF_PERF_ARM: every record's
+                              * tsc_wall baseline (KVM_SF_PERF_HARVEST's
                               * arm_tsc_wall, read once right after arming) */
-    uint32_t tsc_khz;       /* host TSC frequency (KVM_SF_STACK_HARVEST's
+    uint32_t tsc_khz;       /* host TSC frequency (KVM_SF_PERF_HARVEST's
                               * tsc_khz) — converts tsc_wall/cyc_guest deltas
                               * to time without a hardcoded constant */
     uint32_t pad;           /* 0; keeps the header 32 bytes (was stack_bytes) */
@@ -74,7 +85,7 @@ typedef struct {
  * QEMU died without either exiting cleanly or being flushed over HMP. */
 typedef struct {
     char     magic[8];       /* SF_STACK_FILE_TRAILER_MAGIC, no NUL */
-    uint64_t end_tsc_wall;   /* KVM_SF_STACK_HARVEST's now_tsc_wall at exit */
+    uint64_t end_tsc_wall;   /* KVM_SF_PERF_HARVEST's now_tsc_wall at exit */
     uint64_t end_cyc_guest;  /* now_cyc_guest at exit, summed over every vCPU */
     uint64_t taken;          /* cumulative samples taken (kernel-side) */
     uint64_t dropped;        /* cumulative ring-full drops (kernel-side) */
@@ -97,15 +108,23 @@ typedef struct {
  * sampler — re-arming resets the session's time origin (seq / cyc_guest /
  * arm_tsc_wall) and would put a second origin inside one file.
  *
- * sf_stacks_trig_cmd runs the HMP `sf_trig` verb (list / add / del); a collect
+ * sf_stacks_trig_cmd runs the `sf_trig` verb (list / add / del); a collect
  * item is `<reg>:<off>[.<off>...]:<width>`, the offsets being a dereference
- * chain (all but the last are 8-byte pointer hops). It only
- * edits the desired set; sf_stacks_triggers_apply pushes it to KVM, and the
- * only caller is the CHECKPOINT boundary (sf/checkpoint.c) — that is where the
- * vCPU is parked on its own thread, which is what a per-vCPU debug-register
- * ioctl needs, and it gives the change a definite, guest-visible-nowhere
- * moment instead of "somewhere in the middle of whatever was running". */
-void sf_stacks_trig_cmd(Monitor *mon, const char *args);
+ * chain (all but the last are 8-byte pointer hops). The frequency sampler is in
+ * the same set under id 0 (`add timer:<hz>` / `del 0`), so starting and stopping
+ * it is the same verb as any other trigger. It only edits the desired set;
+ * sf_stacks_triggers_apply pushes it to KVM, and the CHECKPOINT boundary
+ * (sf/checkpoint.c) is where breakpoints land — that is where the vCPU is parked
+ * on its own thread, which is what a per-vCPU debug-register ioctl needs, and it
+ * gives the change a definite, guest-visible-nowhere moment instead of
+ * "somewhere in the middle of whatever was running". The timer trigger is
+ * VM-scope and needs no parked vCPU, which is what lets sf_stacks_init register
+ * one from SF_PERF_TRIG before any vCPU exists (boot would go unsampled
+ * otherwise).
+ *
+ * Returns false if the verb was rejected — mon == NULL prints to stderr and is
+ * how SF_PERF_TRIG reuses this parser at startup. */
+bool sf_stacks_trig_cmd(Monitor *mon, const char *args);
 void sf_stacks_triggers_apply(void);
 
 /* Drop KVM's cr3 -> identity cache. Call wherever that mapping can have changed
@@ -114,7 +133,8 @@ void sf_stacks_triggers_apply(void);
  * No-op when identity resolution is off or running in exact mode. */
 void sf_stacks_ident_flush(void);
 
-/* Arm the sampler if SF_STACK_HZ says so; no-op otherwise. Call once at
+/* Open a perf session if SF_PERF_OUT says where to write it, and pre-register
+ * whatever SF_PERF_TRIG asks for; no-op otherwise. Call once at
  * machine_init_done, after kvm_state is up. */
 void sf_stacks_init(void);
 
@@ -137,9 +157,8 @@ bool sf_stacks_flush(void);
  * window is 2.4%, well past the ±0.1% smoke judge), so one change would force a
  * second one on the threshold or the denominator.
  *
- * Why a flag and not hz=0: re-arming resets sf_cyc_guest / sf_stack_seq /
- * sf_stack_arm_tsc_wall, i.e. a second time origin inside one file, which breaks seq
- * continuity and that same self-consistency judge at once.
+ * Why a flag and not "remove the timer trigger": removing it stops the tick, and
+ * the empty markers are what keep the detour's time visible in the file at all.
  *
  * No-op when the sampler was never armed. The ioctl is REQUIRED to exist when it was:
  * a stale kvm module means the window silently would not suppress anything, so this

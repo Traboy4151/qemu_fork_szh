@@ -662,7 +662,7 @@ struct kvm_sf_stack_sample {
 			 * unwinding any guest-visible tsc_offset/tsc-freeze state */
 	__u64 cyc_guest; /* this vCPU's accumulated guest-execution cycle as of
 			  * this sample: Σ(exit_tsc − entry_tsc) over every guest
-			  * -mode session completed since KVM_SF_STACK_ARM */
+			  * -mode session completed since KVM_SF_PERF_ARM */
 	__u8  in_guest;	/* 1 if IN_GUEST_MODE at the tick that produced this
 			 * sample (latched on the first tick of a possibly-
 			 * coalesced host-stall run — see sf_stack_timer_fn) */
@@ -692,7 +692,7 @@ struct kvm_sf_stack_sample {
 			 * because an older capture's zero here would read back
 			 * as "slot 0" rather than as "no data". */
 	__u32 seq;	/* this vCPU's sampling-attempt sequence number: bumped on
-			 * EVERY attempt since KVM_SF_STACK_ARM, including ones
+			 * EVERY attempt since KVM_SF_PERF_ARM, including ones
 			 * dropped for ring-full. cyc_guest's absolute-counter
 			 * telescoping identity always closes across a drop (that
 			 * is the point of it), so it cannot by itself tell "no
@@ -706,7 +706,7 @@ struct kvm_sf_stack_sample {
 	 * pad2[2] and say WHICH trigger produced this record and what its
 	 * collector read. */
 	__u8  trig_id;	/* 0 = the hrtimer trigger (the frequency sampler that
-			 * KVM_SF_STACK_ARM pre-registers); otherwise the id
+			 * KVM_SF_PERF_TIMER registers); otherwise the id
 			 * KVM_SF_TRIGGERS gave the breakpoint trigger that
 			 * fired. A tick that got coalesced with a breakpoint hit
 			 * reads as the breakpoint: that is the event with a
@@ -725,7 +725,7 @@ struct kvm_sf_stack_sample {
 	__u64 collect[KVM_SF_COLLECT_MAX];
 };
 
-/* Process-identity resolution mode (kvm_sf_stack_arm.ident_mode, plan
+/* Process-identity resolution mode (kvm_sf_perf_arm.ident_mode, plan
  * 2026-07-29-02 T5). Reading it means walking per-cpu `current` ->
  * `task_struct->comm` in the guest, which needs the offsets below.
  *
@@ -746,8 +746,14 @@ struct kvm_sf_stack_sample {
 #define KVM_SF_IDENT_CACHED	1
 #define KVM_SF_IDENT_EXACT	2
 
-struct kvm_sf_stack_arm {
-	__u32 hz;		/* in: sample rate; 0 = disarm */
+/* plan 2026-08-09-01 S2c: this opens/closes a sampling SESSION — the ring, the
+ * per-sample limits, the identity machinery, and the one time origin. It does
+ * NOT start any trigger: the hrtimer trigger's rate moved to KVM_SF_PERF_TIMER
+ * and breakpoint triggers to KVM_SF_TRIGGERS, so that adding or removing a
+ * trigger mid-run cannot reset the origin (which is what makes "one .sfstk file
+ * has exactly one time origin" structural rather than a convention). */
+struct kvm_sf_perf_arm {
+	__u32 on;		/* in: 1 = open the session, 0 = close it */
 	__u32 max_frames;	/* in: frames per sample (0 = MAX_FRAMES) */
 	__u32 ring_cap;		/* in: ring size in samples (0 = 16384) */
 	__u32 ident_mode;	/* in: KVM_SF_IDENT_* */
@@ -775,8 +781,8 @@ struct kvm_sf_stack_arm {
 
 /* sf breakpoint triggers + rich collectors (plan 2026-08-09-01).
  *
- * A perf event here is (trigger) x (collector). KVM_SF_STACK_ARM pre-registers
- * the hrtimer trigger (id 0, the frequency sampler); this ioctl owns the OTHER
+ * A perf event here is (trigger) x (collector). KVM_SF_PERF_TIMER owns the
+ * hrtimer trigger (id 0, the frequency sampler); this ioctl owns the OTHER
  * kind — a hardware code breakpoint (DR0-3, hence at most four) that fires an
  * event every time the guest executes one instruction address. Hardware
  * breakpoints and not INT3: INT3 means writing guest text, which pollutes both
@@ -860,7 +866,7 @@ struct kvm_sf_triggers {
 #define KVM_SF_IDENT_MAX 1024
 
 /* One resolved process identity. Slot number = index in the array returned by
- * KVM_SF_STACK_HARVEST, which is what kvm_sf_stack_sample.ident carries. cr3 is
+ * KVM_SF_PERF_HARVEST, which is what kvm_sf_stack_sample.ident carries. cr3 is
  * kept for diagnosis: two live slots with the same cr3 and different comms is
  * exactly the pgd recycling described above, made visible instead of guessed at. */
 struct kvm_sf_ident {
@@ -903,16 +909,16 @@ struct kvm_sf_ident {
  * [unresolved]. Crossings with NO pt_regs to check against (the syscall
  * entry/exit window — see the walker's third-crossing comment) are not
  * run through this check at all: they resolve normally and are counted
- * separately via kvm_sf_stack_harvest.ident_no_anchor. */
+ * separately via kvm_sf_perf_harvest.ident_no_anchor. */
 #define KVM_SF_IDENT_MISATTRIB	0xffffu
 
-struct kvm_sf_stack_harvest {
+struct kvm_sf_perf_harvest {
 	__u64 buf;	/* in: user struct kvm_sf_stack_sample[cap] */
 	__u32 cap;	/* in: capacity in samples */
 	__u32 count;	/* out: samples written */
 	__u64 dropped;	/* out: cumulative ring-full drops */
 	__u64 taken;	/* out: cumulative samples taken */
-	__u64 arm_tsc_wall;	/* out: raw rdtsc() at KVM_SF_STACK_ARM — every
+	__u64 arm_tsc_wall;	/* out: raw rdtsc() at KVM_SF_PERF_ARM — every
 				 * sample's tsc_wall baseline, host TSC being one
 				 * clock domain shared by every vCPU */
 	__u64 now_tsc_wall;	/* out: raw rdtsc() taken during THIS harvest call
@@ -927,7 +933,7 @@ struct kvm_sf_stack_harvest {
 				 * the samples this call actually returned (via
 				 * consecutive cyc_guest deltas) vs. this field is
 				 * how much a ring-full drop hid — see the
-				 * kernel-side comment on sf_stack_harvest() for why
+				 * kernel-side comment on sf_perf_harvest() for why
 				 * it is exact even across drops */
 	__u32 tsc_khz;		/* out: host tsc_khz (the global kernel-measured
 				 * one, not vcpu->arch.virtual_tsc_khz) — tsc_wall/
@@ -1869,8 +1875,17 @@ struct kvm_sf_frame_table {
 	__u32 pad;
 };
 #define KVM_SF_FRAME_TABLE           _IOW(KVMIO, 0xf0, struct kvm_sf_frame_table)
-#define KVM_SF_STACK_ARM             _IOW(KVMIO, 0xee, struct kvm_sf_stack_arm)
-#define KVM_SF_STACK_HARVEST         _IOWR(KVMIO, 0xef, struct kvm_sf_stack_harvest)
+/* ARM took a NEW ioctl number in S2c: its first word changed meaning (hz -> on)
+ * while the struct size — all _IOW encodes — did not, so an old QEMU would have
+ * armed a session and then sampled nothing, which is a thin profile that looks
+ * real. Both directions now get -ENOTTY instead. 0xee stays retired. */
+#define KVM_SF_PERF_ARM             _IOW(KVMIO, 0xf5, struct kvm_sf_perf_arm)
+#define KVM_SF_PERF_HARVEST         _IOWR(KVMIO, 0xef, struct kvm_sf_perf_harvest)
+/* plan 2026-08-09-01 S2c: the hrtimer trigger's rate, split out of ARM so the
+ * frequency sampler is a trigger like any other. Arg __u32 hz; 0 removes it.
+ * VM-scope because an hrtimer is software — which is what lets QEMU register a
+ * boot-time `timer:` trigger before any vCPU exists. */
+#define KVM_SF_PERF_TIMER           _IOW(KVMIO, 0xf6, __u32)
 /* sf dump-window (plan 2026-07-29-01 T3): while a dump detour runs, sample without
  * walking — the tick lands as an nframes=0 empty marker. Arg __u32: 1 = open,
  * 0 = closed. Distinct from hz=0 on purpose: disarm+re-arm would reset the sampler's

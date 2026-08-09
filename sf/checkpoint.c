@@ -295,7 +295,7 @@ static void sf_cp_machine_done(Notifier *n, void *unused)
      * absent the port keeps its standalone guest-driven behavior. */
     sf_control_init();
 
-    /* Guest stack sampler (plan 2026-07-25-01): off unless SF_STACK_HZ is set. */
+    /* Guest stack sampler (plan 2026-07-25-01): off unless SF_PERF_OUT is set. */
     sf_stacks_init();
 
     /* The dump detour's arming knob (plan 07-29-01 T3). After sf_stacks_init: a

@@ -7,7 +7,7 @@
  * builds and uploads the union of those tables: one SFUTAB1 blob (comm directory
  * + routes + per-binary interval tables) constructed from
  *   - the maps artifact the perf sampler already produces
- *     ($SF_STACK_OUT.maps, "# sf-maps 2" — sf/dump.c), which says which address
+ *     ($SF_PERF_OUT.maps, "# sf-maps 2" — sf/dump.c), which says which address
  *     ranges belong to which (comm, file); and
  *   - a directory of pre-built per-binary tables (SF_USER_FTABS, one
  *     <guest-path>.sfwtab + .meta pair per binary — "[未落地] per-binary 表
@@ -29,7 +29,7 @@
 #ifndef SF_PERF_UTAB_H
 #define SF_PERF_UTAB_H
 
-/* Call after the kernel frame table upload and before KVM_SF_STACK_ARM in
+/* Call after the kernel frame table upload and before KVM_SF_PERF_ARM in
  * sf_stacks_init() — KVM only accepts a frame-table upload while disarmed. */
 void sf_utab_init(void);
 

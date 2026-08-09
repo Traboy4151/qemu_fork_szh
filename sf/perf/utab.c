@@ -395,7 +395,7 @@ static void utab_selftest_dump(GByteArray *blob)
 void sf_utab_init(void)
 {
     const char *dir = getenv("SF_USER_FTABS");
-    const char *out = getenv("SF_STACK_OUT");
+    const char *out = getenv("SF_PERF_OUT");
     g_autofree char *maps_path = NULL;
     g_autofree char *maps_text = NULL;
     GPtrArray *comms;
@@ -408,8 +408,8 @@ void sf_utab_init(void)
         return;   /* legal: no per-binary tables this run, same as SF_FRAME_TABLE unset */
     }
     if (!out || !out[0]) {
-        error_report("sf-utab: SF_USER_FTABS is set but SF_STACK_OUT is missing — "
-                     "the maps artifact this reads lives at \"$SF_STACK_OUT.maps\"");
+        error_report("sf-utab: SF_USER_FTABS is set but SF_PERF_OUT is missing — "
+                     "the maps artifact this reads lives at \"$SF_PERF_OUT.maps\"");
         exit(1);
     }
     maps_path = g_strdup_printf("%s.maps", out);

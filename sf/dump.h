@@ -23,7 +23,7 @@
  * guest hint is simply ignored — "没有 perf 的时候可以忽略 dump"; any other value
  * arms it, same convention as SF_SHM_SAVE). Maps are byte-for-byte stable across
  * boots (plan 07-29-02 T5「定案的形状」), so the artifact lands beside the perf
- * sampler's output (SF_STACK_OUT's prefix, sf/perf/stacks.h) and is reused across
+ * sampler's output (SF_PERF_OUT's prefix, sf/perf/stacks.h) and is reused across
  * boots via a fingerprint (SF_MAPS_FP — rootfs cpio hash + topology + binary set,
  * computed by the caller; this file treats it as an opaque string): a cache hit
  * makes the guest's automatic hint (SITE-CLEAN, see race_loop.rs) a no-op — the
