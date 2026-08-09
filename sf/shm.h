@@ -113,19 +113,19 @@
 #define SF_SHM_CTL_OFFER_VA_OFF   (SF_SHM_CTL_LEN - SF_SHM_CTL_OFFER_DESC_SIZE)  /* u64 */
 #define SF_SHM_CTL_OFFER_LEN_OFF  (SF_SHM_CTL_LEN - 4u)                          /* u32 */
 
-/* carrierdump armed word (route Z, plan 2026-08-03-01, arch/probes.md「坏格状态载体 dump」/
- * arch/control-channel.md「carrierdump 武装位」): host->guest, mirror of sfabi::shm's
- * CTL_CARRIERDUMP_N_OFF. u32, 0 = off, >0 = on and the value is the dump repeat count N.
- * Sits immediately BEFORE the OFFER descriptor (same tail-placement rationale as OFFER
- * above: tail offsets anchor to SF_SHM_CTL_LEN and never move). Direction matches
- * SF_SHM_CTL_REQ_OFF (host->guest) but it is deliberately NOT consume-and-clear: the guest's
- * carrier_dump_loop reads it across N rounds of restore->dump->restore in one arming, and
- * "read once, clear" would disarm it after round one. QEMU C code never touches this field —
- * it is written directly by the outer Rust controller (mmap of this memfd) and read by the
- * guest's own sfabi::shm::Shm::carrierdump_n(), a pure host<->guest channel this header only
- * mirrors the offset of. */
-#define SF_SHM_CTL_CARRIERDUMP_N_SIZE  4u    /* u32, reserved just before the OFFER descriptor */
-#define SF_SHM_CTL_CARRIERDUMP_N_OFF  (SF_SHM_CTL_OFFER_VA_OFF - SF_SHM_CTL_CARRIERDUMP_N_SIZE)
+/* Application word area, reserved immediately BEFORE the OFFER descriptor (same tail-placement
+ * rationale as OFFER above: tail offsets anchor to SF_SHM_CTL_LEN and never move). These bytes
+ * belong to the EXPERIMENT layer: host->guest u32 words such as probe arming bits, written
+ * directly by the outer Rust controller (mmap of this memfd) and read by the guest's own sfabi.
+ * QEMU C code never touches them — the engine's only involvement is zeroing the whole segment on
+ * cold-start rebuild, which is why every word in here has to treat 0 as "unset".
+ *
+ * Deliberately ANONYMOUS: how many words live here, what they mean and how they are encoded is
+ * defined in the experiment layer (tools/sf/test/race-scn), not in this ABI. It used to be one
+ * named macro per probe, i.e. the ABI grew with every experiment batch; the header now only
+ * reserves the bytes, so that no framework field is ever placed on top of them.
+ * Mirrors sfabi::shm's CTL_APP_LEN. */
+#define SF_SHM_CTL_APP_RESERVED  32u
 #define SF_SHM_CTL_REQ_MAPS    1u    /* "dump the filtered /proc/<pid>/maps, OFFER it" */
 
 /* Scenario-segment size knob (pages), env SF_SHM_SCN_PAGES. Default 2 ⇒ a

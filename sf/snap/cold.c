@@ -320,7 +320,8 @@ int sf_cold_start(const char *common_dir, const char *private_dir,
             goto out;
         }
     }
-    /* Dim-A: warm host pages before first guest race window (opt-in). */
+    /* Dim-A: warm host pages before the guest resumes from the cold-start
+     * landing site (opt-in). */
     sf_prefault_after_cold_start(target);
     sf_tripwire_arm(true);
     ret = 0;

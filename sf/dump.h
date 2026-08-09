@@ -26,7 +26,7 @@
  * sampler's output (SF_PERF_OUT's prefix, sf/perf/stacks.h) and is reused across
  * boots via a fingerprint (SF_MAPS_FP — rootfs cpio hash + topology + binary set,
  * computed by the caller; this file treats it as an opaque string): a cache hit
- * makes the guest's automatic hint (SITE-CLEAN, see race_loop.rs) a no-op — the
+ * makes the guest's automatic hint (the SITE-CLEAN checkpoint site) a no-op — the
  * detour never runs; a mismatch is fail-loud, never a silent re-dump or silent
  * reuse. Host-driven `D` (gate.c) always performs a live dump regardless of the
  * cache, and overwrites it on success — an explicit ask for current state, not the
