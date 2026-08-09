@@ -121,7 +121,7 @@
  * cold-start rebuild, which is why every word in here has to treat 0 as "unset".
  *
  * Deliberately ANONYMOUS: how many words live here, what they mean and how they are encoded is
- * defined in the experiment layer (tools/sf/test/race-scn), not in this ABI. It used to be one
+ * defined in the experiment layer (tools/exp/race-loop/scn), not in this ABI. It used to be one
  * named macro per probe, i.e. the ABI grew with every experiment batch; the header now only
  * reserves the bytes, so that no framework field is ever placed on top of them.
  * Mirrors sfabi::shm's CTL_APP_LEN. */
