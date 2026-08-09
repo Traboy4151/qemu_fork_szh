@@ -38,13 +38,18 @@
 #ifndef SF_PERF_STACKS_H
 #define SF_PERF_STACKS_H
 
-/* SFSTACK7 (plan 2026-07-29-02 T5): records carry `ident`, a slot into the identity
- * section below, carved out of the old pad — so the record is still 600 bytes and an
- * SFSTACK6 file would parse "successfully" with every sample reading as slot 0. That is
- * a readable wrong answer (silently "all unknown"), which is what the magic exists to
- * prevent. Readers reject anything but this; older archives are not supported (human
- * 2026-07-29 「旧的东西不要考虑兼容」). */
-#define SF_STACK_FILE_MAGIC "SFSTACK7"
+/* SFSTACK8 (plan 2026-08-09-01): the trigger x collector model. Records carry
+ * `trig_id` (which trigger produced this event; 0 = the hrtimer one) plus the rich
+ * collector's `collect[]` readings, which grew the record past 600 bytes. Readers
+ * reject anything but this; older archives are not supported (human 2026-07-29
+ * 「旧的东西不要考虑兼容」) — and here the record SIZE changed too, so an old file
+ * would not even mis-parse into plausible fields, it would slide.
+ *
+ * SFSTACK7 (plan 2026-07-29-02 T5) was the previous version: records carried `ident`
+ * carved out of the old pad at the same 600 bytes, so an SFSTACK6 file parsed
+ * "successfully" with every sample reading as slot 0 — a readable wrong answer, which
+ * is the failure the magic exists to prevent. */
+#define SF_STACK_FILE_MAGIC "SFSTACK8"
 #define SF_STACK_FILE_TRAILER_MAGIC "SFSTKEND"
 /* Identity section: written after the trailer, so a reader that only knows records +
  * trailer still stops in the right place. Absent when identity resolution was off.
@@ -85,6 +90,21 @@ typedef struct {
     uint32_t count;         /* entries that follow */
     uint32_t entry_bytes;   /* sizeof(struct kvm_sf_ident) */
 } SfStackFileIdentHdr;
+
+/* Trigger management (plan 2026-08-09-01, tools/sf/arch/stack-sampler.md
+ * 「触发器动态增删」). A perf event is (trigger) x (collector); starting and
+ * stopping observation is adding and removing triggers, not re-arming the
+ * sampler — re-arming resets the session's time origin (seq / cyc_guest /
+ * arm_tsc_wall) and would put a second origin inside one file.
+ *
+ * sf_stacks_trig_cmd runs the HMP `sf_trig` verb (list / add / del). It only
+ * edits the desired set; sf_stacks_triggers_apply pushes it to KVM, and the
+ * only caller is the CHECKPOINT boundary (sf/checkpoint.c) — that is where the
+ * vCPU is parked on its own thread, which is what a per-vCPU debug-register
+ * ioctl needs, and it gives the change a definite, guest-visible-nowhere
+ * moment instead of "somewhere in the middle of whatever was running". */
+void sf_stacks_trig_cmd(Monitor *mon, const char *args);
+void sf_stacks_triggers_apply(void);
 
 /* Drop KVM's cr3 -> identity cache. Call wherever that mapping can have changed
  * under us: after every restore (page tables roll back with guest RAM) and when a

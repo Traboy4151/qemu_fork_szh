@@ -633,6 +633,12 @@ struct kvm_sf_arena_hdr {
  * struct kvm_sf_stack_sample array. */
 #define KVM_SF_STACK_MAX_FRAMES 64
 
+/* plan 2026-08-09-01: how many (register, offset, width) readings one trigger's
+ * collector descriptor can take. Four is what the first use needs — the waker
+ * edge reads goid+startpc off the current g (R14) and off the target g (the
+ * argument register) — and every extra slot is 8 bytes on EVERY record. */
+#define KVM_SF_COLLECT_MAX 4
+
 /* plan 2026-07-26-02: time-weighting. Every sample now also carries the raw host
  * TSC it was taken at (tsc_wall) and this vCPU's running guest-execution-cycle
  * total (cyc_guest), so an analyzer can turn "one sample = one unit" into "one
@@ -695,11 +701,28 @@ struct kvm_sf_stack_sample {
 			 * two consecutive RECORDED samples is what tells them
 			 * apart, so the analyzer can discard that Δ interval
 			 * instead of attributing it to whichever stack landed */
-	__u32 pad2[2];	/* was nstack + pad; the raw-stack tail retired with the
-			 * offline ORC replay it fed (2026-07-30 「栈字节不留」).
-			 * Kept as pad so frames[] stays at offset 88 and the
-			 * record stays 600 bytes. */
+	/* plan 2026-08-09-01: trigger x collector. A perf event is (when to
+	 * sample) x (what to read); these three bytes come out of the old
+	 * pad2[2] and say WHICH trigger produced this record and what its
+	 * collector read. */
+	__u8  trig_id;	/* 0 = the hrtimer trigger (the frequency sampler that
+			 * KVM_SF_STACK_ARM pre-registers); otherwise the id
+			 * KVM_SF_TRIGGERS gave the breakpoint trigger that
+			 * fired. A tick that got coalesced with a breakpoint hit
+			 * reads as the breakpoint: that is the event with a
+			 * definite site, and the sample is standing on it. */
+	__u8  n_collect; /* entries of collect[] this trigger's descriptor filled */
+	__u8  collect_bad; /* bitmask of collect[] entries whose guest read
+			 * faulted (value left 0). A zero here and a zero value
+			 * are different facts — a goid really can be 0. */
+	__u8  pad2;
+	__u32 pad3;
 	__u64 frames[KVM_SF_STACK_MAX_FRAMES];
+	/* plan 2026-08-09-01: the rich collector's readings, in descriptor
+	 * order. Appended AFTER frames[] so the frames[] offset (88) that every
+	 * reader hardcodes stays put; the record grew, so the file magic bumped
+	 * (SFSTACK7 -> SFSTACK8). */
+	__u64 collect[KVM_SF_COLLECT_MAX];
 };
 
 /* Process-identity resolution mode (kvm_sf_stack_arm.ident_mode, plan
@@ -748,6 +771,61 @@ struct kvm_sf_stack_arm {
 	 * comm, so it is covered by the same switch-window anchor check.
 	 * Required when ident_mode != OFF, same as the fields above. */
 	__u32 koff_task_tgid;
+};
+
+/* sf breakpoint triggers + rich collectors (plan 2026-08-09-01).
+ *
+ * A perf event here is (trigger) x (collector). KVM_SF_STACK_ARM pre-registers
+ * the hrtimer trigger (id 0, the frequency sampler); this ioctl owns the OTHER
+ * kind — a hardware code breakpoint (DR0-3, hence at most four) that fires an
+ * event every time the guest executes one instruction address. Hardware
+ * breakpoints and not INT3: INT3 means writing guest text, which pollutes both
+ * snapshot content and dirty-page tracking. The price is the four-slot cap.
+ *
+ * The hit path is the timer's: the #DB VM-exit only sets the same pending flag,
+ * and the sample is taken at the top of the next vcpu_enter_guest — same
+ * context, same walk, same ring. Nothing about the guest's register state is
+ * changed, so the sample's RIP is the breakpoint address and the registers are
+ * the ones the guest was about to run that instruction with.
+ *
+ * Per-vCPU on purpose: debug registers are per-CPU hardware. Userspace issues
+ * this on each vCPU it wants covered, from that vCPU's own thread, at a moment
+ * the vCPU is out of KVM_RUN (the rig uses the CHECKPOINT boundary).
+ *
+ * The trigger set is DECLARATIVE — every call replaces the whole set, and n = 0
+ * removes everything and puts the guest's own debug registers back.
+ */
+#define KVM_SF_TRIG_MAX 4	/* DR0-3 */
+
+/* One reading: value = guest memory at (register + off), zero-extended from
+ * @width bytes. Deliberately flat, with no chained dereference: the descriptor
+ * says (base register, offset, width) and nothing else, so the guest-layout
+ * knowledge (which register holds what, where a field sits in a struct) stays
+ * with the caller and this stays a dumb recorder. */
+struct kvm_sf_collect {
+	__u8  reg;	/* base register, a VCPU_REGS_* index (0 = RAX .. 15 = R15) */
+	__u8  width;	/* 1, 2, 4 or 8 bytes */
+	__u16 pad;
+	__s32 off;	/* signed byte offset from the register's value */
+};
+
+struct kvm_sf_trigger {
+	__u8  id;	/* 1..255, stamped into every event this trigger produces.
+			 * 0 is reserved for the hrtimer trigger. */
+	__u8  n_collect;
+	__u16 pad;
+	__u32 flags;	/* 0 */
+	__u64 addr;	/* guest linear address of the instruction to break on */
+	struct kvm_sf_collect collect[KVM_SF_COLLECT_MAX];
+};
+
+struct kvm_sf_triggers {
+	__u32 n;	/* in: breakpoint triggers in trig[]; 0 = remove all */
+	__u32 pad;
+	__u64 dr7;	/* out: the DR7 actually programmed. 0 means nothing is
+			 * armed and the guest's own debug state is back — the
+			 * machine-checkable "no residue" reading. */
+	struct kvm_sf_trigger trig[KVM_SF_TRIG_MAX];
 };
 
 #define KVM_SF_COMM_LEN 16
@@ -1794,6 +1872,13 @@ struct kvm_sf_user_frame_table {
 	__u32 pad;
 };
 #define KVM_SF_USER_FRAME_TABLE      _IOW(KVMIO, 0xf3, struct kvm_sf_user_frame_table)
+/* sf breakpoint triggers (plan 2026-08-09-01). VCPU ioctl, declarative: replaces
+ * the whole set and reports the DR7 it programmed. See struct kvm_sf_triggers.
+ * Being a NEW ioctl number is also the version handshake for the record layout
+ * this patch grew (trig_id + collect[]): a stale kvm module answers -ENOTTY, so
+ * QEMU probes it once at arm time instead of writing files whose records the
+ * module and the reader disagree about the size of. */
+#define KVM_SF_TRIGGERS              _IOWR(KVMIO, 0xf4, struct kvm_sf_triggers)
 
 /* Available with KVM_CAP_HYPERV_CPUID (vcpu) / KVM_CAP_SYS_HYPERV_CPUID (system) */
 #define KVM_GET_SUPPORTED_HV_CPUID _IOWR(KVMIO, 0xc1, struct kvm_cpuid2)

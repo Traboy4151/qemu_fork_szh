@@ -175,6 +175,14 @@ void hmp_sf_config(Monitor *mon, const QDict *qdict)
     }
 }
 
+/* Breakpoint triggers for the perf sampler (plan 2026-08-09-01). The verb and
+ * its state live with the sampler (sf/perf/stacks.c); this is only the HMP seat.
+ * `sf_trig [list] | add <addr> [<reg>:<off>:<width>]... | del <id>|all`. */
+void hmp_sf_trig(Monitor *mon, const QDict *qdict)
+{
+    sf_stacks_trig_cmd(mon, qdict_get_try_str(qdict, "args"));
+}
+
 /* The exit point of both EXIT paths (guest sf_cp EXIT / HMP sf_exit). See sf.h
  * for why this is a bare exit() and not a shutdown request. */
 G_NORETURN void sf_exit_now(int code)

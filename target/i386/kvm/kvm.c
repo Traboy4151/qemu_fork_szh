@@ -3942,6 +3942,11 @@ void sf_kvm_refreeze_tsc(CPUState *cs)
  * (the Nyx NO_PT_NYX model). RIP and all other regs come back from KVM_GET_REGS
  * unchanged. Hot restore returns through the I/O handler; cold-start explicitly
  * skips a verified checkpoint outl before resuming the guest. */
+int sf_kvm_triggers(CPUState *cs, struct kvm_sf_triggers *t)
+{
+    return kvm_vcpu_ioctl(cs, KVM_SF_TRIGGERS, t);
+}
+
 void sf_kvm_put_rax(CPUState *cs, uint64_t value)
 {
     struct kvm_regs regs;

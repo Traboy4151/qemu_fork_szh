@@ -5,8 +5,12 @@
 #include <linux/kvm.h>
 #include "qemu/error-report.h"
 #include "qemu/timer.h"
+#include "qemu/main-loop.h"  /* bql_lock/bql_locked: the boundary runs BQL-free */
+#include "monitor/monitor.h"  /* monitor_printf: the sf_trig verb */
 #include "system/kvm.h"
 #include "system/system.h"   /* qemu_add_exit_notifier: final drain */
+#include "hw/core/cpu.h"     /* first_cpu / current_cpu: KVM_SF_TRIGGERS is per-vCPU */
+#include "sf/kvm_tsc.h"      /* sf_kvm_triggers: the per-vCPU ioctl lives in target/i386 */
 #include "sf/perf/stacks.h"
 #include "sf/perf/utab.h"
 
@@ -37,6 +41,236 @@ static uint64_t   g_ident_miss;
 static uint64_t   g_ident_misattrib;
 static uint64_t   g_ident_no_anchor;
 static uint32_t   g_ident_mode;   /* KVM_SF_IDENT_* as armed */
+
+/* plan 2026-08-09-01: the breakpoint trigger set. `g_trig` is what the operator
+ * has ASKED for; KVM only learns about it at a CHECKPOINT boundary, so a change
+ * made over HMP mid-run lands at a definite point instead of somewhere inside
+ * whatever the guest was doing. g_trig_dr7 is KVM's answer from the last push —
+ * 0 means nothing of ours is armed in hardware. */
+static struct kvm_sf_triggers g_trig;
+static bool     g_trig_dirty;
+static uint64_t g_trig_dr7;
+static uint8_t  g_trig_next_id = 1;   /* 0 is the hrtimer trigger's id */
+
+/* x86 register-number order (VCPU_REGS_*), which is also the instruction
+ * encoding order — index == the number KVM_SF_TRIGGERS wants. */
+static const char *const sf_trig_regs[16] = {
+    "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+    "r8",  "r9",  "r10", "r11", "r12", "r13", "r14", "r15",
+};
+
+static int sf_trig_reg(const char *name)
+{
+    for (int i = 0; i < 16; i++) {
+        if (!strcmp(name, sf_trig_regs[i])) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+void sf_stacks_triggers_apply(void)
+{
+    struct kvm_sf_triggers t;
+    bool take_bql;
+    int r;
+
+    /* Unlocked peek. g_trig_dirty is set by the monitor thread under the BQL, so
+     * the worst a stale read here can do is defer the change by one boundary. */
+    if (!g_trig_dirty) {
+        return;
+    }
+    /* The CHECKPOINT boundary runs BQL-free (lockless_io) while `sf_trig` edits
+     * the set from the monitor thread under the BQL — so the COPY has to be
+     * locked, or a half-written set gets installed in hardware. Same
+     * take-if-not-held shape the snapshot/restore cases in sf/checkpoint.c use
+     * (TCG enters the I/O path with the BQL already held). The ioctl itself is
+     * outside the lock: it touches only this vCPU. */
+    take_bql = !bql_locked();
+    if (take_bql) {
+        bql_lock();
+    }
+    t = g_trig;
+    g_trig_dirty = false;
+    if (take_bql) {
+        bql_unlock();
+    }
+    /* Per-vCPU ioctl, and it must run on that vCPU's own thread with the vCPU out
+     * of KVM_RUN — from any other thread it would block on vcpu->mutex until the
+     * vCPU exits, which for a running guest is never. The CHECKPOINT boundary is
+     * exactly that: current_cpu is the parked vCPU (sf_cp_write refuses to run
+     * anywhere else), which is why this has one caller and it is there. */
+    assert(current_cpu);
+    r = sf_kvm_triggers(current_cpu, &t);
+    if (r < 0) {
+        /* A trigger that silently did not arm looks exactly like a trigger whose
+         * site never executes, and the run it spoils is minutes long. */
+        error_report("sf-stacks: KVM_SF_TRIGGERS(n=%u) failed: %s", t.n, strerror(-r));
+        exit(1);
+    }
+    g_trig_dr7 = t.dr7;
+    fprintf(stderr, "sf-stacks: triggers applied n=%u dr7=0x%" PRIx64 "\n",
+            t.n, g_trig_dr7);
+}
+
+static void sf_trig_list(Monitor *mon)
+{
+    monitor_printf(mon, "sf_trig: %u breakpoint trigger(s), dr7=0x%" PRIx64 "%s\n",
+                   g_trig.n, g_trig_dr7, g_trig_dirty ? " (pending)" : "");
+    for (uint32_t i = 0; i < g_trig.n; i++) {
+        const struct kvm_sf_trigger *tr = &g_trig.trig[i];
+
+        monitor_printf(mon, "  id=%u addr=0x%" PRIx64 " collect=%u", tr->id,
+                       (uint64_t)tr->addr, tr->n_collect);
+        for (uint32_t j = 0; j < tr->n_collect; j++) {
+            monitor_printf(mon, " %s:%d:%u", sf_trig_regs[tr->collect[j].reg],
+                           (int)tr->collect[j].off, tr->collect[j].width);
+        }
+        monitor_printf(mon, "\n");
+    }
+}
+
+/* `<reg>:<off>:<width>` — one rich-collector reading. off is signed and accepts
+ * 0x; width is 1/2/4/8 (KVM re-checks, this is only for a readable message). */
+static bool sf_trig_parse_collect(Monitor *mon, char *spec, struct kvm_sf_collect *out)
+{
+    char *off_s, *w_s, *end;
+    int reg;
+    gint64 off;
+    guint64 w;
+
+    off_s = strchr(spec, ':');
+    if (!off_s) {
+        monitor_printf(mon, "sf_trig: bad collect '%s' — want <reg>:<off>:<width>\n", spec);
+        return false;
+    }
+    *off_s++ = '\0';
+    w_s = strchr(off_s, ':');
+    if (!w_s) {
+        monitor_printf(mon, "sf_trig: bad collect '%s' — want <reg>:<off>:<width>\n", spec);
+        return false;
+    }
+    *w_s++ = '\0';
+    reg = sf_trig_reg(spec);
+    if (reg < 0) {
+        monitor_printf(mon, "sf_trig: unknown register '%s'\n", spec);
+        return false;
+    }
+    off = g_ascii_strtoll(off_s, &end, 0);
+    if (*end || off < INT32_MIN || off > INT32_MAX) {
+        monitor_printf(mon, "sf_trig: bad offset '%s'\n", off_s);
+        return false;
+    }
+    w = g_ascii_strtoull(w_s, &end, 0);
+    if (*end || (w != 1 && w != 2 && w != 4 && w != 8)) {
+        monitor_printf(mon, "sf_trig: bad width '%s' — want 1|2|4|8\n", w_s);
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    out->reg = (uint8_t)reg;
+    out->width = (uint8_t)w;
+    out->off = (int32_t)off;
+    return true;
+}
+
+void sf_stacks_trig_cmd(Monitor *mon, const char *args)
+{
+    g_autofree char *line = g_strdup(args ?: "");
+    g_auto(GStrv) tok = g_strsplit_set(line, " \t", 0);
+    g_autoptr(GPtrArray) w = g_ptr_array_new();
+
+    for (char **p = tok; *p; p++) {
+        if (**p) {
+            g_ptr_array_add(w, *p);
+        }
+    }
+    if (w->len == 0 || !strcmp(g_ptr_array_index(w, 0), "list")) {
+        sf_trig_list(mon);
+        return;
+    }
+    if (g_fd < 0) {
+        /* Triggers feed the sampler's ring; with no sampler there is nothing for
+         * an event to land in. Say so rather than arm hardware for nobody. */
+        monitor_printf(mon, "sf_trig: the stack sampler is not armed (SF_STACK_HZ)\n");
+        return;
+    }
+    if (!strcmp(g_ptr_array_index(w, 0), "add")) {
+        struct kvm_sf_trigger *tr;
+        char *end;
+
+        if (w->len < 2) {
+            monitor_printf(mon, "sf_trig: add <addr> [<reg>:<off>:<width>]...\n");
+            return;
+        }
+        if (g_trig.n >= KVM_SF_TRIG_MAX) {
+            monitor_printf(mon, "sf_trig: all %d breakpoint slots are taken "
+                           "(hardware debug registers)\n", KVM_SF_TRIG_MAX);
+            return;
+        }
+        if (w->len - 2 > KVM_SF_COLLECT_MAX) {
+            monitor_printf(mon, "sf_trig: at most %d collect items per trigger\n",
+                           KVM_SF_COLLECT_MAX);
+            return;
+        }
+        tr = &g_trig.trig[g_trig.n];
+        memset(tr, 0, sizeof(*tr));
+        tr->addr = g_ascii_strtoull(g_ptr_array_index(w, 1), &end, 0);
+        if (*end || !tr->addr) {
+            monitor_printf(mon, "sf_trig: bad address '%s'\n",
+                           (char *)g_ptr_array_index(w, 1));
+            return;
+        }
+        for (guint i = 2; i < w->len; i++) {
+            if (!sf_trig_parse_collect(mon, g_ptr_array_index(w, i),
+                                       &tr->collect[i - 2])) {
+                return;
+            }
+        }
+        tr->n_collect = (uint8_t)(w->len - 2);
+        /* Ids are never reused within a run: a `.sfstk` reader joins events to
+         * triggers by id, so recycling one would silently merge two sites. */
+        if (!g_trig_next_id) {
+            g_trig_next_id = 1;         /* wrapped; 0 stays the hrtimer's */
+        }
+        tr->id = g_trig_next_id++;
+        g_trig.n++;
+        g_trig_dirty = true;
+        monitor_printf(mon, "sf_trig: added id=%u addr=0x%" PRIx64
+                       " collect=%u — takes effect at the next checkpoint\n",
+                       tr->id, (uint64_t)tr->addr, tr->n_collect);
+        return;
+    }
+    if (!strcmp(g_ptr_array_index(w, 0), "del")) {
+        const char *what = w->len > 1 ? g_ptr_array_index(w, 1) : "";
+        char *end;
+        uint64_t id;
+
+        if (!strcmp(what, "all")) {
+            g_trig.n = 0;
+            g_trig_dirty = true;
+            monitor_printf(mon, "sf_trig: all removed — takes effect at the next checkpoint\n");
+            return;
+        }
+        id = g_ascii_strtoull(what, &end, 0);
+        if (!*what || *end) {
+            monitor_printf(mon, "sf_trig: del <id>|all\n");
+            return;
+        }
+        for (uint32_t i = 0; i < g_trig.n; i++) {
+            if (g_trig.trig[i].id == id) {
+                g_trig.trig[i] = g_trig.trig[g_trig.n - 1];
+                g_trig.n--;
+                g_trig_dirty = true;
+                monitor_printf(mon, "sf_trig: removed id=%" PRIu64
+                               " — takes effect at the next checkpoint\n", id);
+                return;
+            }
+        }
+        monitor_printf(mon, "sf_trig: no trigger with id=%" PRIu64 "\n", id);
+        return;
+    }
+    monitor_printf(mon, "sf_trig: [list] | add <addr> [<reg>:<off>:<width>]... | del <id>|all\n");
+}
 
 static void sf_stacks_drain(void)
 {
@@ -458,6 +692,30 @@ void sf_stacks_init(void)
     if (write(g_fd, &hdr, sizeof(hdr)) != sizeof(hdr)) {
         error_report("sf-stacks: header write failed: %s", strerror(errno));
         exit(1);
+    }
+
+    /* plan 2026-08-09-01: probe the triggers ioctl once, with an empty set. It is
+     * also the record-layout handshake — this QEMU writes SFSTACK8 records
+     * (trig_id + collect[], a BIGGER record than SFSTACK7), and a kvm module
+     * without KVM_SF_TRIGGERS is a module that still writes the old ones. Nothing
+     * downstream would notice: the harvest ioctl number did not change, so the
+     * module would happily fill each 632-byte slot with 600 bytes of sample and
+     * 32 bytes of the next one. -ENOTTY here is the only place that is visible. */
+    {
+        /* The one place this is issued off the vCPU's own thread. Safe only here:
+         * sf_stacks_init runs at machine_init_done, before vm_start, so no vCPU is
+         * inside KVM_RUN holding the mutex this would otherwise wait on. An empty
+         * set is also a no-op on the hardware, so nothing is left armed. */
+        struct kvm_sf_triggers probe = { .n = 0 };
+
+        r = sf_kvm_triggers(first_cpu, &probe);
+        if (r < 0) {
+            error_report("sf-stacks: KVM_SF_TRIGGERS probe failed: %s — rebuild and "
+                         "hot-swap the kvm modules (vendor/linux/sf-kvm-npt-dbit/"
+                         "build-and-load.sh); this QEMU writes SFSTACK8 records that "
+                         "an older module does not produce", strerror(-r));
+            exit(1);
+        }
     }
 
     /* Probe the dump-window ioctl once, here, rather than discovering at the first

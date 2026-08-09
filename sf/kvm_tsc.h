@@ -27,6 +27,8 @@
 
 #include "hw/core/cpu.h"
 
+struct kvm_sf_triggers;
+
 /* Force the guest TSC to @value (returns 0 on success, <0 on ioctl failure). */
 int sf_kvm_force_tsc(CPUState *cs, uint64_t value);
 
@@ -51,6 +53,14 @@ uint64_t sf_kvm_get_rbx(CPUState *cs);
  * outl; the dump detour uses it to assert the ACK site and the restored site are the
  * same instruction (sf/dump.c). */
 uint64_t sf_kvm_get_rip(CPUState *cs);
+
+/* Install this vCPU's sf breakpoint trigger set (KVM_SF_TRIGGERS, plan
+ * 2026-08-09-01). Debug registers are per-CPU hardware, so this is a per-vCPU
+ * ioctl and must run on that vCPU's own thread with it out of KVM_RUN — the
+ * CHECKPOINT boundary. @t is in/out: KVM writes back the DR7 it programmed.
+ * Same reason as the calls above for living in target/i386: kvm_vcpu_ioctl is
+ * target-only, and sf/ is compiled target-agnostic. */
+int sf_kvm_triggers(CPUState *cs, struct kvm_sf_triggers *t);
 
 /* Cold-start has already completed the checkpoint I/O in the host. Verify that
  * the restored RIP points at `outl %eax,%dx` (opcode 0xEF), then advance past

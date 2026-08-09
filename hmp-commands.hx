@@ -387,6 +387,14 @@ ERST
     },
 
     {
+        .name       = "sf_trig",
+        .args_type  = "args:S?",
+        .params     = "[list | add <addr> [<reg>:<off>:<width>]... | del <id>|all]",
+        .help       = "sf (tracer): list/add/remove perf breakpoint triggers; takes effect at the next checkpoint",
+        .cmd        = hmp_sf_trig,
+    },
+
+    {
         .name       = "sf_exit",
         .args_type  = "code:s?",
         .params     = "[code]",

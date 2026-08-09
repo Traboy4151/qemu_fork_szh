@@ -195,6 +195,13 @@ static void sf_cp_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
         return;
     }
 
+    /* plan 2026-08-09-01: THE trigger-change point. Every checkpoint the guest
+     * yields passes through here on the vCPU thread with the vCPU parked out of
+     * KVM_RUN, which is exactly what a per-vCPU debug-register ioctl needs — and
+     * it gives an HMP `sf_trig` edit a definite moment rather than landing in the
+     * middle of whatever was running. No-op when nothing changed. */
+    sf_stacks_triggers_apply();
+
     /* An OFFER inside the dump-window is the detour's answer, not a boundary: the
      * host asked for this work and the guest is answering, so the gate has no say
      * (a park here would strand a detour the host itself started, in every gate
