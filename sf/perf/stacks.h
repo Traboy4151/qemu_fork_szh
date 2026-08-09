@@ -127,6 +127,15 @@ typedef struct {
 bool sf_stacks_trig_cmd(Monitor *mon, const char *args);
 void sf_stacks_triggers_apply(void);
 
+/* 往事件流里打一条标记(记录 trig_id = KVM_SF_TRIG_MARK、collect[0] = tag)。装置只记 tag,
+ * 不解释它 —— 谁在什么边界上打、把两条标记之间读成什么,都是调用方与读侧的事。走同一个
+ * ring 同一个序,所以标记与事件的先后是确定的,不必拿时间戳去对齐。 */
+void sf_stacks_perf_mark(uint32_t tag);
+
+/* 装置自己会打的标记(tag 值)。调用方也可以用自己的 tag —— 这里只是把**装置动作**的编号
+ * 定下来,免得两处各写一个魔数。 */
+#define SF_MARK_CHECKPOINT 1u
+
 /* Drop KVM's cr3 -> identity cache. Call wherever that mapping can have changed
  * under us: after every restore (page tables roll back with guest RAM) and when a
  * maps dump is taken (the identities it describes are being re-read anyway).

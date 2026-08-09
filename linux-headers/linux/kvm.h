@@ -705,6 +705,8 @@ struct kvm_sf_stack_sample {
 	 * sample) x (what to read); these three bytes come out of the old
 	 * pad2[2] and say WHICH trigger produced this record and what its
 	 * collector read. */
+	/* 保留 id:调用方打的标记(KVM_SF_PERF_MARK),不是任何触发器产的事件。 */
+#define KVM_SF_TRIG_MARK 255
 	__u8  trig_id;	/* 0 = the hrtimer trigger (the frequency sampler that
 			 * KVM_SF_PERF_TIMER registers); otherwise the id
 			 * KVM_SF_TRIGGERS gave the breakpoint trigger that
@@ -1886,6 +1888,10 @@ struct kvm_sf_frame_table {
  * VM-scope because an hrtimer is software — which is what lets QEMU register a
  * boot-time `timer:` trigger before any vCPU exists. */
 #define KVM_SF_PERF_TIMER           _IOW(KVMIO, 0xf6, __u32)
+/* plan 2026-08-09-01:往事件流里打一条**标记**。arg __u32 = 调用方自己定义的 tag,装置只是
+ * 原样记下来 —— 它不知道也不该知道那代表什么。记录形态:nframes=0、
+ * trig_id=KVM_SF_TRIG_MARK、collect[0]=tag,与取样记录同流同序。 */
+#define KVM_SF_PERF_MARK            _IOW(KVMIO, 0xf7, __u32)
 /* sf dump-window (plan 2026-07-29-01 T3): while a dump detour runs, sample without
  * walking — the tick lands as an nframes=0 empty marker. Arg __u32: 1 = open,
  * 0 = closed. Distinct from hz=0 on purpose: disarm+re-arm would reset the sampler's

@@ -202,6 +202,12 @@ static void sf_cp_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
      * middle of whatever was running. No-op when nothing changed. */
     sf_stacks_triggers_apply();
 
+    /* 这条 CHECKPOINT 边界本身进事件流(标记 tag = 边界的类型码)。**装置只说"我在这里过了
+     * 一次边界"**,不说这是第几次、更不说那对调用方意味着什么 —— 谁把两条标记之间读成一段
+     * 什么,是读侧的事。有了它,读侧不必拿时间戳去猜边界(一次 restore 只有几 ms,时间上根本
+     * 切不开),而且标记与事件同流同序,先后是确定的。 */
+    sf_stacks_perf_mark(SF_MARK_CHECKPOINT);
+
     /* An OFFER inside the dump-window is the detour's answer, not a boundary: the
      * host asked for this work and the guest is answering, so the gate has no say
      * (a park here would strand a detour the host itself started, in every gate

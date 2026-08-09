@@ -59,14 +59,7 @@ static uint8_t  g_trig_next_id = 1;   /* 0 is the hrtimer trigger's id */
  * is unified is the model the operator sees: one `sf_trig` verb, one id space. */
 static uint32_t g_trig_hz;
 static bool     g_trig_hz_dirty;
-/* plan 2026-08-09-01 S4:断点触发器的**轮窗口**。事件流是全量因果边,不是采样 —— 要的是
- * 稳态里的几轮,不是整趟。前几轮还是 warmup(cold-start 后的第一批 restore 明显更贵),所以
- * 由 host 数着 checkpoint 边界:到第 g_win_at 个才装上断点,再过 g_win_len 个就卸下。
- * 0 = 不用窗口(env 里的断点在第一个边界就装上,S3 的行为)。timer 触发器不受影响。 */
-static uint32_t g_win_at, g_win_len;
-static uint64_t g_cp_seq;          /* 走过的 checkpoint 边界数 = 轮数 */
-static bool     g_trig_held;       /* 断点集合已解析但按窗口压着没下发 */
-static FILE    *g_marks;           /* 每轮一行:轮号 + 当时的取样计数,给读侧切轮用 */
+
 
 /* The sf_trig verbs report through the monitor when a human typed them and to
  * stderr when SF_PERF_TRIG did at startup — a parse error that only a monitor
@@ -101,6 +94,17 @@ static int sf_trig_reg(const char *name)
     return -1;
 }
 
+void sf_stacks_perf_mark(uint32_t tag)
+{
+    /* 装置在自己的边界上打一条标记,让"这里发生了一次装置动作"在事件流里可见。
+     * **只记事实,不解释**:tag 是什么意思由调用方定,读侧愿意把两条标记之间读成一段
+     * 什么,也是读侧的事 —— 装置知道"有人打了标记",不知道那是"第几轮"。 */
+    if (g_fd < 0) {
+        return;                     /* 没开 session,无处可落 */
+    }
+    kvm_vm_ioctl(kvm_state, KVM_SF_PERF_MARK, &tag);
+}
+
 void sf_stacks_triggers_apply(void)
 {
     struct kvm_sf_triggers t;
@@ -123,33 +127,6 @@ void sf_stacks_triggers_apply(void)
             exit(1);
         }
         fprintf(stderr, "sf-stacks: timer trigger hz=%u\n", hz);
-    }
-    /* 每个 CHECKPOINT 边界走一次这里,所以这就是"第几轮"的唯一权威计数点。标记行让读侧能
-     * 按轮切事件流,而不是靠时间戳去猜边界(restore 只有几 ms,时间上根本切不开)。 */
-    g_cp_seq++;
-    if (g_marks) {
-        struct kvm_sf_perf_harvest h = { .buf = (uint64_t)(uintptr_t)g_batch, .cap = 0 };
-        uint64_t taken = 0;
-
-        /* cap=0 只取计数、不消费 ring(sf_stacks_init 用同一招读 arm 基线)。 */
-        if (kvm_vm_ioctl(kvm_state, KVM_SF_PERF_HARVEST, &h) == 0) {
-            taken = h.taken;
-        }
-        fprintf(g_marks, "%" PRIu64 "\t%" PRIu64 "\t%s\n", g_cp_seq, taken,
-                g_trig_held ? "held" : (g_trig.n ? "armed" : "off"));
-        fflush(g_marks);   /* 跑挂时这份标记还得能读 */
-    }
-    /* 窗口到点:装上 / 卸下。两个动作都只是把期望集合置脏,下面照原路下发。 */
-    if (g_win_at && g_trig_held && g_cp_seq >= g_win_at) {
-        g_trig_held = false;
-        g_trig_dirty = true;
-        fprintf(stderr, "sf-stacks: trigger window OPEN at round %" PRIu64
-                " (n=%u)\n", g_cp_seq, g_trig.n);
-    } else if (g_win_at && !g_trig_held && g_win_len && g_trig.n &&
-               g_cp_seq >= (uint64_t)g_win_at + g_win_len) {
-        g_trig.n = 0;
-        g_trig_dirty = true;
-        fprintf(stderr, "sf-stacks: trigger window CLOSE at round %" PRIu64 "\n", g_cp_seq);
     }
     /* Unlocked peek. g_trig_dirty is set by the monitor thread under the BQL, so
      * the worst a stale read here can do is defer the change by one boundary. */
@@ -666,7 +643,6 @@ void sf_stacks_init(void)
     struct kvm_sf_perf_harvest h0;
     SfStackFileHdr hdr = { 0 };   /* pad must go out as 0 */
     g_autofree char *path = NULL;
-    g_autofree char *path2 = NULL;
     int r;
 
     for (size_t i = 0; i < ARRAY_SIZE(retired); i++) {
@@ -880,34 +856,6 @@ void sf_stacks_init(void)
             hdr.max_frames, arm.ring_cap ?: 16384, g_period_ms,
             hdr.rec_bytes, hdr.tsc_khz, path);
 
-    /* plan 2026-08-09-01 S4:`SF_PERF_TRIG_AT=<起始轮>:<轮数>` —— 断点不在第一个边界就装,
-     * 而是等到第 <起始轮> 个 CHECKPOINT 再装、过 <轮数> 个就卸。事件流是全量因果边,要的是
-     * 稳态里的几轮:前几轮是 warmup,整趟又会把载体多做的那一段淹进累积量里。timer 不受影响
-     * (它要从头采,剖面才有完整的时间轴)。同时开一份 `<SF_PERF_OUT>.marks`,每个边界一行,
-     * 读侧据此按轮切事件流 —— restore 只有几 ms,靠时间戳切不开轮。 */
-    {
-        const char *at = getenv("SF_PERF_TRIG_AT");
-
-        if (at && *at) {
-            char *end;
-
-            g_win_at = (uint32_t)strtoul(at, &end, 10);
-            g_win_len = (*end == ':') ? (uint32_t)strtoul(end + 1, &end, 10) : 0;
-            if (*end || !g_win_at || !g_win_len) {
-                error_report("sf-stacks: SF_PERF_TRIG_AT=\"%s\" — 要 <起始轮>:<轮数>,两者都 >0", at);
-                exit(1);
-            }
-            g_trig_held = true;   /* 压住,等窗口到点再下发 */
-        }
-        path2 = g_strdup_printf("%s.%d.marks", out, getpid());
-        g_marks = fopen(path2, "w");
-        if (!g_marks) {
-            error_report("sf-stacks: open %s: %s", path2, strerror(errno));
-            exit(1);
-        }
-        fprintf(g_marks, "# round\ttaken\tstate\n");
-    }
-
     /* Triggers come last: the session — ring, tables, time origin — has to exist
      * before anything can fire into it. SF_PERF_TRIG is a `;`-separated list of
      * `sf_trig add` arguments, i.e. the scaffolding form of typing the verb, so
@@ -928,13 +876,8 @@ void sf_stacks_init(void)
                 exit(1);
             }
         }
-        /* 推 timer(VM 作用域,立即)。断点要么等第一个 CHECKPOINT(无窗口),要么被
-         * g_trig_held 压到窗口起点 —— 两种都由 apply 那条路统一处理。 */
-        if (g_trig_held) {
-            g_trig_dirty = false;      /* 压住:等 g_win_at 到点再置脏 */
-            fprintf(stderr, "sf-stacks: %u breakpoint trigger(s) held until round %u"
-                    " (window %u..%u)\n", g_trig.n, g_win_at, g_win_at, g_win_at + g_win_len);
-        }
+        /* Pushes the timer trigger now (VM-scope). A breakpoint in the env stays
+         * pending until the first CHECKPOINT parks a vCPU — see the apply path. */
         sf_stacks_triggers_apply();
     }
 }
