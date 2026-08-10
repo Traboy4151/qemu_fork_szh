@@ -38,7 +38,17 @@ typedef struct {
     int64_t     min;        /* SF_T_I64 lower bound; 0 unless the row says otherwise */
     const char *help;
     char       *cur;        /* value in effect, as written (for `sf_config`) */
+    char       *src;        /* where that value came from (see item_set) */
 } SfCfgItem;
+
+/* SF_CONF_OVERRIDE is the ONE environment variable this process reads: `k = v`
+ * lines, same syntax as -sf-conf, applied LAST — on top of the conf files AND
+ * the command line (see sf_config_load).
+ * Everything else named SF_* is a launcher's leak (sf_config_assert_no_sf_env).
+ * The name is spelled out at every use on purpose — `verify.py` #17 greps the
+ * whole QEMU tree for env reads of SF_* names and whitelists exactly one line
+ * (the getenv below); a macro would hide that line from the grep enforcing it.
+ */
 
 /* THE table. A knob that is not here does not exist: unclaimed keys are fatal.
  * Groups are modules (config-model.md): ctl.* = control-plane behaviour,
@@ -81,6 +91,12 @@ static SfCfgItem sf_cfg_table[] = {
     { .key = "vm.mlock", .type = SF_T_BOOL, .def = "0", .runtime = false,
       .dst = &sf_cfg.mlock,
       .help = "the launcher pinned guest RAM (-overcommit mem-lock): track.spill_teeth then asserts madvise-class zaps really are refused" },
+    { .key = "vm.time_freeze", .type = SF_T_BOOL, .def = "0", .runtime = false,
+      .dst = &sf_cfg.time_freeze,
+      .help = "arm KVM_SF_TSC_FREEZE once the first vCPU exists: guest TSC advances only in guest mode (fatal if the sf-kvm patch is missing)" },
+    { .key = "vm.tsc_freq_allow_mismatch", .type = SF_T_BOOL, .def = "0", .runtime = false,
+      .dst = &sf_cfg.tsc_freq_allow_mismatch,
+      .help = "a migrated tsc_khz differing from -cpu tsc-frequency keeps the cmdline rate instead of aborting the load (vm.tsc_scale matrix)" },
 
     /* track.* — dirty tracking + the restore apply memcpy. */
     { .key = "track.mode", .type = SF_T_ENUM, .def = "wp-cold", .runtime = false,
@@ -98,6 +114,9 @@ static SfCfgItem sf_cfg_table[] = {
     { .key = "track.spill_teeth", .type = SF_T_I64, .def = "-1", .runtime = true,
       .dst = &sf_cfg.spill_teeth, .min = -1,
       .help = "tooth: mprotect-zap every candidate's NPT leaf right before the Nth doorbell (-1 = off)" },
+    { .key = "track.ring_debug", .type = SF_T_BOOL, .def = "0", .runtime = true,
+      .dst = &sf_cfg.ring_debug,
+      .help = "diagnostic: one sf-ring: line per dirty-ring mark/reset, plus a warning when KVM resets fewer entries than sf counted" },
     { .key = "track.harvest_noflush", .type = SF_T_BOOL, .def = "0", .runtime = true,
       .dst = &sf_cfg.harvest_noflush,
       .help = "diagnostic, INCORRECT for real runs: kernel skips the post-D-clear TLB flush" },
@@ -233,93 +252,30 @@ static SfCfgItem sf_cfg_table[] = {
       .help = "trust boundary: largest OFFER length the guest may ask for; over it the run stops" },
 };
 
-/* Retired SF_* environment variables. QEMU reads no SF_* env any more, so a
- * recipe still exporting one would silently run on defaults — worse than before
- * the config table existed, where it at least took effect. The launcher that
- * translates a name into `-sf` also unsets it, so anything still here at startup
- * is a name nobody translated. Every knob that existed before the table is
- * listed, plus the six SF_STACK_* retired earlier (plan 2026-08-09-01 S2c),
- * whose replacements no edit distance could guess. */
-static const struct { const char *env; const char *now; } sf_retired_env[] = {
-    { "SF_GATE",                "ctl.gate" },
-    { "SF_RESTORE_FAIL_POLICY", "ctl.restore_fail_policy" },
-    { "SF_RESUME_TIMEOUT_MS",   "ctl.resume_timeout_ms" },
-    { "SF_COMMON_DIR",          "snap.common_dir" },
-    { "SF_PRIVATE_DIR",         "snap.private_dir" },
-    { "SF_COLD_START_ON_BOOT",  "snap.cold_start_on_boot" },
-    { "SF_INITIAL_NODE",        "snap.initial_node" },
-    { "SF_ROOT_BACKING",        "snap.root_backing" },
-    { "SF_STORE_VERIFY",        "snap.store_verify (bool: 0|1, no longer \"only the string 0 disables\")" },
-    { "SF_PREFAULT",            "snap.prefault (off|diff|store|live)" },
-    { "SF_COLD_ALLOW_ANY_RIP",  "snap.cold_allow_any_rip" },
-    { "SF_CP_SKIP",             "snap.cp_skip_device" },
-    { "SF_CP_SKIP_TSC",         "snap.cp_skip_tsc" },
-    { "SF_CP_SKIP_KVMCLOCK",    "snap.cp_skip_kvmclock" },
-    { "SF_DIFF_UNSURE_ONLY",    "snap.diff_unsure_only" },
-    { "SF_DIFF_STAT",           "snap.diff_stat" },
-    { "SF_RESTORE_DELAY_US",    "snap.restore_delay_us" },
-    { "SF_MMU_STATS",           "snap.mmu_stats" },
-    { "SF_TRIPWIRE",            "snap.tripwire (count|abort)" },
-    { "SF_TRIPWIRE_TEETH",      "snap.tripwire_teeth" },
-    { "SF_DIRTY_TRACKING",      "track.mode" },
-    { "SF_RESET_EVERY_N",       "track.reset_every_n" },
-    { "SF_WARMUP_RESET",        "track.warmup_reset" },
-    { "SF_EVICT_AFTER",         "track.evict_after" },
-    { "SF_SPILL_TEETH",         "track.spill_teeth" },
-    { "SF_MLOCK",               "vm.mlock (the RLIMIT/prealloc half stays the launcher's)" },
-    { "SF_HARVEST_NOFLUSH",     "track.harvest_noflush" },
-    { "SF_HARVEST_PREWARM",     "track.harvest_prewarm" },
-    { "SF_HYBRID_DBG",          "track.hybrid_dbg" },
-    { "SF_DBIT1_LOG",           "track.dbit1_log" },
-    { "SF_DIRTY_TRACE",         "track.dirty_trace for the flat-store bitmaps, track.apply_merge_trace for the merge-rate line — it used to be both" },
-    { "SF_APPLY_NT",            "track.apply_nt" },
-    { "SF_APPLY_MERGE",         "track.apply_merge" },
-    { "SF_APPLY_THREADS",       "track.apply_threads (auto|1|2; a value that is none of those is now fatal, not silently auto)" },
-    { "SF_APPLY_SIBLING",       "track.apply_sibling" },
-    { "SF_PERF_OUT",            "perf.out" },
-    { "SF_PERF_TRIG",           "perf.trig" },
-    { "SF_PERF_FRAMES",         "perf.frames" },
-    { "SF_PERF_RING",           "perf.ring" },
-    { "SF_PERF_FLUSH_MS",       "perf.flush_ms" },
-    { "SF_PERF_IDENT",          "perf.ident" },
-    { "SF_KERNEL_OFFSETS",      "perf.kernel_offsets" },
-    { "SF_FRAME_TABLE",         "perf.frame_table" },
-    { "SF_USER_FTABS",          "perf.user_ftabs" },
-    { "SF_UTAB_SELFTEST",       "perf.utab_selftest" },
-    { "SF_GUEST_PMC",           "perf.guest_pmc" },
-    { "SF_STALL_PMC",           "perf.stall_pmc" },
-    { "SF_TIME",                "perf.restore_time" },
-    { "SF_MAPS_DUMP",           "dump.maps" },
-    { "SF_MAPS_FP",             "dump.maps_fp" },
-    { "SF_OFFER_MAX_BYTES",     "offer.max_bytes" },
-    { "SF_OFFER_DIR",           "offer.dir" },
-    { "SF_SHM_SCN_PAGES",       "shm.scn_pages" },
-    { "SF_SHM_NO_REMAP",        "shm.no_remap" },
-    { "SF_SHM_SAVE",            "shm.save" },
-    { "SF_WORKER_ID",           "vm.worker_id" },
-    { "SF_TSC_KHZ",             "vm.tsc_khz" },
-    { "SF_TSC_SCALE",           "vm.tsc_scale" },
-    /* plan 2026-08-09-01 S2c: the sampler's session settings became triggers. */
-    { "SF_STACK_HZ",            "perf.trig=timer:<hz>" },
-    { "SF_STACK_OUT",           "perf.out" },
-    { "SF_STACK_FRAMES",        "perf.frames" },
-    { "SF_STACK_RING",          "perf.ring" },
-    { "SF_STACK_FLUSH_MS",      "perf.flush_ms" },
-    { "SF_STACK_IDENT",         "perf.ident" },
-};
-
-static void sf_config_refuse_retired_env(void)
+/* QEMU takes no configuration from the environment except SF_CONF_OVERRIDE, and
+ * every launcher wipes the whole SF_* family before exec'ing it. So a surviving
+ * SF_* name is not a knob to translate — it is proof that some launcher on this
+ * path did not wipe, and whatever it was meant to do is already not happening.
+ * Fail here rather than run the batch with that knob silently on its default.
+ * (Wiping the family instead of unsetting names one by one is the point: a
+ * hand-kept unset list goes silent the first time someone forgets an entry.) */
+static void sf_config_assert_no_sf_env(void)
 {
-    for (size_t i = 0; i < ARRAY_SIZE(sf_retired_env); i++) {
-        if (getenv(sf_retired_env[i].env)) {
-            error_report("sf-config: %s is retired — the knob is now %s. QEMU "
-                         "reads no SF_* environment variable: set it with "
-                         "`-sf <key>=<value>` or a `k = v` line in -sf-conf. "
-                         "Leaving the old name exported would run the whole "
-                         "batch on the default value.",
-                         sf_retired_env[i].env, sf_retired_env[i].now);
-            exit(1);
+    g_auto(GStrv) names = g_listenv();
+
+    for (char **n = names; *n; n++) {
+        if (strncmp(*n, "SF_", 3) || !strcmp(*n, "SF_CONF_OVERRIDE")) {
+            continue;
         }
+        error_report("sf-config: %s is set in QEMU's environment. QEMU reads no "
+                     "configuration from env except SF_CONF_OVERRIDE, and "
+                     "every launcher clears SF_* before exec — so this name means "
+                     "a launcher on this path did not clear it, and whatever it "
+                     "was supposed to configure is running on the default. Set "
+                     "knobs with `-sf <key>=<value>`, a `k = v` line in -sf-conf, "
+                     "or SF_CONF_OVERRIDE; the whole table is printed at "
+                     "startup and by HMP `sf_config`.", *n);
+        exit(1);
     }
 }
 
@@ -369,7 +325,10 @@ static const char *nearest_key(const char *key)
     return best;
 }
 
-static int item_set(SfCfgItem *it, const char *val, Error **errp)
+/* @src is the provenance label carried into the startup dump: "default",
+ * "conf:<file>:<line>", "env SF_CONF_OVERRIDE", "cmdline -sf" or
+ * "monitor sf_config". Set together with the value so the two cannot drift. */
+static int item_set(SfCfgItem *it, const char *val, const char *src, Error **errp)
 {
     char *end = NULL;
 
@@ -459,6 +418,8 @@ static int item_set(SfCfgItem *it, const char *val, Error **errp)
 done:
     g_free(it->cur);
     it->cur = g_strdup(val);
+    g_free(it->src);
+    it->src = g_strdup(src);
     return 0;
 }
 
@@ -475,14 +436,39 @@ static void apply_or_die(const char *key, const char *val, const char *origin)
                      origin, key, nearest_key(key));
         exit(1);
     }
-    if (item_set(it, val, &err) < 0) {
+    if (item_set(it, val, origin, &err) < 0) {
         error_report("sf-config: %s: %s", origin, error_get_pretty(err));
         exit(1);
     }
 }
 
-/* `k = v` per line, `#` starts a comment, blank lines ignored. Deliberately not
- * QEMU's -readconfig: that one needs a [group] header and quoted values. */
+/* One `k = v` line, `#` starts a comment, blank lines ignored. @line is edited
+ * in place. Shared by -sf-conf and $SF_CONF_OVERRIDE so the file format and the
+ * environment format cannot drift apart. Deliberately not QEMU's -readconfig:
+ * that one needs a [group] header and quoted values. */
+static void apply_line_or_die(char *line, const char *origin)
+{
+    char *hash = strchr(line, '#');
+    char *eq, *key, *val;
+
+    if (hash) {
+        *hash = '\0';
+    }
+    g_strstrip(line);
+    if (!line[0]) {
+        return;
+    }
+    eq = strchr(line, '=');
+    if (!eq) {
+        error_report("sf-config: %s: not a `key = value` line: %s", origin, line);
+        exit(1);
+    }
+    *eq = '\0';
+    key = g_strstrip(line);
+    val = g_strstrip(eq + 1);
+    apply_or_die(key, val, origin);
+}
+
 static void load_file(const char *path)
 {
     char line[2048];
@@ -494,34 +480,33 @@ static void load_file(const char *path)
         exit(1);
     }
     while (fgets(line, sizeof(line), f)) {
-        g_autofree char *origin = NULL;
-        char *hash, *eq, *key, *val;
+        g_autofree char *origin = g_strdup_printf("conf:%s:%d", path, ++lno);
 
-        lno++;
-        hash = strchr(line, '#');
-        if (hash) {
-            *hash = '\0';
-        }
-        g_strstrip(line);
-        if (!line[0]) {
-            continue;
-        }
-        origin = g_strdup_printf("%s:%d", path, lno);
-        eq = strchr(line, '=');
-        if (!eq) {
-            error_report("sf-config: %s: not a `key = value` line: %s", origin, line);
-            exit(1);
-        }
-        *eq = '\0';
-        key = g_strstrip(line);
-        val = g_strstrip(eq + 1);
-        apply_or_die(key, val, origin);
+        apply_line_or_die(line, origin);
     }
     if (ferror(f)) {
         error_report("sf-config: read error on %s: %s", path, strerror(errno));
         exit(1);
     }
     fclose(f);
+}
+
+/* $SF_CONF_OVERRIDE: the same `k = v` lines, newline-separated. Newline rather
+ * than spaces or ';' because knob values contain both (perf.trig is a ';'-list
+ * of space-separated trigger specs), and a separator that can appear inside a
+ * value is a silent truncation waiting to happen. */
+static void load_env_override(void)
+{
+    const char *env = getenv("SF_CONF_OVERRIDE");
+    g_auto(GStrv) lines = NULL;
+
+    if (!env) {
+        return;
+    }
+    lines = g_strsplit(env, "\n", 0);
+    for (char **l = lines; *l; l++) {
+        apply_line_or_die(*l, "env SF_CONF_OVERRIDE");
+    }
 }
 
 static GPtrArray *sf_cfg_files;   /* -sf-conf paths, in order */
@@ -555,10 +540,10 @@ void sf_config_load(void)
     QEMU_BUILD_BUG_ON(sizeof(SfPrefault) != sizeof(unsigned));
     QEMU_BUILD_BUG_ON(sizeof(SfIdentMode) != sizeof(unsigned));
 
-    sf_config_refuse_retired_env();
+    sf_config_assert_no_sf_env();
     for (size_t i = 0; i < ARRAY_SIZE(sf_cfg_table); i++) {
         /* The table's own defaults must parse — a typo there is a build bug. */
-        item_set(&sf_cfg_table[i], sf_cfg_table[i].def, &error_abort);
+        item_set(&sf_cfg_table[i], sf_cfg_table[i].def, "default", &error_abort);
     }
     for (guint i = 0; sf_cfg_files && i < sf_cfg_files->len; i++) {
         load_file(g_ptr_array_index(sf_cfg_files, i));
@@ -568,13 +553,28 @@ void sf_config_load(void)
         char *eq = strchr(kv, '=');
 
         if (!eq) {
-            error_report("sf-config: -sf %s: want <key>=<value>", kv);
+            error_report("sf-config: cmdline -sf %s: want <key>=<value>", kv);
             exit(1);
         }
         *eq = '\0';
-        apply_or_die(kv, eq + 1, "-sf");
+        apply_or_die(kv, eq + 1, "cmdline -sf");
     }
+    /* LAST, on top of the command line (human 2026-08-10): an override that
+     * cannot outrank anything has no reason to exist — the real use is a recipe
+     * that hardcoded a value in its conf or its `-sf`, and a human one shell out
+     * wanting to try another setting without editing the script. The cost of env
+     * (it is inherited, silently) is paid off by the startup dump: the row shows
+     * `src=env SF_CONF_OVERRIDE` on every single run. */
+    load_env_override();
     sf_cfg_loaded = true;
+
+    /* Print the WHOLE table, every row with where its value came from. All of it,
+     * not just the non-defaults: "why was it this value this run" is answered by
+     * grepping one qemu.err, without also having to go read the default out of
+     * this file (human 2026-08-10). */
+    g_autofree char *dump = sf_config_dump();
+    fprintf(stderr, "sf-config: %zu keys in effect (src = which entry point set it):\n%s",
+            ARRAY_SIZE(sf_cfg_table), dump);
 }
 
 const SfConfig *sf_config(void)
@@ -596,7 +596,7 @@ int sf_config_set(const char *key, const char *val, Error **errp)
                    "is built, so set it with -sf %s=%s at launch", key, key, val);
         return -1;
     }
-    return item_set(it, val, errp);
+    return item_set(it, val, "monitor sf_config", errp);
 }
 
 char *sf_config_dump(void)
@@ -605,8 +605,9 @@ char *sf_config_dump(void)
 
     for (size_t i = 0; i < ARRAY_SIZE(sf_cfg_table); i++) {
         const SfCfgItem *it = &sf_cfg_table[i];
-        g_string_append_printf(s, "%-26s = %-12s [%s,%s] %s\n", it->key,
+        g_string_append_printf(s, "  %-26s = %-14s src=%-24s [%s,%s] %s\n", it->key,
                                (it->cur && it->cur[0]) ? it->cur : "(none)",
+                               it->src ? it->src : "(unset)",
                                sf_type_name[it->type],
                                it->runtime ? "runtime" : "boot", it->help);
     }

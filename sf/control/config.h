@@ -11,13 +11,20 @@
  *   2. `-sf-conf <file>`  — `k = v` per line, `#` comments; repeatable,
  *                           applied in the order given (base.conf + arm.conf)
  *   3. `-sf <key>=<val>`  — repeatable
- *   4. `sf_config <key> <val>` (HMP) — runtime-tier keys only
+ *   4. $SF_CONF_OVERRIDE  — the same `k = v` syntax, one per line; the ONE
+ *                           environment variable this process reads, and the
+ *                           highest of the startup entries: a recipe is nested
+ *                           shells, env is the only thing that gets through all
+ *                           of them, and an override that cannot outrank the
+ *                           recipe's own `-sf` would have no use at all
+ *   5. `sf_config <key> <val>` (HMP) — runtime-tier keys only
  *
  * An unclaimed key is fatal at startup (exit(1), pointing at the closest legal
  * key): a typo used to run the whole batch on the default value and was
- * invisible afterwards. The QEMU process reads no SF_* environment variable —
- * host-side shells and the controller still use env among themselves, but the
- * apparatus' input face is the four entries above.
+ * invisible afterwards. Any OTHER SF_* variable in the environment is fatal too
+ * — every launcher wipes the family before exec'ing QEMU, so one that survived
+ * means some launcher did not. The whole table, with where each value came
+ * from, goes to stderr at startup.
  *
  * Include qemu/osdep.h before this header. Clean-room: no QEMU-Nyx code.
  */
@@ -70,6 +77,7 @@ typedef struct {
     uint32_t      warmup_reset;
     uint32_t      evict_after;
     int64_t       spill_teeth;         /* -1 = off */
+    bool          ring_debug;          /* dirty-ring mark/reset diagnostics */
     bool          harvest_noflush;
     bool          harvest_prewarm;
     bool          hybrid_dbg;
@@ -120,6 +128,8 @@ typedef struct {
     uint32_t      offer_max_bytes;
     uint32_t      worker_id;
     bool          mlock;               /* the host launcher pinned guest RAM */
+    bool          time_freeze;         /* KVM_SF_TSC_FREEZE: guest TSC only runs in guest mode */
+    bool          tsc_freq_allow_mismatch;  /* migrated tsc_khz != -cpu rate: take the cmdline one */
 } SfConfig;
 
 /* `-sf-conf <file>` / `-sf <key>=<val>` as seen on the command line; recorded in

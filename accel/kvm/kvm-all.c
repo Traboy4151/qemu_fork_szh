@@ -53,6 +53,7 @@
 #include "system/dirtylimit.h"
 #include "qemu/range.h"
 #include "sf/track/tracker.h"
+#include "sf/control/config.h"
 
 #include "hw/core/boards.h"
 #include "system/stats.h"
@@ -1008,17 +1009,6 @@ static bool sf_kvm_dirty_ring_owned;
 static uint64_t sf_kvm_guest_active_wall_ns_total;
 static uint64_t sf_kvm_guest_active_cpu_ns_total;
 
-static bool sf_kvm_time_enabled(void)
-{
-    static int enabled = -1;
-
-    if (enabled < 0) {
-        const char *s = getenv("SF_TIME");
-        enabled = s && *s;
-    }
-    return enabled;
-}
-
 static uint64_t sf_kvm_now_ns(void)
 {
     struct timespec ts;
@@ -1204,12 +1194,6 @@ static void kvm_cpu_synchronize_kick_all(void)
  *
  * This function must be called with BQL held.
  */
-static bool sf_kvm_ring_debug(void)
-{
-    const char *s = getenv("SF_RING_DEBUG");
-    return s && *s;
-}
-
 static void kvm_dirty_ring_flush(void)
 {
     trace_kvm_dirty_ring_flush(0);
@@ -1312,7 +1296,7 @@ uint64_t sf_kvm_collect_dirty(SfKvmDirtyPageFn cb, void *user)
         uint32_t before = cpu->sf_kvm_fetch_index;
         uint64_t one = sf_kvm_collect_dirty_one(s, cpu, cb, user);
         total += one;
-        if (sf_kvm_ring_debug()) {
+        if (sf_config()->ring_debug) {
             fprintf(stderr, "sf-ring: collect cpu=%d fetch %u->%u n=%" PRIu64
                     " cb=%d\n", cpu->cpu_index, before,
                     cpu->sf_kvm_fetch_index, one, cb != NULL);
@@ -1362,7 +1346,7 @@ static uint64_t sf_kvm_reset_harvested(KVMState *s)
         uint32_t before = cpu->sf_kvm_reset_index;
         uint64_t one = sf_kvm_mark_harvested_one(s, cpu);
         total += one;
-        if (sf_kvm_ring_debug() && one) {
+        if (sf_config()->ring_debug && one) {
             fprintf(stderr, "sf-ring: mark cpu=%d reset %u->%u n=%" PRIu64 "\n",
                     cpu->cpu_index, before, cpu->sf_kvm_reset_index, one);
         }
@@ -1372,7 +1356,7 @@ static uint64_t sf_kvm_reset_harvested(KVMState *s)
         if (ret < 0) {
             error_report("sf: KVM_RESET_DIRTY_RINGS failed: %s",
                          strerror(-ret));
-        } else if (ret != total && getenv("SF_RING_DEBUG")) {
+        } else if (ret != total && sf_config()->ring_debug) {
             warn_report("sf: KVM_RESET_DIRTY_RINGS reset %d entries, "
                         "sf expected %" PRIu64, ret, total);
         }
@@ -1424,7 +1408,7 @@ static uint64_t sf_kvm_collect_dirty_bitmap(KVMState *s, SfKvmDirtyPageFn cb,
     }
     kvm_slots_unlock();
 
-    if (sf_kvm_ring_debug()) {
+    if (sf_config()->ring_debug) {
         fprintf(stderr, "sf-ring: bitmap-fallback n=%" PRIu64 "\n", visited);
     }
     return visited;
@@ -3822,11 +3806,10 @@ void kvm_cpu_synchronize_post_init(CPUState *cpu)
     }
 
     /* sf (plan 2026-07-03-03): arm per-VM guest-TSC freeze once, after the vCPU
-     * exists (kernel requires created_vcpus<=1). SF_FREEZE=1 => guest TSC only
-     * advances in guest mode; unset => stock. Fail-loud if requested but the
+     * exists (kernel requires created_vcpus<=1). vm.time_freeze=1 => guest TSC
+     * only advances in guest mode; 0 => stock. Fail-loud if requested but the
      * sf-kvm patch isn't loaded — a silently-unfrozen run defeats the point. */
-    const char *sf_freeze = getenv("SF_FREEZE");
-    if (cpu == first_cpu && sf_freeze && atoi(sf_freeze) != 0) {
+    if (cpu == first_cpu && sf_config()->time_freeze) {
         int r = kvm_vm_ioctl(kvm_state, KVM_SF_TSC_FREEZE, 0);
         if (r) {
             error_report("sf: KVM_SF_TSC_FREEZE failed: %s (sf-kvm freeze patch loaded? single-vCPU?)",
@@ -3998,7 +3981,6 @@ int kvm_cpu_exec(CPUState *cpu)
 {
     struct kvm_run *run = cpu->kvm_run;
     int ret, run_ret;
-    bool sf_time = sf_kvm_time_enabled();
 
     trace_kvm_cpu_exec();
 
@@ -4032,6 +4014,11 @@ int kvm_cpu_exec(CPUState *cpu)
             kvm_cpu_kick_self();
         }
 
+        /* perf.restore_time is a runtime-tier key and kvm_cpu_exec can stay in
+         * this loop for the whole run, so read it per KVM_RUN rather than once
+         * on entry. It feeds the guest_active_* accumulators that restore.c
+         * differences into the sf-time line. */
+        bool sf_time = sf_config()->restore_time;
         uint64_t sf_wall_t0 = 0, sf_cpu_t0 = 0;
         if (sf_time) {
             sf_wall_t0 = sf_kvm_now_ns();
