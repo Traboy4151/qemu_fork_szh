@@ -146,7 +146,7 @@ static void sf_selftest_track(Monitor *mon, bool *all_ok)
     char buf[160];
     bool ok, full = true, rebase = true, possplit = true;
 
-    FlatStore *st = sf_flat_store_new(&blk, 1, sf_tst_resolve, &c, SF_WP_ALL_EVERY_N);
+    FlatStore *st = sf_flat_store_new(&blk, 1, sf_tst_resolve, &c, SF_WP_ALL_EVERY_N, 0, 0);
 
     void *b1[] = { region + 0*psize, region + 1*psize, region + 0*psize };  /* p0 dup */
     sf_flat_note_batch(st, b1, 3);
@@ -171,7 +171,7 @@ static void sf_selftest_track(Monitor *mon, bool *all_ok)
          * vec — BLIND's only re-base point, so the old baseline's dirt can't leak
          * into the new generation. Without a switch, BLIND keeps (tested above). */
         struct sf_tst_rctx c3 = { region, shadow, 0 };
-        st = sf_flat_store_new(&blk, 1, sf_tst_resolve, &c3, SF_WP_ALL_EVERY_N);
+        st = sf_flat_store_new(&blk, 1, sf_tst_resolve, &c3, SF_WP_ALL_EVERY_N, 0, 0);
         sf_flat_set_active(st, tgt);
         sf_flat_note_batch(st, b1, 3);
         bool base2 = (sf_flat_plan(st, tgt)->n == 2);
@@ -184,7 +184,7 @@ static void sf_selftest_track(Monitor *mon, bool *all_ok)
          * after an in-place restore the kept set is carried (unsure prefix), the
          * next drain's pages are net increment. build_diff memcmps only [0,unsure_n). */
         struct sf_tst_rctx c4 = { region, shadow, 0 };
-        st = sf_flat_store_new(&blk, 1, sf_tst_resolve, &c4, SF_WP_ALL_EVERY_N);
+        st = sf_flat_store_new(&blk, 1, sf_tst_resolve, &c4, SF_WP_ALL_EVERY_N, 0, 0);
         sf_flat_set_active(st, tgt);
         sf_flat_note_batch(st, b1, 3);                       /* 2 distinct, fresh gen */
         const SfRestorePlan *pp = sf_flat_plan(st, tgt);
@@ -199,7 +199,7 @@ static void sf_selftest_track(Monitor *mon, bool *all_ok)
         /* FULL in-place after_restore clears; active must be set so it counts as
          * in-place (a cross target is a no-op, deferred to set_active). */
         struct sf_tst_rctx c2 = { region, shadow, 0 };
-        st = sf_flat_store_new(&blk, 1, sf_tst_resolve, &c2, SF_WP_ALL);
+        st = sf_flat_store_new(&blk, 1, sf_tst_resolve, &c2, SF_WP_ALL, 0, 0);
         sf_flat_set_active(st, tgt);
         sf_flat_note_batch(st, b1, 3);
         bool full1 = (sf_flat_plan(st, tgt)->n == 2);
@@ -208,13 +208,12 @@ static void sf_selftest_track(Monitor *mon, bool *all_ok)
         full = full1 && full0;
         sf_flat_free(st);
 
-        /* C1 reset_every_n tooth: SF_RESET_EVERY_N=2 under BLIND keeps once then
+        /* C1 reset_every_n tooth: reset_every_n=2 under BLIND keeps once then
          * clears on the 2nd in-place after_restore (≡ periodic FULL). */
         {
             struct sf_tst_rctx c5 = { region, shadow, 0 };
-            g_setenv("SF_RESET_EVERY_N", "2", 1);
-            st = sf_flat_store_new(&blk, 1, sf_tst_resolve, &c5, SF_WP_ALL_EVERY_N);
-            g_unsetenv("SF_RESET_EVERY_N");
+            st = sf_flat_store_new(&blk, 1, sf_tst_resolve, &c5,
+                                   SF_WP_ALL_EVERY_N, 2, 0);
             sf_flat_set_active(st, tgt);
             sf_flat_note_batch(st, b1, 3);
             sf_flat_after_restore(st, tgt);   /* 1st: keep, n still 2 */
@@ -228,14 +227,12 @@ static void sf_selftest_track(Monitor *mon, bool *all_ok)
             sf_flat_free(st);
         }
 
-        /* SF_WARMUP_RESET=2: keep once, one-shot clear on 2nd, then pure-blind
+        /* warmup_reset=2: keep once, one-shot clear on 2nd, then pure-blind
          * (3rd keep; no further reset without reset_every_n). */
         {
             struct sf_tst_rctx c6 = { region, shadow, 0 };
-            g_unsetenv("SF_RESET_EVERY_N");
-            g_setenv("SF_WARMUP_RESET", "2", 1);
-            st = sf_flat_store_new(&blk, 1, sf_tst_resolve, &c6, SF_WP_ALL_EVERY_N);
-            g_unsetenv("SF_WARMUP_RESET");
+            st = sf_flat_store_new(&blk, 1, sf_tst_resolve, &c6,
+                                   SF_WP_ALL_EVERY_N, 0, 2);
             sf_flat_set_active(st, tgt);
             sf_flat_note_batch(st, b1, 3);
             sf_flat_after_restore(st, tgt);   /* 1st: keep */
@@ -1984,7 +1981,7 @@ static void sf_selftest_durable_snapshot(Monitor *mon, bool *all_ok)
      * the two promotes below fail with "parent 0 is not persisted", and the
      * PERSISTED assertion right here fails first. */
     /* This one goes through the production path, which takes its root backing
-     * dir from the live config (SF_ROOT_BACKING=file ⇒ <private_dir>/root.ram),
+     * dir from the live config (snap.root_backing=file ⇒ <private_dir>/root.ram),
      * so point private_dir at the temp dir for the duration. */
     if (sf_config_set("snap.private_dir", dir, &err) < 0) {
         report(mon, all_ok, "S durable-snapshot root-via-S", false,

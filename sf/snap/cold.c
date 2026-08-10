@@ -13,13 +13,14 @@
 #include "sf/snap/tripwire.h"
 #include "sf/shm.h"
 #include "sf/kvm_tsc.h"
+#include "sf/control/config.h"   /* snap.prefault / snap.cold_allow_any_rip */
 
 /*
  * Prefault host pages for root.ram (MAP_SHARED restore source), ancestor
  * diff stores, and live MAP_PRIVATE RAM after cold remap+restore.
  * Hypothesis (plan 07-10-01 维 A): first-window high pf_taken is host-side
  * cold EPT/first-touch after cold-start; warming these mappings may crush r1 pf.
- * Opt-in: SF_PREFAULT=1 (or "on"/"yes"). Touches only; no semantic change.
+ * Opt-in: snap.prefault=diff|store|live. Touches only; no semantic change.
  */
 static void sf_prefault_span(void *p, size_t len)
 {
@@ -57,25 +58,23 @@ static void sf_prefault_ramstore(const SfRamStore *s)
 
 static void sf_prefault_after_cold_start(SfSnapNode *target)
 {
-    const char *e = getenv("SF_PREFAULT");
-    size_t n_store = 0;
-    int n_nodes = 0;
-
-    if (!e || !*e || !strcmp(e, "0") || !strcmp(e, "off") || !strcmp(e, "no")) {
-        return;
-    }
-
     /*
-     * Prefault restore *sources*. Modes (SF_PREFAULT=):
-     *   diff | 1 | on | yes  — ancestor **diff** stores only (default; skip root.ram)
-     *   store | all-store    — root.ram + diffs (smoke: full root thrash, r1 worse)
-     *   live | all           — + live MAP_PRIVATE (known harmful in smoke)
+     * Prefault restore *sources* (snap.prefault):
+     *   diff   — ancestor **diff** stores only (skip root.ram)
+     *   store  — root.ram + diffs (smoke: full root thrash, r1 worse)
+     *   live   — + live MAP_PRIVATE (known harmful in smoke)
      * Rationale: 6GiB root touch washes host cache → r1 wall/pf explode; diffs are
      * small (schema/prefix tens of MB) and are the MAP_SHARED COW parents of interest.
      */
-    bool do_root = !strcmp(e, "store") || !strcmp(e, "all-store")
-                   || !strcmp(e, "live") || !strcmp(e, "all");
-    bool do_live = !strcmp(e, "live") || !strcmp(e, "all");
+    SfPrefault mode = sf_config()->prefault;
+    size_t n_store = 0;
+    int n_nodes = 0;
+    bool do_root = mode >= SF_PREFAULT_STORE;
+    bool do_live = mode == SF_PREFAULT_LIVE;
+
+    if (mode == SF_PREFAULT_OFF) {
+        return;
+    }
 
     for (SfSnapNode *n = target; n; n = n->parent) {
         bool is_root = (n->parent == NULL);
@@ -100,7 +99,8 @@ static void sf_prefault_after_cold_start(SfSnapNode *target)
     }
     fprintf(stderr,
             "sf-prefault: store=%zuMiB nodes=%d live=%zuMiB mode=%s\n",
-            n_store / (1024 * 1024), n_nodes, n_live / (1024 * 1024), e);
+            n_store / (1024 * 1024), n_nodes, n_live / (1024 * 1024),
+            do_live ? "live" : do_root ? "store" : "diff");
 }
 
 /* Store copy of the shm region, overlay first: a two-dir worker that has
@@ -312,9 +312,9 @@ int sf_cold_start(const char *common_dir, const char *private_dir,
         sf_kvm_skip_checkpoint_outl(first_cpu) < 0) {
         /* Production guests are snapshotted at 0x520 checkpoint outl. Experimental
          * smoke (e.g. tsc-scale after cold-start) may snapshot mid-userspace;
-         * SF_COLD_ALLOW_ANY_RIP=1 skips the RIP check (resume at snapshotted PC). */
-        if (getenv("SF_COLD_ALLOW_ANY_RIP")) {
-            warn_report("SF_COLD_ALLOW_ANY_RIP: resume at non-checkpoint RIP");
+         * snap.cold_allow_any_rip skips the RIP check (resume at snapshotted PC). */
+        if (sf_config()->cold_allow_any_rip) {
+            warn_report("snap.cold_allow_any_rip: resume at non-checkpoint RIP");
         } else {
             error_setg(errp, "sf_cold_start: restored checkpoint RIP is invalid");
             goto out;

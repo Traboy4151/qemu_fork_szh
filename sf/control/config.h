@@ -35,6 +35,20 @@ typedef enum {
     SF_RFP_PAUSE,       /* vm_stop(PAUSED) — freeze the VM for manual triage (HMP/gdb) */
 } SfRestoreFailPolicy;
 
+/* snap.root_backing: where the root RAM shadow lives. */
+typedef enum { SF_ROOT_BACKING_FILE = 0, SF_ROOT_BACKING_ANON } SfRootBacking;
+
+/* snap.prefault: which restore *sources* to warm after a cold-start. */
+typedef enum {
+    SF_PREFAULT_OFF = 0,
+    SF_PREFAULT_DIFF,    /* ancestor diff stores only (skip root.ram) */
+    SF_PREFAULT_STORE,   /* + root.ram */
+    SF_PREFAULT_LIVE,    /* + the live MAP_PRIVATE range */
+} SfPrefault;
+
+/* perf.ident: how a sampled user frame's process identity is resolved. */
+typedef enum { SF_IDENT_EXACT = 0, SF_IDENT_CACHED } SfIdentMode;
+
 typedef struct {
     char          common_dir[1024];
     char          private_dir[1024];
@@ -49,6 +63,63 @@ typedef struct {
     uint64_t      tsc_khz;
     uint32_t      scale_ppm;      /* scale ×1e6 (1e6 = 1x), numeric for real_sleep */
     char          scale_str[16];  /* raw vm.tsc_scale string, for shell dd */
+
+    /* track.* — dirty tracking + restore apply */
+    unsigned      track_mode;          /* SfTrackMode (sf/track/tracker.h) */
+    int64_t       reset_every_n;       /* -1 = not chosen; 0 = pure blind */
+    uint32_t      warmup_reset;
+    uint32_t      evict_after;
+    int64_t       spill_teeth;         /* -1 = off */
+    bool          harvest_noflush;
+    bool          harvest_prewarm;
+    bool          hybrid_dbg;
+    bool          dbit1_log;
+    bool          dirty_trace;         /* flat-store common/union bitmaps */
+    bool          apply_merge_trace;   /* the achieved-merge-rate line */
+    bool          apply_nt;
+    bool          apply_merge;
+    unsigned      apply_threads;       /* 0 = auto (by affinity), else 1 or 2 */
+    bool          apply_sibling;
+
+    /* snap.* — snapshot / restore / cold-start */
+    SfRootBacking root_backing;
+    bool          store_verify;
+    SfPrefault    prefault;
+    bool          cold_allow_any_rip;
+    char          cp_skip_device[256];   /* device-replay skip spec (sf_parse_restore_debug) */
+    bool          cp_skip_tsc;
+    bool          cp_skip_kvmclock;
+    bool          diff_unsure_only;
+    bool          diff_stat;
+    uint32_t      restore_delay_us;
+    bool          mmu_stats;
+    unsigned      tripwire_abort;      /* 0 = count + log, 1 = abort */
+    int64_t       tripwire_teeth;      /* -1 = off */
+
+    /* perf.* — sampling / symbol tables / PMC */
+    char          perf_out[1024];      /* path PREFIX: <out>.<pid>.sfstk, <out>.maps */
+    char          perf_trig[1024];
+    uint32_t      perf_frames;
+    uint32_t      perf_ring;
+    int64_t       perf_flush_ms;
+    SfIdentMode   perf_ident;
+    char          kernel_offsets[1024];
+    char          frame_table[1024];
+    char          user_ftabs[1024];
+    bool          utab_selftest;
+    bool          guest_pmc;
+    bool          stall_pmc;
+    bool          restore_time;        /* the sf-time: line + the PMC groups */
+
+    /* shm.* / dump.* / offer.* / vm.* */
+    uint32_t      shm_scn_pages;
+    bool          shm_no_remap;
+    bool          shm_save;
+    bool          maps_dump;
+    char          maps_fp[256];
+    uint32_t      offer_max_bytes;
+    uint32_t      worker_id;
+    bool          mlock;               /* the host launcher pinned guest RAM */
 } SfConfig;
 
 /* `-sf-conf <file>` / `-sf <key>=<val>` as seen on the command line; recorded in

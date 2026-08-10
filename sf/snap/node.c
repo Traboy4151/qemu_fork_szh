@@ -17,6 +17,7 @@
 #include "system/ramlist.h"
 #include "sf/snap/node.h"
 #include "sf/snap/tripwire.h"   /* disarm on root teardown */
+#include "sf/control/config.h"   /* vm.worker_id / snap.store_verify */
 #if defined(__x86_64__)
 #include <immintrin.h>
 #endif
@@ -25,7 +26,7 @@
  * Store crc over iovecs — stream-identical to iov_crc32c(0, ...), but hardware
  * SSE4.2 when available (~8 GB/s vs the ~0.4 GB/s byte-table crc32c; a GB-scale
  * tidb root store costs seconds soft — 人类拍板 2026-07-18:硬件化,open 侧校验
- * SF_STORE_VERIFY=0 可跳,校验/seal 都打印耗时).
+ * snap.store_verify=0 可跳,校验/seal 都打印耗时).
  */
 #if defined(__x86_64__)
 __attribute__((target("sse4.2")))
@@ -74,7 +75,7 @@ SfBlockDesc *sf_blocks;
 size_t       sf_n_blocks;
 
 static uint32_t g_next_local;        /* per-current-worker local id counter */
-static uint32_t g_worker_id;         /* injected worker slot (env SF_WORKER_ID) */
+static uint32_t g_worker_id;         /* injected worker slot (vm.worker_id) */
 static bool g_id_inited;             /* env read once */
 
 /* selftest fault injection: sf_resolve skips the node with this id (0xFFFFFFFF
@@ -99,17 +100,12 @@ static void sf_id_init_once(void)
         return;
     }
     g_id_inited = true;
-    const char *e = getenv("SF_WORKER_ID");
-    if (e && *e) {
-        char *end = NULL;
-        errno = 0;
-        unsigned long wid = strtoul(e, &end, 0);
-        if (errno || !end || *end || wid >= SF_ID_MAX_WORKER) {
-            error_report("sf: SF_WORKER_ID must be in 0..254, got '%s'", e);
-            abort();
-        }
-        g_worker_id = (uint32_t)wid;
+    if (sf_config()->worker_id >= SF_ID_MAX_WORKER) {
+        error_report("sf: vm.worker_id must be in 0..254, got %u",
+                     sf_config()->worker_id);
+        abort();
     }
+    g_worker_id = sf_config()->worker_id;
     sf_id_reset_local();
 }
 
@@ -677,10 +673,9 @@ int sf_ramstore_open_file(SfRamStore *s, const char *path, Error **errp)
         close(fd);
         return -1;
     }
-    /* SF_STORE_VERIFY=0 跳过 crc 校验(magic/version/size 检查保留)——测试期默认
+    /* snap.store_verify=0 跳过 crc 校验(magic/version/size 检查保留)——测试期默认
      * 全验;跳过档给延迟敏感的量产跑(人类拍板 2026-07-18)。 */
-    const char *v = getenv("SF_STORE_VERIFY");
-    if (!v || strcmp(v, "0") != 0) {
+    if (sf_config()->store_verify) {
         struct iovec iov = { .iov_base = (uint8_t *)base + off,
                              .iov_len = want - off };
         int64_t t0 = g_get_monotonic_time();

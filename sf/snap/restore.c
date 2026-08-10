@@ -41,14 +41,13 @@
 #include "sf/snap/persist.h"   /* sf_snap_promote (op `S` durable snapshot) */
 #include "sf/control/config.h" /* sf_config: private_dir = the root backing dir */
 #include "sf/snap/tripwire.h"
-#include "sf/perf/hwcounters.h"   /* per-round guest/host hw counters (SF_TIME) */
+#include "sf/perf/hwcounters.h"   /* per-round guest/host hw counters (perf.restore_time) */
 #include "sf/sf.h"          /* sf_skip_tsc declaration (defined here) */
 
-/* ---- timing probe (SF_TIME) ---- */
+/* ---- timing probe (perf.restore_time) ---- */
 static bool sf_timing(void)
 {
-    const char *s = getenv("SF_TIME");
-    return s && *s;
+    return sf_config()->restore_time;
 }
 static uint64_t sf_now_ns(void)
 {
@@ -139,7 +138,7 @@ static uint64_t sf_restore_last_exit_io_cyc;    /* sf exit-timing: IOIO(PIO) exi
 static uint64_t sf_restore_last_halt_wait_ns;
 static uint64_t sf_restore_last_halt_poll_ns;
 static uint64_t sf_restore_last_guest_time_ns;
-/* Per-round hw counters (SF_TIME). Guest group spans the guest-run interval
+/* Per-round hw counters (perf.restore_time). Guest group spans the guest-run interval
  * (last restore → this restore); host group is read t2→t3 around the memcpy.
  * Lazy-opened on the first timed restore, on the vCPU thread. */
 static SfHwGroup *sf_hw_guest;  /* {insns,cycles,DRAM} guest-run interval */
@@ -150,13 +149,11 @@ static SfHwCounts sf_restore_last_hw_guest;
 /* ---- test knobs (teeth for the phase1.5 gates) ---- */
 bool sf_skip_tsc(void)   /* exposed for the terminal snapshot path's refreeze */
 {
-    const char *s = getenv("SF_CP_SKIP_TSC");
-    return s && *s;
+    return sf_config()->cp_skip_tsc;
 }
 static bool sf_skip_kvmclock(void)
 {
-    const char *s = getenv("SF_CP_SKIP_KVMCLOCK");
-    return s && *s;
+    return sf_config()->cp_skip_kvmclock;
 }
 
 /* ---- device-table helpers (moved from sf.c) ---- */
@@ -263,7 +260,7 @@ static bool sf_validate_hot_profile(Monitor *mon, const SfReplayTables *t)
  * Root-creation self-check (teeth for the block-table / key / resolve machinery):
  * for every registered block, the host<->key round-trip must hold and root
  * owner-resolution must land on the root backing page for that host page. Cheap
- * (O(blocks)); runs only under SF_TIME so it never weighs on a real run.
+ * (O(blocks)); runs only under perf.restore_time so it never weighs on a real run.
  * Failures abort the snapshot.
  */
 static int sf_root_selfcheck(Monitor *mon)
@@ -345,7 +342,7 @@ int sf_snap_tracker_arm(SfSnapNode *active, Error **errp)
 {
     if (!sf_kvm_dirty_ring_enabled() && !sf_track_dbit(sf_track_mode())) {
         error_setg(errp, "KVM dirty ring not enabled "
-                   "(need -accel kvm,dirty-ring-size=N, or SF_DIRTY_TRACKING=npt-scan)");
+                   "(need -accel kvm,dirty-ring-size=N, or track.mode=npt-scan)");
         return -ENOTSUP;
     }
     sf_snap_tracker_disarm();   /* idempotent: drop any prior session */
@@ -360,7 +357,11 @@ int sf_snap_tracker_arm(SfSnapNode *active, Error **errp)
      * (member/plan + ring/full-scan drain). Resolve is injected either way. */
     g_snap_store = (sf_track_mode() == SF_WP_COLD) ? NULL :
                    sf_flat_store_new(g_snap_blockregs, sf_n_blocks,
-                                     sf_snap_resolve_cb, NULL, sf_track_mode());
+                                     sf_snap_resolve_cb, NULL, sf_track_mode(),
+                                     /* <0 ("not chosen") is refused by
+                                      * sf_track_validate before we get here */
+                                     (size_t)MAX(sf_config()->reset_every_n, 0),
+                                     sf_config()->warmup_reset);
     sf_track_begin(g_snap_blockregs, sf_n_blocks, sf_snap_resolve_cb, NULL,
                    g_snap_store);
     sf_track_set_active(active);
@@ -373,7 +374,7 @@ int sf_snap_tracker_arm(SfSnapNode *active, Error **errp)
  * microvm hot-profile guard refuses the full preparse. */
 
 /*
- * Where production puts the root's RAM. SF_ROOT_BACKING picks the *kind* of
+ * Where production puts the root's RAM. snap.root_backing picks the *kind* of
  * backing; the path is not separately configurable — it is always
  * <private_dir>/root.ram, since a root that outlives the process is only useful
  * where cold-start and the N-worker share look for it (snapshot-tree.md
@@ -385,25 +386,20 @@ int sf_snap_tracker_arm(SfSnapNode *active, Error **errp)
  * anon is reachable, just slow — it is the debug path, not a fallback: with
  * `file` selected and no private_dir there is nothing to fall back *to*, so this
  * stops rather than quietly producing a snapshot no worker can cold-start from.
- * Called once at startup (sf_cp_machine_done) so that stop happens before the
- * guest runs, and again at each root save.
+ * Called from sf_snap_ram_root(), i.e. the first time a root is built — that is
+ * the sole call site, so the stop lands at the first snapshot, not at startup.
  */
 const char *sf_root_backing_dir(void)
 {
-    const char *b = getenv("SF_ROOT_BACKING");
-
-    if (b && !strcmp(b, "anon")) {
+    if (sf_config()->root_backing == SF_ROOT_BACKING_ANON) {
         return NULL;
     }
-    if (b && *b && strcmp(b, "file")) {
-        error_report("sf: SF_ROOT_BACKING=%s is not a backing kind (file | anon)", b);
-        exit(1);
-    }
     if (!sf_config()->private_dir[0]) {
-        error_report("sf: SF_ROOT_BACKING=file (the default) needs snap.private_dir — "
+        error_report("sf: snap.root_backing=file (the default) needs snap.private_dir — "
                      "the root RAM lands in <private_dir>/root.ram.");
-        error_report("sf:   set -sf snap.private_dir=<dir>, or ask for SF_ROOT_BACKING=anon "
-                     "explicitly (debug only: persist then costs a full-RAM write).");
+        error_report("sf:   set -sf snap.private_dir=<dir>, or ask for "
+                     "-sf snap.root_backing=anon explicitly (debug only: persist "
+                     "then costs a full-RAM write).");
         exit(1);
     }
     return sf_config()->private_dir;
@@ -418,7 +414,7 @@ const char *sf_root_backing_dir(void)
  * @root_dir NULL ⇒ anonymous root backing; otherwise the root RAM is file-backed
  * at <root_dir>/root.ram from creation. Passed in rather than read from the
  * environment so the caller's policy is visible at the call site: production
- * resolves it from SF_ROOT_BACKING + the configured private_dir (sf_snap_root),
+ * resolves it from snap.root_backing + the configured private_dir (sf_snap_root),
  * the selftest passes a temp dir or NULL per case.
  */
 SfSnapNode *sf_snap_ram_root(const char *root_dir, Error **errp)
@@ -519,15 +515,15 @@ SfSnapNode *sf_snap_build_diff(SfSnapNode *parent, bool activate,
     size_t psize = qemu_real_host_page_size();
     /* Default: confirm the WHOLE tracked set against the parent (memcmp ≈0.2-0.3us/
      * page, cheaper than a page fault; drops ~9-26% write-same pages from the diff).
-     * SF_DIFF_UNSURE_ONLY restricts the confirm to the carried/unsure prefix
+     * snap.diff_unsure_only restricts the confirm to the carried/unsure prefix
      * [0,unsure_n) — the pos-split fast path for save-latency-sensitive workloads. */
-    bool memcmp_all = getenv("SF_DIFF_UNSURE_ONLY") == NULL;
+    bool memcmp_all = !sf_config()->diff_unsure_only;
     bool timing = timing_out != NULL;
     SfSnapNode *node;
     const SfRestorePlan *plan;
     SfPageKey *keys;
     size_t nk = 0;
-    /* Buckets: plan | memcmp | save | rebase (DIFF_STAT is outside all four). */
+    /* Buckets: plan | memcmp | save | rebase (diff_stat is outside all four). */
     uint64_t t_plan0 = 0, t_plan1 = 0, t_mc0 = 0, t_mc1 = 0;
     uint64_t t_save1 = 0, t_rebase1 = 0;
 
@@ -549,8 +545,8 @@ SfSnapNode *sf_snap_build_diff(SfSnapNode *parent, bool activate,
     plan = sf_track_plan(parent);
     if (timing) { t_plan1 = sf_now_ns(); }
 
-    /* SF_DIFF_STAT (debug, opt-in): outside the four save buckets. */
-    if (getenv("SF_DIFF_STAT")) {
+    /* snap.diff_stat (debug, opt-in): outside the four save buckets. */
+    if (sf_config()->diff_stat) {
         uint64_t ts = sf_now_ns();
         size_t un_t = 0, un_s = 0, ni_t = 0, ni_s = 0;
         for (size_t i = 0; i < plan->n; i++) {
@@ -559,7 +555,7 @@ SfSnapNode *sf_snap_build_diff(SfSnapNode *parent, bool activate,
             if (i < plan->unsure_n) { un_t++; un_s += same; }
             else                    { ni_t++; ni_s += same; }
         }
-        /* memcmp_all_us = cost of memcmp-ing the WHOLE set (what SF_DIFF_MEMCMP_ALL
+        /* memcmp_all_us = cost of memcmp-ing the WHOLE set (what a full-set confirm
          * would add to a save); dropped_same = pages it would remove from the diff. */
         fprintf(stderr, "sf-diff-stat: parent=%u n=%zu unsure_n=%zu "
                 "unsure_same=%zu/%zu net_inc_same=%zu/%zu memcmp_all_us=%.1f\n",
@@ -582,7 +578,7 @@ SfSnapNode *sf_snap_build_diff(SfSnapNode *parent, bool activate,
          * parent — restore resolves through to the parent for them anyway, so they
          * only bloat the diff. KVM dirty = "written", not "changed", so even the
          * net-increment [unsure_n,n) holds write-same pages (~8-22% measured); the
-         * default memcmps the whole set to catch them. SF_DIFF_UNSURE_ONLY limits it
+         * default memcmps the whole set to catch them. snap.diff_unsure_only limits it
          * to the carried prefix [0,unsure_n) (the ones restored back → most likely
          * ==parent) to save memcmp. Correctness identical (dropped pages == parent). */
         if ((memcmp_all || i < plan->unsure_n) && src &&
@@ -710,7 +706,7 @@ static size_t sf_push_path_pages(SfSnapNode *target, const SfRamStore *s,
  *   root     — root store (shared base ceiling under root-sharing)
  *   shared   — SCHEMA/PREFIX (sharing target under prefix-sharing)
  *   private  — CLEAN/RUN/other worker-private layers
- * Debug-gate only (caller gates on SF_TIME); not on the memcpy hot path.
+ * Debug-gate only (caller gates on perf.restore_time); not on the memcpy hot path.
  */
 typedef struct {
     size_t root;
@@ -955,7 +951,7 @@ int sf_snap_save_root(const char *persist_dir,
             error_setg(errp, "sf_snap_save_root: root selfcheck failed");
             return -EIO;
         }
-        /* Op `S` on the root. SF_ROOT_BACKING=file already put the RAM in <dir>/root.ram,
+        /* Op `S` on the root. snap.root_backing=file already put the RAM in <dir>/root.ram,
          * but the NODE is not in the file store yet: no manifest header, no
          * root.dev, no nodes.log record, state != PERSISTED — so a cold-start
          * worker cannot load it, and a `S` on the next layer fails its
@@ -1221,20 +1217,13 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
      * BLIND: keep pages writable). */
     reprotect_pages = sf_track_after_restore(dst);
 
-    /* SF_RESTORE_DELAY_US (diagnostic, plan 2026-07-16-01): park the vCPU an
+    /* snap.restore_delay_us (diagnostic, plan 2026-07-16-01): park the vCPU an
      * extra N us per round with an idle sleep (no CPU, no bandwidth). Equalizes
      * the guest duty cycle across tracking modes to isolate the emergent
      * "cheaper host phase => more guests running concurrently => shared-cache
      * thrash" effect from any per-mode guest mechanism. Measurement only. */
-    {
-        static int delay_us = -1;
-        if (delay_us < 0) {
-            const char *e = getenv("SF_RESTORE_DELAY_US");
-            delay_us = (e && *e) ? atoi(e) : 0;
-        }
-        if (delay_us > 0) {
-            g_usleep(delay_us);
-        }
+    if (sf_config()->restore_delay_us) {
+        g_usleep(sf_config()->restore_delay_us);
     }
 
     if (timing) {
@@ -1275,7 +1264,7 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
                 hw_guest.insns, hw_guest.cycles, hw_guest.dram_fill,
                 hw_guest.aperf, hw_guest.mperf,
                 hw_rst.dram_fill, hw_rst.l3_fill, hw_rst.ccx_fill);
-        if (getenv("SF_MMU_STATS")) {   /* hugepage vs 4K diagnostic */
+        if (sf_config()->mmu_stats) {   /* hugepage vs 4K diagnostic */
             sf_kvm_vm_pagestats_dump(src == dst ? "inplace" : "cross");
         }
     }
@@ -1287,7 +1276,7 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
  * Minimal-set tail (ARCHITECTURE §4.4) that vm_start's handlers used to provide.
  * Terminal path only (no vm_start here): re-anchor kvmclock (KVM_SET_CLOCK +
  * KVMCLOCK_CTRL) + reactivate vapic (TPR acceleration). After RAM rollback
- * (kvmclock re-derives from the rolled-back pvclock page). SF_CP_SKIP_KVMCLOCK
+ * (kvmclock re-derives from the rolled-back pvclock page). snap.cp_skip_kvmclock
  * omits the kvmclock re-anchor so the T-CLK gate proves teeth.
  */
 static void sf_apply_clock_tail(SfSnapNode *dst)

@@ -128,7 +128,7 @@
 #define SF_SHM_CTL_APP_RESERVED  32u
 #define SF_SHM_CTL_REQ_MAPS    1u    /* "dump the filtered /proc/<pid>/maps, OFFER it" */
 
-/* Scenario-segment size knob (pages), env SF_SHM_SCN_PAGES. Default 2 ⇒ a
+/* Scenario-segment size knob (pages), shm.scn_pages. Default 2 ⇒ a
  * 3-page region. Only the SETUP run reads it: a cold-started worker takes the
  * size from the manifest and fails loud if the env disagrees. */
 #define SF_SHM_SCN_PAGES_DEFAULT  2u
@@ -140,7 +140,7 @@ void sf_shm_setup(void);
 /* Host pointer to the framework control segment ([SF_SHM_CTL_*] above), or NULL if
  * no region is registered. This is the GUEST's view of those bytes (the mapping the
  * guest writes through /dev/mem at the fixed GPA), deliberately not a memfd read:
- * under the SF_SHM_NO_REMAP tooth the guest page is NOT backed by the memfd, and
+ * under the shm.no_remap tooth the guest page is NOT backed by the memfd, and
  * what the framework wants here is exactly what the guest wrote. In every normal run
  * the two are the same pages (MAP_FIXED), so this is the zero-copy read either way. */
 uint8_t *sf_shm_ctl(void);
@@ -165,14 +165,14 @@ void sf_shm_fill_header(void *hdr, uint32_t total);
  * second source of truth; the control segment holds consume-and-clear
  * instructions, which must not come back to life in a later run.
  *
- * Reads through the memfd, not the guest page, so the SF_SHM_NO_REMAP tooth
+ * Reads through the memfd, not the guest page, so the shm.no_remap tooth
  * cannot smuggle in the unmapped page. Returns 0, or -1 after error_report'ing
  * (both callers — the exit hook and selftest 8 — want loud, not silent).
  */
 int sf_shm_save(const char *dir);
 
 /* Register the exit hook that runs sf_shm_save(sf_config()->private_dir) on the
- * way out (T3b hook ②). Opt-in via env SF_SHM_SAVE, default OFF, because
+ * way out (T3b hook ②). Opt-in via shm.save, default OFF, because
  * cold-start prefers a worker's own private copy over the base's: a worker that
  * saved on exit would hand the next run of the same private dir its own stale
  * scenario segment, silently. Exactly the builder-class instances turn it on. */
@@ -225,7 +225,7 @@ int sf_shm_fd(void);
  *   @seed      — sf_shm_len bytes of initial content. Setup passes the region's
  *                current bytes (preserve what the guest already wrote); cold
  *                start passes the persisted store copy.
- *   @map_fixed — false only for the S5 teeth (SF_SHM_NO_REMAP): the memfd exists
+ *   @map_fixed — false only for the S5 teeth (shm.no_remap): the memfd exists
  *                and is reachable, but the guest page is NOT backed by it, so a
  *                control-process write stays invisible.
  * mlock is hygiene (fewer host PTE zaps), not correctness — failure only warns.

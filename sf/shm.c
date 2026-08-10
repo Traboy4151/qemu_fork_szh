@@ -10,7 +10,7 @@
 #include "system/system.h"       /* qemu_add_exit_notifier: the save-on-exit hook */
 #include "sf/shm.h"
 #include "sf/snap/node.h"        /* sf_gpa_to_host */
-#include "sf/control/config.h"   /* sf_config: tsc_khz / scale_ppm / scale_str */
+#include "sf/control/config.h"   /* sf_config: tsc_khz / scale_ppm / scale_str / shm.* */
 
 uint64_t sf_shm_host;
 uint64_t sf_shm_len;
@@ -125,7 +125,7 @@ static void sf_shm_save_exit(Notifier *n, void *unused)
     const char *dir = sf_config()->private_dir;
 
     if (!dir[0]) {
-        error_report("sf-shm: SF_SHM_SAVE is set but there is no snap.private_dir — "
+        error_report("sf-shm: shm.save is set but there is no snap.private_dir — "
                      "the scenario segment was NOT saved");
         return;
     }
@@ -136,7 +136,7 @@ static Notifier sf_shm_save_notifier = { .notify = sf_shm_save_exit };
 
 void sf_shm_save_on_exit(void)
 {
-    if (getenv("SF_SHM_SAVE")) {
+    if (sf_config()->shm_save) {
         qemu_add_exit_notifier(&sf_shm_save_notifier);
     }
 }
@@ -186,7 +186,7 @@ int sf_shm_remap(const void *seed, bool map_fixed, Error **errp)
         if (mlock((void *)(uintptr_t)sf_shm_host, sf_shm_len) < 0) {
             /* Hygiene only (page migration / reclaim still zap through the
              * notifier; SFA5's zap record channel carries correctness). Deliberately
-             * NOT the exit(3) that whole-machine SF_MLOCK=1 takes — see adr. */
+             * NOT the exit(3) that whole-machine vm.mlock takes — see adr. */
             warn_report("sf_shm_remap: mlock failed: %s (zap hygiene only)",
                         strerror(errno));
         }
@@ -200,14 +200,6 @@ int sf_shm_remap(const void *seed, bool map_fixed, Error **errp)
 
 /* ---- region setup + HEADER ---- */
 
-/* Scenario pages from the env knob, or 0 if unset. Only the setup run may use
- * it — see sf_shm_stamp_header. */
-static uint32_t sf_shm_scn_pages_env(void)
-{
-    const char *s = getenv("SF_SHM_SCN_PAGES");
-    return (s && *s) ? (uint32_t)strtoul(s, NULL, 10) : 0;
-}
-
 /* Whole-region size for @scn_pages scenario pages: the three packed segments,
  * rounded up to a page (sf_shm_register requires page granularity). exit()s
  * rather than clamping if it would not fit the constant memmap= window — a
@@ -218,7 +210,7 @@ static uint32_t sf_shm_total_for(uint32_t scn_pages)
     uint64_t total = ROUND_UP(SF_SHM_SCN_OFF + (uint64_t)scn_pages * psize, psize);
 
     if (scn_pages == 0 || total > SF_SHM_MAX_SIZE) {
-        error_report("sf-shm: SF_SHM_SCN_PAGES=%u ⇒ %" PRIu64 " bytes, outside "
+        error_report("sf-shm: shm.scn_pages=%u ⇒ %" PRIu64 " bytes, outside "
                      "(0, %u] (the memmap= window)", scn_pages, total,
                      SF_SHM_MAX_SIZE);
         exit(1);
@@ -253,7 +245,7 @@ void sf_shm_fill_header(void *hdr_out, uint32_t total)
 }
 
 /* Stamp HEADER into both views of the region. Writing @host is enough in the
- * normal case (it IS the memfd, MAP_FIXED), but under the SF_SHM_NO_REMAP tooth
+ * normal case (it IS the memfd, MAP_FIXED), but under the shm.no_remap tooth
  * it is not — and that tooth isolates the remap, not the HEADER's reachability:
  * a control process must still be able to read the layout out of the memfd
  * (it does, to find the scenario segment) and then observe that its write does
@@ -274,18 +266,18 @@ static void sf_shm_write_header(void *host, uint32_t total)
 void sf_shm_stamp_header(void)
 {
     void *host = sf_gpa_to_host(SF_SHM_GPA);
-    uint32_t scn_pages = sf_shm_scn_pages_env();
+    uint32_t scn_pages = sf_config()->shm_scn_pages;
 
     if (!host) {
         error_report("sf-shm: GPA 0x%x not in RAM at stamp", SF_SHM_GPA);
         exit(1);
     }
     /* The size is baked into the base (manifest + the guest's mapping of it), so
-     * the worker takes it from there. An env knob that disagrees would silently
-     * do nothing — the exact "same site, different run" divergence the knob is
+     * the worker takes it from there. A knob that disagrees would silently do
+     * nothing — the exact "same site, different run" divergence the knob is
      * least likely to be suspected of. */
     if (scn_pages && sf_shm_total_for(scn_pages) != sf_shm_len) {
-        error_report("sf-shm: SF_SHM_SCN_PAGES=%u contradicts the base's region "
+        error_report("sf-shm: shm.scn_pages=%u contradicts the base's region "
                      "(%" PRIu64 " bytes); the size is fixed when the base is built",
                      scn_pages, sf_shm_len);
         exit(1);
@@ -295,14 +287,14 @@ void sf_shm_stamp_header(void)
 
 void sf_shm_setup(void)
 {
-    uint32_t scn_pages = sf_shm_scn_pages_env();
+    uint32_t scn_pages = sf_config()->shm_scn_pages;
     uint32_t total = sf_shm_total_for(scn_pages ? scn_pages
                                                 : SF_SHM_SCN_PAGES_DEFAULT);
     void *host = sf_gpa_to_host(SF_SHM_GPA);
     Error *err = NULL;
-    /* SF_SHM_NO_REMAP = S5 tooth: create+seed the memfd but skip MAP_FIXED, so a
+    /* shm.no_remap = S5 tooth: create+seed the memfd but skip MAP_FIXED, so a
      * host write cannot reach the guest page (proves the remap is load-bearing). */
-    bool map_fixed = !getenv("SF_SHM_NO_REMAP");
+    bool map_fixed = !sf_config()->shm_no_remap;
 
     /* Both ends: sf_gpa_to_host only resolves the address handed to it, and a
      * region straddling the end of RAM would map fine here and fault in the guest. */

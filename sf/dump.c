@@ -10,6 +10,7 @@
 #include "system/kvm.h"            /* kvm_enabled */
 #include "hw/core/cpu.h"           /* current_cpu */
 #include "sf/dump.h"
+#include "sf/control/config.h"   /* dump.maps / dump.maps_fp / perf.out */
 #include "sf/shm.h"
 #include "sf/checkpoint.h"         /* sf_checkpoint_restore */
 #include "sf/offer.h"              /* sf_offer_read_desc / sf_offer_read_guest */
@@ -18,13 +19,13 @@
 #include "sf/control/gate.h"       /* sf_gate_resume_boundary / sf_restore_fail */
 #include "sf/perf/stacks.h"        /* sf_stacks_dump_window: the sampler's side */
 
-/* SF_MAPS_DUMP is now a bare boolean (plan 07-29-02 T5「定案的形状」 —— "sf map dump 这个
+/* dump.maps is now a bare boolean (plan 07-29-02 T5「定案的形状」 —— "sf map dump 这个
  * 环境变量有歧义…我觉得应该单独一个 allow guest dump 的环境变量"); the artifact no longer
  * takes its own path, it lands beside the perf sampler's output. g_maps_path/g_fp_path
  * are NULL when disarmed. */
-static char *g_maps_path;       /* "<SF_PERF_OUT>.maps" */
-static char *g_fp_path;         /* "<SF_PERF_OUT>.maps.fp" */
-static char *g_fp_value;        /* SF_MAPS_FP, opaque to this file */
+static char *g_maps_path;       /* "<perf.out>.maps" */
+static char *g_fp_path;         /* "<perf.out>.maps.fp" */
+static char *g_fp_value;        /* dump.maps_fp, opaque to this file */
 static bool g_cache_hit;        /* an existing artifact's fingerprint already matches */
 
 /* The dump-window: set when the task goes out, cleared when the guest's answering
@@ -55,7 +56,7 @@ void sf_dump_request(uint32_t node_id)
         /* Armed but there is no region: the task word has nowhere to go and the
          * guest could never stage its answer's (VA,len) descriptor either. A config
          * contradiction, not a degraded run. */
-        error_report("sf-dump: SF_MAPS_DUMP is set but there is no sf-shm region");
+        error_report("sf-dump: dump.maps is set but there is no sf-shm region");
         exit(1);
     }
     if (g_window_open) {
@@ -85,7 +86,7 @@ void sf_dump_offer_hint(uint32_t node_id)
         return;   /* the hint is a hint: no perf, no dump, and the guest cannot tell */
     }
     if (g_cache_hit) {
-        return;   /* maps already valid for this SF_MAPS_FP — nothing to refresh;
+        return;   /* maps already valid for this dump.maps_fp — nothing to refresh;
                    * `D` remains available for an explicit re-dump. */
     }
     sf_dump_request(node_id);
@@ -280,22 +281,20 @@ static Notifier sf_dump_exit_notifier = { .notify = sf_dump_exit_check };
 
 void sf_dump_init(void)
 {
-    const char *armed = getenv("SF_MAPS_DUMP");
-    const char *out;
-    const char *fp;
+    const char *out = sf_config()->perf_out;
+    const char *fp = sf_config()->maps_fp;
     g_autofree char *have_fp = NULL;
     GError *gerr = NULL;
     bool maps_exists, fp_exists;
 
-    if (!armed || !armed[0]) {
+    if (!sf_config()->maps_dump) {
         return;   /* disarmed */
     }
     /* The artifact no longer takes its own path (plan 07-29-02 T5): it lands beside
-     * the perf sampler's output, so SF_PERF_OUT has to be there to land it beside. */
-    out = getenv("SF_PERF_OUT");
-    if (!out || !out[0]) {
-        error_report("sf-dump: SF_MAPS_DUMP is set but SF_PERF_OUT is missing — the "
-                     "maps artifact lands at \"$SF_PERF_OUT.maps\" (sf/perf/stacks.h), "
+     * the perf sampler's output, so perf.out has to be there to land it beside. */
+    if (!out[0]) {
+        error_report("sf-dump: dump.maps is set but perf.out is missing — the "
+                     "maps artifact lands at \"<perf.out>.maps\" (sf/perf/stacks.h), "
                      "which has nowhere to go without it");
         exit(1);
     }
@@ -303,9 +302,8 @@ void sf_dump_init(void)
      * is what makes reuse safe instead of a guess. This file treats it as an opaque
      * string — computing it (rootfs cpio hash + topology + binary set) is the
      * caller's job. */
-    fp = getenv("SF_MAPS_FP");
-    if (!fp || !fp[0]) {
-        error_report("sf-dump: SF_MAPS_DUMP is set but SF_MAPS_FP is missing — a dump "
+    if (!fp[0]) {
+        error_report("sf-dump: dump.maps is set but dump.maps_fp is missing — a dump "
                      "cache can neither be trusted nor safely refreshed without a "
                      "fingerprint (plan 07-29-02 T5「定案的形状」)");
         exit(1);
@@ -335,7 +333,7 @@ void sf_dump_init(void)
         }
         g_strstrip(have_fp);
         if (strcmp(have_fp, fp)) {
-            error_report("sf-dump: maps cache at %s does not match SF_MAPS_FP (stored "
+            error_report("sf-dump: maps cache at %s does not match dump.maps_fp (stored "
                          "\"%s\" vs current \"%s\") — the rootfs/topology/binaries "
                          "changed since it was taken; remove it and let this run "
                          "re-dump, don't silently reuse or resample",

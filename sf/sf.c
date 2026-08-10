@@ -29,7 +29,7 @@
 #include "sf/perf/stacks.h"
 #include "sf/selftest/selftest.h"
 
-/* ---- device-replay debug skip-knob parsing (HMP debug=/terminal SF_CP_SKIP) ---- */
+/* ---- device-replay debug skip-knob parsing (HMP debug= / snap.cp_skip_device) ---- */
 
 static bool sf_parse_index(const char *arg, const char *prefix, size_t *out)
 {
@@ -291,7 +291,7 @@ int sf_checkpoint_snapshot_persist(const char *dir, const char *common_ref)
  * already accepts any id; this wrapper just hands it through (the old form
  * hardcoded sf_active->id). sf_snap_restore applies device replay + RAM
  * rollback + CPU/TSC push + the explicit kvmclock/vapic tail (no vm_start
- * here). The SF_CP_SKIP env knob injects a device-replay skip to prove a gate
+ * here). snap.cp_skip_device injects a device-replay skip to prove a gate
  * has teeth. Returns true on success, false on bad id / restore error so the
  * caller can surface a 0xFFFFFFFF readback (plan 2026-07-08 T1 §2.1).
  */
@@ -299,7 +299,7 @@ bool sf_checkpoint_restore(uint32_t id)
 {
     Error *err = NULL;
     SfReplayDebug debug, *dbgp = NULL;
-    const char *skip = getenv("SF_CP_SKIP");
+    const char *skip = sf_config()->cp_skip_device;
 
     if (!sf_snap_have_snapshot()) {
         fprintf(stderr, "sf-cp: restore with no snapshot — ignored\n");
@@ -311,11 +311,11 @@ bool sf_checkpoint_restore(uint32_t id)
             return false;
         }
     }
-    if (skip && *skip && sf_active && sf_active->dev.have) {
+    if (skip[0] && sf_active && sf_active->dev.have) {
         if (sf_parse_restore_debug(NULL, skip, &sf_active->dev.tables, &debug)) {
             dbgp = &debug;
         } else {
-            fprintf(stderr, "sf-cp: bad SF_CP_SKIP='%s' — ignored\n", skip);
+            fprintf(stderr, "sf-cp: bad snap.cp_skip_device='%s' — ignored\n", skip);
         }
     }
     sf_snap_restore(id, dbgp, &err);

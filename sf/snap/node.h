@@ -229,7 +229,7 @@ int   sf_rootstore_seal(SfRamStore *s, Error **errp);
 uint8_t *sf_rootstore_page(const SfRamStore *s, SfPageKey key);
 void  sf_node_observe_id(uint32_t id);
 
-/* Composite-id worker slot. worker_id is injected by the host (env SF_WORKER_ID
+/* Composite-id worker slot. worker_id is injected by the host (vm.worker_id
  * at first node creation, or this override for HMP/tests); the worker never
  * self-selects. root always keeps the reserved id 0 regardless of the worker
  * slot. Switching the slot resets the per-worker local counter (worker 0
@@ -254,7 +254,7 @@ int   sf_snap_save_root(const char *persist_dir,
                         const char *common_ref, Error **errp);
 int   sf_snap_save_diff(const char *persist_dir,
                         const char *common_ref, Error **errp);
-/* @debug is an optional device-replay skip-knob (HMP debug=/terminal SF_CP_SKIP);
+/* @debug is an optional device-replay skip-knob (HMP debug= / snap.cp_skip_device);
  * NULL for a normal restore. */
 int   sf_snap_restore(uint32_t dst_id, const SfReplayDebug *debug, Error **errp);
 
@@ -274,9 +274,9 @@ SfSnapNode *sf_snap_ram_root(const char *root_dir, Error **errp);
                                * root_dir NULL = anonymous; else file-backed at
                                * <root_dir>/root.ram. Production passes
                                * sf_root_backing_dir(). */
-const char *sf_root_backing_dir(void);   /* SF_ROOT_BACKING policy; exits on a bad combo */
+const char *sf_root_backing_dir(void);   /* snap.root_backing policy; exits on a bad combo */
 
-/* Optional out-params for SF_TIME bucket split of build_diff (plan/memcmp/save/rebase).
+/* Optional out-params for the perf.restore_time bucket split of build_diff (plan/memcmp/save/rebase).
  * Pass NULL when not timing. See arch/perf-metrics.md §2. */
 typedef struct {
     uint64_t plan_ns;

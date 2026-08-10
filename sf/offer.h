@@ -41,7 +41,7 @@
  * parks (it drives the park itself via sf_gate_park_offer once the memfd is
  * built). Reads (VA,len) out of the sf-shm framework control segment
  * (sf_shm_ctl()); a missing region, a bogus len (0 or over the cap,
- * SF_OFFER_MAX_BYTES / SF_OFFER_MAX_DEFAULT), an unmapped/non-RAM page in the
+ * offer.max_bytes), an unmapped/non-RAM page in the
  * range, or a failed pwritev are all trust-boundary violations — fail-loud (exit(1)),
  * never a silent truncation or a soft protocol error the guest could mistake for
  * success. */

@@ -4,9 +4,9 @@
  * + page-index membership bitmap for O(1) dedup. src filled lazily on plan()
  * and cached across rounds.
  * Modes (see arch/dirty-tracking.md): WP_ALL = after_restore reset_ring+clear every
- * round; wp-all-every-n = keep writable; its mandatory SF_RESET_EVERY_N=N = reprotect+
- * clear every N in-place restores (n=1 ≡ WP_ALL; n=0/unset = pure blind);
- * +SF_WARMUP_RESET=K = one-shot full-reset after K in-place rounds
+ * round; wp-all-every-n = keep writable; its mandatory track.reset_every_n=N = reprotect+
+ * clear every N in-place restores (n=1 ≡ WP_ALL; n=0 = pure blind);
+ * +track.warmup_reset=K = one-shot full-reset after K in-place rounds
  * (shed cold-start first-window tax capitalised into blind union; orthogonal
  * to reset_every_n: warmup once, then periodic). Clean-room: no Nyx.
  */
@@ -14,6 +14,7 @@
 #include "qemu/bitmap.h"
 #include "system/kvm.h"
 #include "sf/track/tracker.h"
+#include "sf/control/config.h"   /* track.dirty_trace */
 
 struct FlatStore {
     const SfBlockReg *blocks;        /* borrowed; page-index space */
@@ -23,11 +24,11 @@ struct FlatStore {
     void             *user;
     SfTrackMode       mode;
     /* WP_ALL_EVERY_N only: 0 = pure blind (never reset in-place); N = reset_ring+clear
-     * every N in-place restores (n=1 ≡ WP_ALL). Read once from SF_RESET_EVERY_N. */
+     * every N in-place restores (n=1 ≡ WP_ALL). From track.reset_every_n. */
     size_t            reset_every_n;
     size_t            inplace_since_reset; /* in-place after_restore count since clear */
     /* BLIND only: one-shot reset_ring+clear after K in-place rounds
-     * (SF_WARMUP_RESET). 0/unset = off. Pending warmup suppresses reset_every_n
+     * (track.warmup_reset). 0 = off. Pending warmup suppresses reset_every_n
      * so both levers compose as "once @K, then every N". */
     size_t            warmup_reset_k;
     bool              warmup_reset_done;
@@ -44,7 +45,7 @@ struct FlatStore {
      * moved into the kernel-owned arena (sf/track/tracker.c + the kvm patch), so
      * flat_store no longer carries round_idx/sub/last_dirty/mark/remap. */
 
-    /* A3/A4 debug trace (SF_DIRTY_TRACE): per steady/in-place round member plus
+    /* A3/A4 debug trace (track.dirty_trace): per steady/in-place round member plus
      * running intersection/union. FULL only (blind's member accumulates, no
      * per-round isolation). Untouched + unallocated unless enabled -> hot path
      * zero intrusion. */
@@ -280,7 +281,8 @@ void sf_flat_free(FlatStore *f)
 }
 
 FlatStore *sf_flat_store_new(const SfBlockReg *blocks, size_t n_blocks,
-                             SfResolveFn resolve, void *user, SfTrackMode mode)
+                             SfResolveFn resolve, void *user, SfTrackMode mode,
+                             size_t reset_every_n, size_t warmup_reset)
 {
     size_t psize = qemu_real_host_page_size();
     FlatStore *f = g_new0(FlatStore, 1);
@@ -291,25 +293,10 @@ FlatStore *sf_flat_store_new(const SfBlockReg *blocks, size_t n_blocks,
     f->resolve = resolve;
     f->user = user;
     f->mode = mode;
-    /* SF_RESET_EVERY_N / SF_WARMUP_RESET only meaningful under WP_ALL_EVERY_N
-     * (WP_ALL already resets every 1). 0 / unset = off. */
+    /* Both are WP_ALL_EVERY_N policy only (WP_ALL already resets every round). */
     if (mode == SF_WP_ALL_EVERY_N) {
-        const char *ren = getenv("SF_RESET_EVERY_N");
-        if (ren && *ren) {
-            char *end = NULL;
-            unsigned long v = strtoul(ren, &end, 10);
-            if (end != ren && *end == '\0') {
-                f->reset_every_n = (size_t)v;
-            }
-        }
-        const char *wrk = getenv("SF_WARMUP_RESET");
-        if (wrk && *wrk) {
-            char *end = NULL;
-            unsigned long v = strtoul(wrk, &end, 10);
-            if (end != wrk && *end == '\0') {
-                f->warmup_reset_k = (size_t)v;
-            }
-        }
+        f->reset_every_n = reset_every_n;
+        f->warmup_reset_k = warmup_reset;
     }
 
     /* blk_pgbase has n_blocks+1 entries: [b] = first idx of block b, [n_blocks]
@@ -322,7 +309,7 @@ FlatStore *sf_flat_store_new(const SfBlockReg *blocks, size_t n_blocks,
     f->blk_pgbase[n_blocks] = base;
     f->member = bitmap_new(base ? base : 1);
 
-    f->dbg_on = getenv("SF_DIRTY_TRACE") != NULL;   /* A3: opt-in, FULL diagnostic */
+    f->dbg_on = sf_config()->dirty_trace;   /* A3: opt-in, FULL diagnostic */
     if (f->dbg_on) {
         f->dbg_common = bitmap_new(base ? base : 1);
         f->dbg_union = bitmap_new(base ? base : 1);

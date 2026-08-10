@@ -26,7 +26,7 @@
  * "misses" too (cheap, not DRAM) and made a shared-base restore look bandwidth-heavy
  * when it was actually L3-warm. The host group splits its DRAM further (see above).
  *
- * Whole thing is gated by the caller on SF_TIME. If perf_event_open is denied
+ * Whole thing is gated by the caller on perf.restore_time. If perf_event_open is denied
  * (perf_event_paranoid), open returns NULL and reads yield zeros — the sf-time
  * line still emits, just with zeroed hw fields.
  */

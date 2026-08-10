@@ -19,12 +19,12 @@
  * the sampler must not walk during the window (that guest work belongs to no
  * measured run); and the detour adds no snapshot node.
  *
- * ARMING is a boolean env knob, SF_MAPS_DUMP (unset/empty = disarmed, and then a
+ * ARMING is the boolean dump.maps (off = disarmed, and then a
  * guest hint is simply ignored — "没有 perf 的时候可以忽略 dump"; any other value
- * arms it, same convention as SF_SHM_SAVE). Maps are byte-for-byte stable across
+ * arms it, same convention as shm.save). Maps are byte-for-byte stable across
  * boots (plan 07-29-02 T5「定案的形状」), so the artifact lands beside the perf
- * sampler's output (SF_PERF_OUT's prefix, sf/perf/stacks.h) and is reused across
- * boots via a fingerprint (SF_MAPS_FP — rootfs cpio hash + topology + binary set,
+ * sampler's output (perf.out's prefix, sf/perf/stacks.h) and is reused across
+ * boots via a fingerprint (dump.maps_fp — rootfs cpio hash + topology + binary set,
  * computed by the caller; this file treats it as an opaque string): a cache hit
  * makes the guest's automatic hint (the SITE-CLEAN checkpoint site) a no-op — the
  * detour never runs; a mismatch is fail-loud, never a silent re-dump or silent
@@ -37,16 +37,16 @@
 #ifndef SF_DUMP_H
 #define SF_DUMP_H
 
-/* Read SF_MAPS_DUMP (the arming knob). Call once at machine_init_done, after
+/* Read dump.maps (the arming knob). Call once at machine_init_done, after
  * sf_stacks_init (a dump-window has to be able to reach the sampler) — sf/checkpoint.c. */
 void sf_dump_init(void);
 
-/* Is dumping configured (SF_MAPS_DUMP)? A guest hint on an unarmed run is a no-op,
+/* Is dumping configured (dump.maps)? A guest hint on an unarmed run is a no-op,
  * and a host `D` on an unarmed run is an error, not a silent success. */
 bool sf_dump_armed(void);
 
 /* The guest hinted "this boundary is a good place to dump" (SNAPSHOT's ebx). No-op
- * unless armed, and no-op if a cached maps artifact already matches SF_MAPS_FP (see
+ * unless armed, and no-op if a cached maps artifact already matches dump.maps_fp (see
  * the file header) — the automatic hint exists to take the one dump a fresh cache
  * needs, not to redo it every boot. @node_id is where the closing restore goes; the
  * caller must only call this where such a node exists — i.e. right after a snapshot.

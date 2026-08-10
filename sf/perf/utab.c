@@ -6,6 +6,7 @@
 #include "qemu/error-report.h"
 #include "system/kvm.h"
 #include "sf/perf/utab.h"
+#include "sf/control/config.h"   /* perf.user_ftabs / perf.out / perf.utab_selftest */
 
 /* SFWTAB2 header layout (tools/sf/analysis/gen_frame_table.py, sf-kvm.patch
  * SF_FT_HDR_BYTES): magic[8] + u32 n(entries) + u32 nblk(blocks) + u64 text_start +
@@ -157,7 +158,7 @@ static GPtrArray *parse_maps(char *text, const char *path)
     return comms;
 }
 
-/* ---- per-binary table assets: <SF_USER_FTABS><guest-path>.sfwtab + .meta ---- */
+/* ---- per-binary table assets: <perf.user_ftabs><guest-path>.sfwtab + .meta ---- */
 
 typedef struct {
     uint32_t   idx;               /* position in the table directory */
@@ -275,7 +276,7 @@ static gint route_cmp(gconstpointer pa, gconstpointer pb)
 
 /* Assemble the SFUTAB1 blob from the parsed comms + resolved table cache. Returns
  * a GByteArray the caller owns, or NULL if not one route resolved to a table
- * (nothing to upload — same "legal off" outcome as SF_USER_FTABS unset). */
+ * (nothing to upload — same "legal off" outcome as an empty perf.user_ftabs). */
 static GByteArray *build_utab(const char *dir, GPtrArray *comms)
 {
     GHashTable *table_cache = g_hash_table_new_full(g_str_hash, g_str_equal,
@@ -381,7 +382,7 @@ static GByteArray *build_utab(const char *dir, GPtrArray *comms)
 
 static void utab_selftest_dump(GByteArray *blob)
 {
-    printf("sf-utab: SF_UTAB_SELFTEST — %u byte blob, hexdump:\n", blob->len);
+    printf("sf-utab: perf.utab_selftest — %u byte blob, hexdump:\n", blob->len);
     for (guint i = 0; i < blob->len; i += 16) {
         printf("%08x:", i);
         for (guint j = i; j < i + 16 && j < blob->len; j++) {
@@ -394,8 +395,8 @@ static void utab_selftest_dump(GByteArray *blob)
 
 void sf_utab_init(void)
 {
-    const char *dir = getenv("SF_USER_FTABS");
-    const char *out = getenv("SF_PERF_OUT");
+    const char *dir = sf_config()->user_ftabs;
+    const char *out = sf_config()->perf_out;
     g_autofree char *maps_path = NULL;
     g_autofree char *maps_text = NULL;
     GPtrArray *comms;
@@ -404,12 +405,12 @@ void sf_utab_init(void)
     GError *err = NULL;
     int r;
 
-    if (!dir || !dir[0]) {
-        return;   /* legal: no per-binary tables this run, same as SF_FRAME_TABLE unset */
+    if (!dir[0]) {
+        return;   /* legal: no per-binary tables this run, same as perf.frame_table unset */
     }
-    if (!out || !out[0]) {
-        error_report("sf-utab: SF_USER_FTABS is set but SF_PERF_OUT is missing — "
-                     "the maps artifact this reads lives at \"$SF_PERF_OUT.maps\"");
+    if (!out[0]) {
+        error_report("sf-utab: perf.user_ftabs is set but perf.out is missing — "
+                     "the maps artifact this reads lives at \"<perf.out>.maps\"");
         exit(1);
     }
     maps_path = g_strdup_printf("%s.maps", out);
@@ -430,7 +431,7 @@ void sf_utab_init(void)
         return;
     }
 
-    if (getenv("SF_UTAB_SELFTEST")) {
+    if (sf_config()->utab_selftest) {
         utab_selftest_dump(blob);
         exit(0);
     }

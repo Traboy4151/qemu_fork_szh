@@ -12,6 +12,7 @@
 #include "hw/core/cpu.h"     /* first_cpu / current_cpu: KVM_SF_TRIGGERS is per-vCPU */
 #include "sf/kvm_tsc.h"      /* sf_kvm_triggers: the per-vCPU ioctl lives in target/i386 */
 #include "sf/perf/stacks.h"
+#include "sf/control/config.h"   /* the perf.* rows of the config table */
 #include "sf/perf/utab.h"
 
 #define SF_STACK_BATCH 4096    /* samples drained per ioctl (~2.4 MB at 600 B/record) */
@@ -62,7 +63,7 @@ static bool     g_trig_hz_dirty;
 
 
 /* The sf_trig verbs report through the monitor when a human typed them and to
- * stderr when SF_PERF_TRIG did at startup — a parse error that only a monitor
+ * stderr when perf.trig did at startup — a parse error that only a monitor
  * would have seen is a run that samples nothing and says nothing. */
 static G_GNUC_PRINTF(2, 3) void sf_trig_msg(Monitor *mon, const char *fmt, ...)
 {
@@ -134,7 +135,7 @@ void sf_stacks_triggers_apply(void)
         return;
     }
     /* Breakpoints need this vCPU parked (below). At machine_init_done there is
-     * no vCPU at all, so a boot-time breakpoint from SF_PERF_TRIG stays pending
+     * no vCPU at all, so a boot-time breakpoint from perf.trig stays pending
      * until the first CHECKPOINT — announced there, not silently. */
     if (!current_cpu) {
         return;
@@ -270,7 +271,7 @@ bool sf_stacks_trig_cmd(Monitor *mon, const char *args)
     if (g_fd < 0) {
         /* Triggers feed the session's ring; with no session there is nothing for
          * an event to land in. Say so rather than arm hardware for nobody. */
-        sf_trig_msg(mon, "sf_trig: no perf session is open (SF_PERF_OUT)\n");
+        sf_trig_msg(mon, "sf_trig: no perf session is open (perf.out)\n");
         return false;
     }
     if (!strcmp(g_ptr_array_index(w, 0), "add")) {
@@ -529,7 +530,7 @@ bool sf_stacks_flush(void)
 
         if (h.dropped) {
             error_report("sf-stacks: WARNING %" PRIu64 " samples dropped (ring too small "
-                         "or SF_PERF_FLUSH_MS too long)", (uint64_t)h.dropped);
+                         "or perf.flush_ms too long)", (uint64_t)h.dropped);
         }
         /* plan 2026-07-28-02: frame-table verdict. seam_bad is not a quality
          * metric to eyeball later — nonzero means the table and the running
@@ -631,17 +632,8 @@ static Notifier sf_stacks_exit_notifier = { .notify = sf_stacks_exit };
 
 void sf_stacks_init(void)
 {
-    /* plan 2026-08-09-01 S2c: SF_STACK_* became SF_PERF_*, and the rate stopped
-     * being a session setting — it is a trigger now (SF_PERF_TRIG=timer:<hz>).
-     * The old names are refused rather than ignored: a recipe still exporting
-     * SF_STACK_HZ would otherwise produce a run with no profile and no complaint,
-     * which is the exact failure this rig has been bitten by before. */
-    static const char *const retired[] = {
-        "SF_STACK_HZ", "SF_STACK_OUT", "SF_STACK_FRAMES",
-        "SF_STACK_RING", "SF_STACK_FLUSH_MS", "SF_STACK_IDENT",
-    };
-    const char *out = getenv("SF_PERF_OUT");
-    const char *trig_s = getenv("SF_PERF_TRIG");
+    const char *out = sf_config()->perf_out;
+    const char *trig_s = sf_config()->perf_trig;
     const char *ftab_path;
     const char *koff_path;
     struct kvm_sf_perf_arm arm = { 0 };
@@ -650,45 +642,32 @@ void sf_stacks_init(void)
     g_autofree char *path = NULL;
     int r;
 
-    for (size_t i = 0; i < ARRAY_SIZE(retired); i++) {
-        if (getenv(retired[i])) {
-            error_report("sf-stacks: %s is retired (plan 2026-08-09-01 S2c) — "
-                         "SF_STACK_* are now SF_PERF_*, and SF_STACK_HZ=<n> is now "
-                         "SF_PERF_TRIG=timer:<n>", retired[i]);
-            exit(1);
-        }
-    }
     /* The output file IS the session: no path, nothing to open, no ring. Triggers
-     * are a separate question (SF_PERF_TRIG, or `sf_trig add` later on). */
-    if (!out || !out[0]) {
+     * are a separate question (perf.trig, or `sf_trig add` later on). */
+    if (!out[0]) {
         return;
     }
 
     arm.on = 1;
-    arm.max_frames = (uint32_t)strtoul(getenv("SF_PERF_FRAMES") ?: "0", NULL, 10);
+    arm.max_frames = sf_config()->perf_frames;
     /* plan 2026-07-29-02 T5: process identity. Needs this guest kernel's struct
      * offsets ($(KDIR)/vmlinux.sfkoff, build.mk `koff`), so an unset
-     * SF_KERNEL_OFFSETS means identity off — same shape as SF_FRAME_TABLE: the
+     * perf.kernel_offsets means identity off — same shape as perf.frame_table: the
      * profile is still valid, user frames just carry no process. A path that IS
-     * set but unusable is a hard error. SF_PERF_IDENT picks the mode
+     * set but unusable is a hard error. perf.ident picks the mode
      * (exact|cached, default exact); costs are in plan 07-29-02 T5. */
-    koff_path = getenv("SF_KERNEL_OFFSETS");
-    if (koff_path && *koff_path) {
-        const char *mode = getenv("SF_PERF_IDENT") ?: "exact";
+    koff_path = sf_config()->kernel_offsets;
+    if (koff_path[0]) {
+        const char *mode = sf_config()->perf_ident == SF_IDENT_CACHED
+                           ? "cached" : "exact";
         g_autofree char *blob = NULL;
         GError *err = NULL;
         char *line;
 
-        if (!strcmp(mode, "exact")) {
-            arm.ident_mode = KVM_SF_IDENT_EXACT;
-        } else if (!strcmp(mode, "cached")) {
-            arm.ident_mode = KVM_SF_IDENT_CACHED;
-        } else {
-            error_report("sf-stacks: SF_PERF_IDENT=\"%s\" — want exact|cached", mode);
-            exit(1);
-        }
+        arm.ident_mode = sf_config()->perf_ident == SF_IDENT_CACHED
+                         ? KVM_SF_IDENT_CACHED : KVM_SF_IDENT_EXACT;
         if (!g_file_get_contents(koff_path, &blob, NULL, &err)) {
-            error_report("sf-stacks: SF_KERNEL_OFFSETS=%s: %s", koff_path, err->message);
+            error_report("sf-stacks: perf.kernel_offsets=%s: %s", koff_path, err->message);
             exit(1);
         }
         /* The generator stamps its format as the first line. Checking it is the
@@ -741,11 +720,8 @@ void sf_stacks_init(void)
         fprintf(stderr, "sf-stacks: process identity %s (offsets from %s)\n",
                 mode, koff_path);
     }
-    arm.ring_cap = (uint32_t)strtoul(getenv("SF_PERF_RING") ?: "0", NULL, 10);
-    g_period_ms = (int64_t)strtoll(getenv("SF_PERF_FLUSH_MS") ?: "100", NULL, 10);
-    if (g_period_ms <= 0) {
-        g_period_ms = 100;
-    }
+    arm.ring_cap = sf_config()->perf_ring;
+    g_period_ms = sf_config()->perf_flush_ms;
 
     path = g_strdup_printf("%s.%d.sfstk", out, getpid());
     g_fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
@@ -757,18 +733,18 @@ void sf_stacks_init(void)
     /* plan 2026-07-28-02: upload the frame table before arming (KVM refuses it
      * while armed — the sampler reads it lockless). Without a table the walk
      * still runs, just without putting back the frames a frame-pointer chain
-     * skips, so an unset SF_FRAME_TABLE is a legal configuration. A path that IS
+     * skips, so an unset perf.frame_table is a legal configuration. A path that IS
      * set but unusable is a hard error: silently profiling with no table is
      * exactly the "looks armed, isn't" failure mode this rig keeps hitting. */
-    ftab_path = getenv("SF_FRAME_TABLE");
-    if (ftab_path && *ftab_path) {
+    ftab_path = sf_config()->frame_table;
+    if (ftab_path[0]) {
         struct kvm_sf_frame_table ft = { 0 };
         GError *err = NULL;
         gsize blob_len = 0;
         char *blob = NULL;
 
         if (!g_file_get_contents(ftab_path, &blob, &blob_len, &err)) {
-            error_report("sf-stacks: SF_FRAME_TABLE=%s: %s", ftab_path, err->message);
+            error_report("sf-stacks: perf.frame_table=%s: %s", ftab_path, err->message);
             exit(1);
         }
         ft.blob = (uint64_t)(uintptr_t)blob;
@@ -788,7 +764,7 @@ void sf_stacks_init(void)
 
     /* plan 2026-07-29-02 T8.2: the user-space frame table union (SFUTAB1), one
      * upload covering every binary the maps artifact knows about. Same "unset is
-     * legal, set-but-broken is fatal" convention as SF_FRAME_TABLE above; see
+     * legal, set-but-broken is fatal" convention as perf.frame_table above; see
      * sf/perf/utab.h. Must land before KVM_SF_PERF_ARM for the same reason the
      * kernel table does — KVM only accepts a table upload while disarmed. */
     sf_utab_init();
@@ -862,7 +838,7 @@ void sf_stacks_init(void)
             hdr.rec_bytes, hdr.tsc_khz, path);
 
     /* Triggers come last: the session — ring, tables, time origin — has to exist
-     * before anything can fire into it. SF_PERF_TRIG is a `;`-separated list of
+     * before anything can fire into it. perf.trig is a `;`-separated list of
      * `sf_trig add` arguments, i.e. the scaffolding form of typing the verb, so
      * there is one syntax and one parser rather than a privileged env for the
      * timer and a monitor-only path for everything else. */
@@ -877,7 +853,7 @@ void sf_stacks_init(void)
             }
             cmd = g_strdup_printf("add %s", *p);
             if (!sf_stacks_trig_cmd(NULL, cmd)) {
-                error_report("sf-stacks: SF_PERF_TRIG: bad trigger \"%s\"", *p);
+                error_report("sf-stacks: perf.trig: bad trigger \"%s\"", *p);
                 exit(1);
             }
         }

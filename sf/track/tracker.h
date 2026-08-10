@@ -52,12 +52,12 @@ typedef struct {
  * subsumes the old GHashTable src memo + dirty bitmap + HOT set.
  *  - wp-all-every-n: after_restore keeps pages writable (no reset); plan grows
  *    to the active layer's footprint, drain goes ~empty in steady state.
- *    SF_RESET_EVERY_N=N (this mode only, mandatory): every N in-place restores,
+ *    track.reset_every_n=N (this mode only, mandatory): every N in-place restores,
  *    reset_ring+clear (n=1 ≡ FULL, n=0 = never = pure blind). Bounds long-run W
  *    drift (random spikes). Required rather than defaulted because pure blind
  *    drifts badly enough not to be a defensible default (human call 2026-07-23)
  *    — N=0 stays reachable, it just has to be asked for.
- *    SF_WARMUP_RESET=K (this mode only): one-shot reset_ring+clear after K
+ *    track.warmup_reset=K (this mode only): one-shot reset_ring+clear after K
  *    in-place rounds (shed cold-start first-window tax); then policy continues.
  *    Orthogonal to reset_every_n (warmup once @K, then every N). Steady from K+1.
  *  - FULL: after_restore resets + clears; next round ∝ this round's dirty.
@@ -67,12 +67,12 @@ typedef struct {
  * One axis of "how much write-protection"; exit tax decreases top→bottom:
  *   wp-all          reprotect all pages every round, fault-discover     (stock KVM)
  *   wp-all-every-n  reprotect all pages every N rounds, (re-)fault      (stock KVM)
- *                   N via SF_RESET_EVERY_N (mandatory; n=1 ≡ wp-all);
- *                   SF_WARMUP_RESET=K = one-shot full reprotect after K rounds.
+ *                   N via track.reset_every_n (mandatory; n=1 ≡ wp-all);
+ *                   track.warmup_reset=K = one-shot full reprotect after K rounds.
  *   npt-scan        no reprotect, full NPT D-bit scan, precise          (patched KVM)
  *   wp-cold         reprotect only cold pages (eviction), NPT arena scan (patched KVM)
  *
- * Selected by SF_DIRTY_TRACKING=<one of the four names above>, default wp-cold.
+ * Selected by track.mode=<one of the four names above>, default wp-cold.
  * wp-all is wp-all-every-n's n=1 case semantically; it stays a separate mode
  * because it rides the KVM dirty ring directly and is the smallest code path.
  */
@@ -83,7 +83,7 @@ typedef enum {
     SF_WP_COLD,
 } SfTrackMode;
 
-SfTrackMode sf_track_mode(void);   /* env-resolved, cached */
+SfTrackMode sf_track_mode(void);   /* the track.mode row of the config table */
 const char *sf_track_mode_name(SfTrackMode m);
 
 /*
@@ -109,8 +109,13 @@ static inline bool sf_track_dbit(SfTrackMode m)
  * its policy boundaries (the tracker never touches protection). */
 typedef struct FlatStore FlatStore;
 
+/* @reset_every_n / @warmup_reset are WP_ALL_EVERY_N policy (0 = off for both).
+ * Passed in rather than read from the config so the caller's policy is visible
+ * at the call site: production hands over track.reset_every_n /
+ * track.warmup_reset, the selftest hands over the case it is exercising. */
 FlatStore *sf_flat_store_new(const SfBlockReg *blocks, size_t n_blocks,
-                             SfResolveFn resolve, void *user, SfTrackMode mode);
+                             SfResolveFn resolve, void *user, SfTrackMode mode,
+                             size_t reset_every_n, size_t warmup_reset);
 /* A batch of freshly-dirtied live pages entered the restore set. */
 void sf_flat_note_batch(FlatStore *f, void *const *host, size_t n);
 /* The {dst,src}[] to roll back for @target (src resolved lazily, cached). */
@@ -139,7 +144,7 @@ void sf_track_end(void);
 
 void sf_track_drain(void);                        /* ring/scan → flat note_batch (wp-cold: arena doorbell) */
 const SfRestorePlan *sf_track_plan(void *target); /* live-dirty rollback plan */
-void sf_track_apply(const SfPlanPage *pages, size_t n);  /* memcpy; threads auto by affinity, SF_APPLY_THREADS=1|2 overrides */
+void sf_track_apply(const SfPlanPage *pages, size_t n);  /* memcpy; threads auto by affinity, track.apply_threads=1|2 overrides */
 uint64_t sf_track_last_apply_bg_cpu_ns(void); /* bg-thread CPU of last apply (0=single) */
 size_t sf_track_after_restore(void *target);      /* per-mode reset policy; #reprotect */
 void sf_track_after_drain(void);                  /* ring-full slot reclaim */

@@ -15,19 +15,11 @@
 #include "sf/control/gate.h"       /* sf_gate_park_offer */
 #include "sf/control/config.h"     /* sf_config()->offer_dir (self-execute sink) */
 
-/* 64 MiB — "guest 报个荒唐的 len 会打爆 host 内存" (arch/control-channel.md). Not a
- * hard ABI constant, just a sane default; SF_OFFER_MAX_BYTES overrides it (same
- * getenv-a-cap convention as SF_SHM_SCN_PAGES / SF_MAPS_DUMP). */
-#define SF_OFFER_MAX_DEFAULT (64u * 1024u * 1024u)
-
-static uint32_t sf_offer_max_bytes(void)
-{
-    const char *s = getenv("SF_OFFER_MAX_BYTES");
-    if (s && *s) {
-        return (uint32_t)strtoul(s, NULL, 10);
-    }
-    return SF_OFFER_MAX_DEFAULT;
-}
+/* The cap is offer.max_bytes (64 MiB by default — "guest 报个荒唐的 len 会打爆
+ * host 内存", arch/control-channel.md). It is a sane default, not a hard ABI
+ * constant. Config-table u32, so a non-numeric value dies at startup naming the
+ * key, instead of parsing to 0 and making every later OFFER fail while pointing
+ * at the guest's len. */
 
 /*
  * Copy [va, va+len) of the current vcpu's guest address space into @fd.
@@ -218,9 +210,9 @@ void sf_offer_read_desc(uint64_t *va, uint32_t *len)
      * into an oversized memfd/file (host OOM / disk bomb) or an empty transfer
      * that looks like success. Fail-loud, not a silent clamp — the ADR is
      * explicit that this is not in the simplification budget. */
-    cap = sf_offer_max_bytes();
+    cap = sf_config()->offer_max_bytes;
     if (*len == 0 || *len > cap) {
-        error_report("sf-offer: SF_CP_OFFER len=%u out of (0, %u] (SF_OFFER_MAX_BYTES)",
+        error_report("sf-offer: SF_CP_OFFER len=%u out of (0, %u] (offer.max_bytes)",
                      *len, cap);
         exit(1);
     }

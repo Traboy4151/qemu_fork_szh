@@ -8,6 +8,7 @@
 #include "sf/snap/tripwire.h"
 #include "sf/shm.h"
 #include "sf/snap/node.h"   /* sf_host_to_key_safe (snapshot-semantic membership) */
+#include "sf/control/config.h"   /* snap.tripwire (abort | count) */
 
 static bool          g_armed;
 static bool          g_inject_disable;
@@ -15,15 +16,11 @@ static bool          g_mode_override;   /* true once sf_tripwire_set_mode used *
 static bool          g_mode_abort;
 static unsigned long g_count;
 
-/* SF_TRIPWIRE=abort (default, debug) → abort on violation; =count → count + log.
- * sf_tripwire_set_mode overrides the env (selftest runs count). */
+/* snap.tripwire=abort (default) → abort on violation; =count → count + log.
+ * sf_tripwire_set_mode overrides the config (selftest runs count). */
 static bool sf_trip_abort_mode(void)
 {
-    if (g_mode_override) {
-        return g_mode_abort;
-    }
-    const char *s = getenv("SF_TRIPWIRE");
-    return !(s && !strcmp(s, "count"));
+    return g_mode_override ? g_mode_abort : sf_config()->tripwire_abort;
 }
 
 void sf_tripwire_arm(bool arm) { g_armed = arm; }

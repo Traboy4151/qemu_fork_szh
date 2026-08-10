@@ -3,13 +3,13 @@
  *
  * The KVM online walker needs one table per binary to put back frames a
  * frame-pointer chain skips in libc/ld.so (same problem the kernel side already
- * solves with SFWTAB2, see sf/perf/stacks.c's SF_FRAME_TABLE upload). This file
+ * solves with SFWTAB2, see sf/perf/stacks.c's perf.frame_table upload). This file
  * builds and uploads the union of those tables: one SFUTAB1 blob (comm directory
  * + routes + per-binary interval tables) constructed from
  *   - the maps artifact the perf sampler already produces
- *     ($SF_PERF_OUT.maps, "# sf-maps 2" — sf/dump.c), which says which address
+ *     (<perf.out>.maps, "# sf-maps 2" — sf/dump.c), which says which address
  *     ranges belong to which (comm, file); and
- *   - a directory of pre-built per-binary tables (SF_USER_FTABS, one
+ *   - a directory of pre-built per-binary tables (perf.user_ftabs, one
  *     <guest-path>.sfwtab + .meta pair per binary — "[未落地] per-binary 表
  *     资产化" in tools/sf/arch/stack-sampler.md, built by a separate T8.2 slice).
  *
@@ -17,11 +17,11 @@
  * 契约" — that document is the only spec; do not improvise fields here.
  *
  * Env:
- *   SF_USER_FTABS     directory holding the <guest-path>.sfwtab + .meta pairs.
- *                      Unset = off (legal — same convention as SF_FRAME_TABLE:
+ *   perf.user_ftabs    directory holding the <guest-path>.sfwtab + .meta pairs.
+ *                      Empty = off (legal — same convention as perf.frame_table:
  *                      the profile is still valid, user frames just stay
  *                      frame-pointer-only).
- *   SF_UTAB_SELFTEST   dev hook: build the blob, hexdump it to stdout, and
+ *   perf.utab_selftest dev hook: build the blob, hexdump it to stdout, and
  *                      exit(0) WITHOUT calling the ioctl. Lets the blob-building
  *                      logic be exercised against hand-built fixtures before the
  *                      KVM-side routing (T8.2's other slice) exists to accept it.

@@ -6,30 +6,31 @@
  * frame-pointer walk happens at the vCPU exit boundary, KVM_SF_PERF_ARM /
  * _HARVEST). This file is only the host-side sink: open the session from the
  * environment, drain the kernel ring on a timer, append fixed-size records to a
- * file that `sf-symbolize --stacks` reads. Off unless SF_PERF_OUT is set.
+ * file that `sf-symbolize --stacks` reads. Off unless perf.out is set.
  *
- * Env splits in two: what the SESSION is (below), and which TRIGGERS are
- * pre-registered (SF_PERF_TRIG — scaffolding for typing `sf_trig add`, not a
- * session setting; the set is editable at any checkpoint boundary afterwards).
+ * The config table's perf.* rows split in two: what the SESSION is (below), and
+ * which TRIGGERS are pre-registered (perf.trig — scaffolding for typing
+ * `sf_trig add`, not a session setting; the set is editable at any checkpoint
+ * boundary afterwards).
  *
- *   SF_PERF_OUT        output path PREFIX; the file is "<prefix>.<pid>.sfstk"
- *                      so parallel workers sharing one env never collide.
- *                      Unset = no session at all.
- *   SF_PERF_TRIG       `;`-separated `sf_trig add` arguments, e.g.
+ *   perf.out           output path PREFIX; the file is "<prefix>.<pid>.sfstk"
+ *                      so parallel workers sharing one prefix never collide.
+ *                      Empty = no session at all.
+ *   perf.trig          `;`-separated `sf_trig add` arguments, e.g.
  *                      "timer:4000" or "timer:4000;0xffffffff81000000 r14:8:8".
- *                      Unset = a session with no triggers (legal: add them over
+ *                      Empty = a session with no triggers (legal: add them over
  *                      HMP later). Timer triggers take effect immediately,
  *                      breakpoints at the first checkpoint (per-vCPU hardware).
- *   SF_PERF_FRAMES     frames per sample (default = the kernel's 64 cap)
- *   SF_PERF_RING       kernel ring size in samples (default 16384)
- *   SF_PERF_FLUSH_MS   drain period (default 100)
- *   SF_PERF_IDENT      process-identity mode, exact|cached (default exact);
- *                      needs SF_KERNEL_OFFSETS to do anything
- *   SF_FRAME_TABLE     path to the SFWTAB2 frame table built from THIS guest
+ *   perf.frames        frames per sample (0 = the kernel's 64 cap)
+ *   perf.ring          kernel ring size in samples (0 = 16384)
+ *   perf.flush_ms      drain period (default 100)
+ *   perf.ident         process-identity mode, exact|cached (default exact);
+ *                      needs perf.kernel_offsets to do anything
+ *   perf.frame_table   path to the SFWTAB2 frame table built from THIS guest
  *                      kernel's vmlinux (tools/sf/analysis/gen_frame_table.py).
  *                      Lets the online walk put back the caller that a frame-
  *                      pointer chain skips in frameless code and in prologue
- *                      windows. Unset = walk without it; set-but-unreadable, or
+ *                      windows. Empty = walk without it; set-but-unreadable, or
  *                      rejected by KVM = hard error, never a silent downgrade.
  *
  * File format (SFSTACK6): a 32-byte header, then a plain array of
@@ -119,11 +120,11 @@ typedef struct {
  * gives the change a definite, guest-visible-nowhere moment instead of
  * "somewhere in the middle of whatever was running". The timer trigger is
  * VM-scope and needs no parked vCPU, which is what lets sf_stacks_init register
- * one from SF_PERF_TRIG before any vCPU exists (boot would go unsampled
+ * one from perf.trig before any vCPU exists (boot would go unsampled
  * otherwise).
  *
  * Returns false if the verb was rejected — mon == NULL prints to stderr and is
- * how SF_PERF_TRIG reuses this parser at startup. */
+ * how perf.trig reuses this parser at startup. */
 bool sf_stacks_trig_cmd(Monitor *mon, const char *args);
 void sf_stacks_triggers_apply(void);
 
@@ -142,8 +143,8 @@ void sf_stacks_perf_mark(uint32_t tag);
  * No-op when identity resolution is off or running in exact mode. */
 void sf_stacks_ident_flush(void);
 
-/* Open a perf session if SF_PERF_OUT says where to write it, and pre-register
- * whatever SF_PERF_TRIG asks for; no-op otherwise. Call once at
+/* Open a perf session if perf.out says where to write it, and pre-register
+ * whatever perf.trig asks for; no-op otherwise. Call once at
  * machine_init_done, after kvm_state is up. */
 void sf_stacks_init(void);
 

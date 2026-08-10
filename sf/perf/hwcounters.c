@@ -1,6 +1,7 @@
 /* sf/perf/hwcounters.h — see header for the two-group / phase-split design. */
 #include "qemu/osdep.h"
 #include "sf/perf/hwcounters.h"
+#include "sf/control/config.h"   /* perf.guest_pmc / perf.stall_pmc */
 
 #include <linux/perf_event.h>
 #include <sys/syscall.h>
@@ -79,7 +80,7 @@ SfHwGroup *sf_hw_open(bool guest_only)
         { PERF_TYPE_HARDWARE, PERF_COUNT_HW_CPU_CYCLES },
         { PERF_TYPE_RAW,      SF_EV_DRAM_FILL },
     };
-    /* SF_GUEST_PMC=walk (diagnostic, plan 2026-07-16-01): swap the guest insns
+    /* perf.guest_pmc (diagnostic, plan 2026-07-16-01): swap the guest insns
      * slot for Zen3 ls_tablewalker.dside (0x346) = D-side page-table walks, so
      * g_insns reads "guest walks" (relabel offline; cycles/dram keep meaning).
      * Splits the guest DRAM-fill excess into walk vs data traffic. */
@@ -88,7 +89,7 @@ SfHwGroup *sf_hw_open(bool guest_only)
         { PERF_TYPE_HARDWARE, PERF_COUNT_HW_CPU_CYCLES },
         { PERF_TYPE_RAW,      SF_EV_DRAM_FILL },
     };
-    const bool walk = guest_only && getenv("SF_GUEST_PMC");
+    const bool walk = guest_only && sf_config()->guest_pmc;
     SfHwGroup *g = g_new(SfHwGroup, 1);
     int i, ok = 0;
 
@@ -115,13 +116,13 @@ SfHwGroup *sf_hw_open(bool guest_only)
 SfHwGroup *sf_hw_open_hier(void)
 {
     /* Default = miss hierarchy {mem_io_local, int_cache, ext_cache}. A3: with
-     * SF_STALL_PMC set, swap to Zen3 backend-stall on the restore memcpy window
+     * perf.stall_pmc set, swap to Zen3 backend-stall on the restore memcpy window
      * {host cycles 0x076, store_queue_rsrc_stall 0x4ae, load_queue_rsrc_stall
      * 0x2ae} — reuses the dram_fill/l3_fill/ccx_fill fields (relabel offline).
      * Per-window (t2..t3) isolation the system-wide perf proxy couldn't give. */
     static const uint64_t cfg_fill[SF_HW_N]  = { 0x844, 0x244, 0x444 };
     static const uint64_t cfg_stall[SF_HW_N] = { 0x076, 0x4ae, 0x2ae };
-    const uint64_t *cfg = getenv("SF_STALL_PMC") ? cfg_stall : cfg_fill;
+    const uint64_t *cfg = sf_config()->stall_pmc ? cfg_stall : cfg_fill;
     SfHwGroup *g = g_new(SfHwGroup, 1);
     int i, ok = 0;
     g->aperf_fd = g->mperf_fd = -1;   /* host group: no aperf/mperf */

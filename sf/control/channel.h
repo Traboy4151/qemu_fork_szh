@@ -85,7 +85,7 @@ typedef enum {
     SF_ERR_PROMOTE_FAILED,
     SF_ERR_BAD_COMMAND,
     SF_ERR_BAD_FRAME,
-    SF_ERR_DUMP_NOT_ARMED,   /* `D` without SF_MAPS_DUMP: nowhere to put the payload */
+    SF_ERR_DUMP_NOT_ARMED,   /* `D` without dump.maps: nowhere to put the payload */
 } SfCtlErr;
 
 /* Look for the control chardev (id "sfctl") and attach handlers. Called once at

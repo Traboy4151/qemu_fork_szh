@@ -20,6 +20,7 @@
 #include "system/address-spaces.h"
 #include "sf/track/tracker.h"
 #include "sf/shm.h"              /* SF_SHM_GPA + sf_shm_len: the arena ignore range */
+#include "sf/control/config.h"   /* the track.* / vm.mlock rows of the config table */
 
 static SfResolveFn       g_resolve;
 static void             *g_user;
@@ -49,7 +50,6 @@ static uint64_t                 *g_asrc;         /* arena src[] (golden ptrs; we
 static uint32_t                 *g_aout;         /* arena out_idx[] (dirty old candidates) */
 static size_t                    g_acap;         /* va/src/out capacity = total guest pages */
 static size_t                    g_round;
-static size_t                    g_aging;        /* SF_EVICT_AFTER (rounds); 0 = off */
 
 /* wp-cold plan builder (Stage A): the tracker owns the wp-cold restore plan,
  * built from the arena each drain and returned by sf_track_plan(). */
@@ -99,7 +99,7 @@ static void sf_track_arena_init(size_t total_pages)
      * candidates nor count a host-side zap of one of their leaves as spill.
      * Lockup root-fix, plan 2026-07-17-03; widened from one gfn to a range in
      * 07-29-01 T2 so the region can grow past a page. The GPA is a compile-time
-     * constant, the length is not (SF_SHM_SCN_PAGES / the base's manifest) — it
+     * constant, the length is not (shm.scn_pages / the base's manifest) — it
      * covers the region, not the larger constant memmap= window, whose unused
      * tail is ordinary tracked RAM. Region not established yet ⇒ len 0 = "none". */
     g_ahdr->ignore_base = SF_SHM_GPA >> 12;
@@ -108,17 +108,13 @@ static void sf_track_arena_init(size_t total_pages)
     g_asrc = (uint64_t *)((uint8_t *)g_arena + off_src);
     g_aout = (uint32_t *)((uint8_t *)g_arena + off_out);
 
-    /* Aging: evict a candidate clean for >64 rounds; SF_EVICT_AFTER=0 turns
-     * eviction off. The per-round eviction cap (old SF_EVICT_PER_ROUND) is
-     * retired — evict_limit=0 lets the kernel use its cap default. ponytail:
-     * SF_HARVEST_EVERY skip-rounds dropped in Stage A — the kernel sptep cache
-     * already makes the per-round candidate scan a deref, so skipping it to
-     * copy the union instead is a net loss; re-add a kernel skip-harvest flag
-     * if a future workload shows otherwise. */
-    {
-        const char *ea = getenv("SF_EVICT_AFTER");
-        g_aging = (ea && *ea) ? strtoul(ea, NULL, 10) : 64;
-    }
+    /* Aging (track.evict_after, published per round below): evict a candidate
+     * clean for that many rounds, 0 = never. The per-round eviction cap (old
+     * SF_EVICT_PER_ROUND) is retired — evict_limit=0 lets the kernel use its cap
+     * default. ponytail: SF_HARVEST_EVERY skip-rounds dropped in Stage A — the
+     * kernel sptep cache already makes the per-round candidate scan a deref, so
+     * skipping it to copy the union instead is a net loss; re-add a kernel
+     * skip-harvest flag if a future workload shows otherwise. */
     g_round = 0;
     g_wp_target = NULL;
 }
@@ -130,7 +126,7 @@ static void sf_track_arena_init(size_t total_pages)
  * the [new_start,new_count) segment. sf_wpcold_plan() then builds the restore
  * plan straight from the arena. Every failure here is fail-loud: an incomplete
  * dirty set rolled back = silent stale, worse than a crash. */
-/* SF_SPILL_TEETH=N (teeth only): right before the Nth doorbell, zap every
+/* track.spill_teeth=N (teeth only): right before the Nth doorbell, zap every
  * candidate's NPT leaf with an mprotect flip (RO -> RW back) — the mmu_notifier
  * invalidate fires and KVM drops the leaves, but the page CONTENT survives,
  * exactly like the real host-side zap sources (reclaim swap-out, file-page
@@ -142,39 +138,33 @@ static void sf_track_arena_init(size_t total_pages)
  * round bitmap, the harvest reports those (now leafless) candidates DIRTY, the
  * restore repairs them from cached src, and the run ends GREEN fp-consistent —
  * the gate asserts the tooth line + GREEN, not an abort.
- * SF_MLOCK=1 arm: first assert mlock's documented madvise-class protection on
+ * vm.mlock arm: first assert mlock's documented madvise-class protection on
  * ONE candidate page (MADV_DONTNEED must be rejected; probing all pages would
  * destroy content if the assertion ever failed silently). mprotect-class zaps
  * are NOT blocked by mlock, so the flip below exercises the record path in
  * that arm too. */
 static void sf_spill_teeth_maybe(void)
 {
-    static long teeth = -2;   /* -2 = unparsed, -1 = off */
-    if (teeth == -2) {
-        const char *e = getenv("SF_SPILL_TEETH");
-        teeth = (e && *e) ? (long)strtoul(e, NULL, 10) : -1;
-    }
-    if ((long)g_round == teeth && g_ahdr->n_cand) {
+    if ((long)g_round == sf_config()->spill_teeth && g_ahdr->n_cand) {
         size_t psize = qemu_real_host_page_size();
-        const char *ml = getenv("SF_MLOCK");
-        if (ml && *ml == '1') {
+        if (sf_config()->mlock) {
             if (madvise((void *)(uintptr_t)g_ava[0], psize, MADV_DONTNEED) < 0) {
-                fprintf(stderr, "sf-teeth: SPILL_TEETH madvise blocked by mlock "
+                fprintf(stderr, "sf-teeth: spill_teeth madvise blocked by mlock "
                         "— madvise-class zap impossible, proceeding to mprotect zap\n");
             } else {
-                fprintf(stderr, "sf-teeth: SPILL_TEETH mlock FAILED to block "
+                fprintf(stderr, "sf-teeth: spill_teeth mlock FAILED to block "
                         "madvise — protection broken\n");
                 abort();
             }
         }
-        fprintf(stderr, "sf-teeth: SPILL_TEETH round %zu — mprotect-zapping "
+        fprintf(stderr, "sf-teeth: spill_teeth round %zu — mprotect-zapping "
                 "%llu candidates (content-preserving leaf loss)\n",
                 g_round, (unsigned long long)g_ahdr->n_cand);
         for (uint64_t i = 0; i < g_ahdr->n_cand; i++) {
             void *p = (void *)(uintptr_t)g_ava[i];
             if (mprotect(p, psize, PROT_READ) ||
                 mprotect(p, psize, PROT_READ | PROT_WRITE)) {
-                fprintf(stderr, "sf-teeth: SPILL_TEETH mprotect failed: %s\n",
+                fprintf(stderr, "sf-teeth: spill_teeth mprotect failed: %s\n",
                         strerror(errno));
                 abort();   /* a tooth that cannot bite must not pass silently */
             }
@@ -186,14 +176,14 @@ static void sf_track_drain_hybrid(void)
 {
     g_round++;
     g_ahdr->round = g_round;
-    g_ahdr->aging = g_aging;
+    g_ahdr->aging = sf_config()->evict_after;
     g_ahdr->evict_limit = 0;   /* kernel default: cap (no per-round limit) */
     g_ahdr->flags = 0;
-    /* diagnostics: bit0 (SF_HARVEST_NOFLUSH=1) skip the post-clear TLB flush,
-     * INCORRECT for real runs; bit1 (SF_HARVEST_PREWARM=1) kernel read-sweeps
+    /* diagnostics: bit0 (track.harvest_noflush) skip the post-clear TLB flush,
+     * INCORRECT for real runs; bit1 (track.harvest_prewarm) kernel read-sweeps
      * every leaf SPTE (plan 2026-07-16-01 isolation). */
-    g_ahdr->pad = (getenv("SF_HARVEST_NOFLUSH") ? 1 : 0) |
-                  (getenv("SF_HARVEST_PREWARM") ? 2 : 0);
+    g_ahdr->pad = (sf_config()->harvest_noflush ? 1 : 0) |
+                  (sf_config()->harvest_prewarm ? 2 : 0);
 
     sf_spill_teeth_maybe();
 
@@ -223,7 +213,7 @@ static void sf_track_drain_hybrid(void)
      * management (reclaim/compaction/migration). spill stays visible in the
      * DBG line as the sptep-cache invalidation diagnostic. */
 
-    if (getenv("SF_HYBRID_DBG")) {
+    if (sf_config()->hybrid_dbg) {
         fprintf(stderr, "sf-hybrid: round=%zu n_cand=%llu out_n=%llu new_start=%llu "
                 "new_count=%llu tail=%llu spill=%llu host_marks=%llu flags=%u\n",
                 g_round,
@@ -346,33 +336,15 @@ const char *sf_track_mode_name(SfTrackMode m)
 
 SfTrackMode sf_track_mode(void)
 {
-    static int cached = -1;
-
-    if (cached >= 0) {
-        return cached;
-    }
-    const char *s = getenv("SF_DIRTY_TRACKING");
-    if (!s || !*s) {
-        cached = SF_WP_COLD;                 /* default; sf_track_validate() gates it */
-        return cached;
-    }
-    for (size_t i = 0; i < ARRAY_SIZE(sf_track_names); i++) {
-        if (!strcmp(s, sf_track_names[i].name)) {
-            cached = sf_track_names[i].mode;
-            return cached;
-        }
-    }
-    error_report("sf: SF_DIRTY_TRACKING=%s is not a mode. One of: "
-                 "wp-cold (default) | wp-all-every-n | npt-scan | wp-all", s);
-    exit(1);
+    return (SfTrackMode)sf_config()->track_mode;
 }
 
 void sf_track_validate(void)
 {
     SfTrackMode mode = sf_track_mode();
 
-    if (mode == SF_WP_ALL_EVERY_N && !getenv("SF_RESET_EVERY_N")) {
-        error_report("sf: SF_DIRTY_TRACKING=wp-all-every-n needs SF_RESET_EVERY_N=<N> "
+    if (mode == SF_WP_ALL_EVERY_N && sf_config()->reset_every_n < 0) {
+        error_report("sf: track.mode=wp-all-every-n needs track.reset_every_n=<N> "
                      "(reprotect every N in-place restores; N=0 = pure blind). "
                      "Pure blind's W drifts, so it has to be asked for, not defaulted.");
         exit(1);
@@ -383,9 +355,9 @@ void sf_track_validate(void)
         return;
     }
     if (!kvm_enabled()) {
-        error_report("sf: SF_DIRTY_TRACKING=%s is a KVM ioctl path; under TCG there "
+        error_report("sf: track.mode=%s is a KVM ioctl path; under TCG there "
                      "is no D-bit to harvest.", sf_track_mode_name(mode));
-        error_report("sf:   under TCG select SF_DIRTY_TRACKING=wp-all "
+        error_report("sf:   under TCG select track.mode=wp-all "
                      "(what the selftest's TCG pass does).");
         exit(1);
     }
@@ -403,11 +375,11 @@ void sf_track_validate(void)
         !(cap & KVM_SF_CAP_PRESENT) ? "the sf KVM patch is not loaded"
         : !(cap & KVM_SF_CAP_TDP_MMU) ? "the TDP MMU is off (boot with kvm.tdp_mmu=1)"
         : "no usable hardware A/D bits (AMD NPT only)";
-    error_report("sf: SF_DIRTY_TRACKING=%s needs the patched kernel, but %s "
+    error_report("sf: track.mode=%s needs the patched kernel, but %s "
                  "(KVM_CAP_SF_NPT_DBIT=0x%x).", sf_track_mode_name(mode), why, cap);
     error_report("sf:   fix it  -> vendor/linux/sf-kvm-npt-dbit/build-and-load.sh");
     error_report("sf:   or run stock KVM explicitly, e.g. "
-                 "SF_DIRTY_TRACKING=wp-all-every-n SF_RESET_EVERY_N=8");
+                 "-sf track.mode=wp-all-every-n -sf track.reset_every_n=8");
     exit(1);
 }
 
@@ -449,12 +421,12 @@ void sf_track_begin(const SfBlockReg *blocks, size_t n_blocks,
             }
             g_ahdr->n_cand = 0;
         } else {
-            /* SF_DBIT1_LOG=1 (diagnostic, plan 2026-07-16-01): enable memslot
+            /* track.dbit1_log (diagnostic, plan 2026-07-16-01): enable memslot
              * bitmap dirty logging under dbit=1 even though the full scan never
              * consumes it. Single-variable isolate: dbit1 vs dbit1+log pairs
              * "dirty logging active" against the same per-round D-clear+flush.
              * Correct (full scan still sees every D bit; bitmap just accrues). */
-            if (!g_armed && getenv("SF_DBIT1_LOG")) {
+            if (!g_armed && sf_config()->dbit1_log) {
                 memory_global_dirty_log_start(GLOBAL_DIRTY_MIGRATION, &error_abort);
             }
             g_armed = true;   /* dbit=1 full-scan needs no dirty log */
@@ -507,7 +479,7 @@ void sf_track_end(void)
     }
 }
 
-/* SF_TRIPWIRE_TEETH=N (teeth only): at the Nth drain, emulate a QEMU-side
+/* snap.tripwire_teeth=N (teeth only): at the Nth drain, emulate a QEMU-side
  * (userspace) write to snapshot RAM through the memory API — the path device
  * models / DMA would take (F13). It must land in invalidate_and_set_dirty and
  * trip the armed tripwire (default: abort). A silent pass = the userspace-write
@@ -515,18 +487,15 @@ void sf_track_end(void)
  * snapshot-semantic, never NO_RESTORE-excluded. */
 static void sf_tripwire_teeth_maybe(void)
 {
-    static long teeth = -2;   /* -2 = unparsed, -1 = off */
     static size_t drains;
-    if (teeth == -2) {
-        const char *e = getenv("SF_TRIPWIRE_TEETH");
-        teeth = (e && *e) ? (long)strtoul(e, NULL, 10) : -1;
-    }
+    int64_t teeth = sf_config()->tripwire_teeth;
+
     if (teeth < 0) {
         return;
     }
-    if ((long)++drains == teeth) {
+    if ((int64_t)++drains == teeth) {
         uint64_t junk = 0xabababababababab;
-        fprintf(stderr, "sf-teeth: TRIPWIRE_TEETH drain %zu — host-writing gpa 0x100000\n",
+        fprintf(stderr, "sf-teeth: tripwire_teeth drain %zu — host-writing gpa 0x100000\n",
                 drains);
         (void)address_space_write(&address_space_memory, 0x100000,
                                   MEMTXATTRS_UNSPECIFIED, &junk, sizeof(junk));
@@ -623,23 +592,18 @@ void sf_track_invalidate(void *target)
 /* ---- apply memcpy: threads auto by CPU affinity (≥2 CPUs → caller + one
  * persistent bg worker = measured ~×2 at wide affinity, archive 2026-06-21-08;
  * pinned to 1 CPU → single-thread, bg would only time-share the core — tag
- * sf-restore-perf). SF_APPLY_THREADS=1|2 overrides. Two-pass (resolve-all in
+ * sf-restore-perf). track.apply_threads=1|2 overrides. Two-pass (resolve-all in
  * plan, then memcpy-all).
  */
 #ifdef __x86_64__
 /* Non-temporal (streaming) stores for the destination pages, skipping the
  * write-allocate RFO read of every destination line. Default ON — production
- * is high-C where it nets races/s 1.30–1.50× (grid3); SF_APPLY_NT=0 opts out
+ * is high-C where it nets races/s 1.30–1.50× (grid3); track.apply_nt=0 opts out
  * for low-C diagnostic runs, where the guest-first-read tax makes it a small
  * net loss (plan 2026-07-14-02 / tag sf-restore-perf). */
 static bool sf_apply_nt(void)
 {
-    static int cached = -1;
-    if (cached < 0) {
-        const char *e = getenv("SF_APPLY_NT");
-        cached = !(e && *e == '0');
-    }
-    return cached;
+    return sf_config()->apply_nt;
 }
 
 static void sf_copy_nt(void *dst, const uint8_t *src, size_t bytes)
@@ -659,17 +623,12 @@ static void sf_copy_nt(void *dst, const uint8_t *src, size_t bytes)
 }
 #endif
 
-/* SF_APPLY_MERGE=1: sf_track_apply hands this function an address-sorted
+/* track.apply_merge: sf_track_apply hands this function an address-sorted
  * scratch copy of the plan; coalesce dst+src-contiguous neighbours into one
  * larger copy each (experiment knob, plan 07-14-02 follow-up; default off). */
 static bool sf_apply_merge(void)
 {
-    static int cached = -1;
-    if (cached < 0) {
-        const char *e = getenv("SF_APPLY_MERGE");
-        cached = (e && *e == '1');
-    }
-    return cached;
+    return sf_config()->apply_merge;
 }
 
 static void sf_copy_slice(const SfPlanPage *pages, size_t start, size_t end)
@@ -734,26 +693,16 @@ static void sf_copy_slice(const SfPlanPage *pages, size_t start, size_t end)
  * affinity: the bg half only helps if this process may run on ≥2 CPUs —
  * production workers are taskset-pinned to one logical CPU, where a second
  * apply thread just time-shares the core (measured zero wall gain, doubled
- * apply cpu; tag sf-restore-perf). SF_APPLY_THREADS=1|2 overrides. Read once. */
+ * apply cpu; tag sf-restore-perf). track.apply_threads=1|2 overrides. */
 static int sf_apply_nthreads(void)
 {
-    static int cached = -1;
-    if (cached < 0) {
-        const char *e = getenv("SF_APPLY_THREADS");
-        if (e && *e) {
-            char *end = NULL;
-            long v = strtol(e, &end, 10);
-            if (end != e && *end == '\0' && (v == 1 || v == 2)) {
-                cached = (int)v;
-            }
-        }
-        if (cached < 0) {
-            cpu_set_t set;
-            cached = (sched_getaffinity(0, sizeof(set), &set) == 0 &&
-                      CPU_COUNT(&set) >= 2) ? 2 : 1;
-        }
+    cpu_set_t set;
+
+    if (sf_config()->apply_threads) {          /* "auto"=0, "1"=1, "2"=2 */
+        return (int)sf_config()->apply_threads;
     }
-    return cached;
+    return (sched_getaffinity(0, sizeof(set), &set) == 0 &&
+            CPU_COUNT(&set) >= 2) ? 2 : 1;
 }
 
 typedef struct {
@@ -779,7 +728,7 @@ static uint64_t sf_thread_cpu_ns(void)
     return (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
 }
 
-/* SF_APPLY_SIBLING=1: pin the bg apply thread to the SMT sibling of the CPU the
+/* track.apply_sibling: pin the bg apply thread to the SMT sibling of the CPU the
  * worker is pinned to, so the two apply halves land on 2 hardware threads of the
  * same physical core instead of time-sharing one. Experiment knob (memcpy is
  * memory-bound → SMT siblings share L2/mem ports, so expect little at a full
@@ -817,7 +766,7 @@ static void sf_apply_pin_sibling(void)
 static void *sf_apply_worker_fn(void *opaque)
 {
     SfApplyWorker *w = opaque;
-    if (getenv("SF_APPLY_SIBLING")) {
+    if (sf_config()->apply_sibling) {
         sf_apply_pin_sibling();
     }
     qemu_mutex_lock(&w->mtx);
@@ -876,7 +825,7 @@ void sf_track_apply(const SfPlanPage *pages, size_t n)
         memcpy(scratch, pages, n * sizeof(*pages));
         qsort(scratch, n, sizeof(*scratch), sf_plan_cmp_dst);
         pages = scratch;
-        if (getenv("SF_DIRTY_TRACE")) {   /* achieved merge rate (diagnostic) */
+        if (sf_config()->apply_merge_trace) {   /* achieved merge rate (diagnostic) */
             size_t psize = qemu_real_host_page_size(), ext = 0;
             for (size_t i = 0; i < n; ) {
                 size_t j = i + 1;
@@ -893,7 +842,7 @@ void sf_track_apply(const SfPlanPage *pages, size_t n)
             fprintf(stderr, "sf-apply-merge: n=%zu extents=%zu\n", n, ext);
         }
     }
-    /* SF_APPLY_THREADS=1: no background thread; always single-thread memcpy. */
+    /* track.apply_threads=1: no background thread; always single-thread memcpy. */
     if (sf_apply_nthreads() == 1 || n < SF_APPLY_PARALLEL_MIN) {
         g_last_bg_cpu_ns = 0;   /* caller-thread CPU already covers the whole apply */
         sf_copy_slice(pages, 0, n);
