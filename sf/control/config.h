@@ -61,6 +61,7 @@ typedef struct {
     char          private_dir[1024];
     int64_t       resume_timeout_ms;   /* 0 = infinite */
     SfCtlGateMode gate_mode;
+    bool          pause_on_exit;       /* SF_CP_EXIT parks instead of ending the process */
     SfRestoreFailPolicy restore_fail_policy;
     bool          cold_start_on_boot;
     uint32_t      initial_node;

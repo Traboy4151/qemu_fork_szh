@@ -65,6 +65,14 @@ static bool sf_gate_connected;
  * assumptions silently broken (plan 2026-07-13-03 ①b). */
 static uint64_t sf_gate_guest_intent;
 
+/* The rc the guest passed to SF_CP_EXIT, kept from the moment we park as
+ * PARKED_EXIT until a `c` there executes the exit with it. Same thread, same
+ * discipline as sf_gate_guest_intent above: written in sf_gate_boundary_enter,
+ * read by the command loop on the same vcpu thread. It exists so the host's
+ * "agreed, exit" carries the GUEST's verdict — the whole point of the exit
+ * boundary (arch/control-channel.md「退出边界」). */
+static uint32_t sf_gate_exit_rc;
+
 /* ---- helpers (caller holds sf_gate_mtx) ---- */
 
 static void sf_gate_arm_locked(void)
@@ -288,6 +296,24 @@ bool sf_gate_boundary_enter(uint64_t val)
         return false;
     }
 
+    /* The exit boundary (arch/control-channel.md「退出边界」). Whether this run ENDS in
+     * the host's hands is its own knob, `ctl.pause_on_exit`, orthogonal to the gate:
+     * "who decides how this run finishes" and "who may drive control flow mid-run" are
+     * two axes, and folding them into one would leave neither sayable. DISABLE/STRICT
+     * park EXIT regardless (those two never let the guest drive control flow); the knob
+     * pulls ALLOW in as well, so all three modes then answer the same 'q' + the guest's
+     * rc and the host owns what comes next (snapshot/persist here, restore back, or a
+     * bare `c` = agreed, exit with that rc).
+     * STRICT does NOT judge this a crash: its 'x' is for a guest changing the state tree
+     * behind the host's back, and EXIT changes nothing. Judging it 'x' would only cost
+     * STRICT the ability to finish cleanly (T3b S5). */
+    if (val == SF_CP_EXIT &&
+        (mode != SF_CTL_GATE_ALLOW || sf_config()->pause_on_exit)) {
+        sf_gate_exit_rc = sf_cp_guest_arg();
+        sf_gate_park_boundary(SF_CS_PARKED_EXIT, SF_ST_EXIT, sf_gate_exit_rc);
+        return false;
+    }
+
     switch (mode) {
     case SF_CTL_GATE_ALLOW:
         /* Guest agency: snapshot/restore self-execute exactly like the standalone
@@ -295,7 +321,9 @@ bool sf_gate_boundary_enter(uint64_t val)
          * ALLOW guest with the chardev attached is indistinguishable from no host.
          * Only a STOP/yield parks, so the host still gets that boundary. The timer
          * was disarmed above; begin_resume re-arms it, so a host-set deadline still
-         * fires during the next spin. */
+         * fires during the next spin.
+         * EXIT reaches here only with ctl.pause_on_exit off (the block above took it
+         * otherwise): it self-executes into exit(rc) and never returns. */
         if (val == SF_CP_SNAPSHOT || val == SF_CP_RESTORE || val == SF_CP_EXIT) {
             if (sf_cp_execute_and_reply(val)) {   /* EXIT never returns */
                 sf_gate_resume_boundary();
@@ -310,24 +338,12 @@ bool sf_gate_boundary_enter(uint64_t val)
         break;
 
     case SF_CTL_GATE_DISABLE:
-        if (val == SF_CP_EXIT) {
-            /* 'q' + the guest's code: the host learns it wants out and whether
-             * this is a clean finish or a fail-stop, and owns what happens next. */
-            sf_gate_park_boundary(SF_CS_PARKED_EXIT, SF_ST_EXIT, sf_cp_guest_arg());
-        } else {
-            /* any other guest cmd yields -> 'c', host decides */
-            sf_gate_park_boundary(SF_CS_PARKED_CHECKPOINT, SF_ST_CHECKPOINT, 0);
-        }
+        /* any guest cmd yields -> 'c', host decides (EXIT was taken above) */
+        sf_gate_park_boundary(SF_CS_PARKED_CHECKPOINT, SF_ST_CHECKPOINT, 0);
         break;
 
     case SF_CTL_GATE_STRICT:
-        if (val == SF_CP_EXIT) {
-            /* Same 'q' as DISABLE, NOT a crash verdict: STRICT's 'x' is for a
-             * guest changing the state tree behind the host's back, and EXIT
-             * changes nothing. Judging it 'x' would only cost STRICT the ability
-             * to finish cleanly (T3b S5). */
-            sf_gate_park_boundary(SF_CS_PARKED_EXIT, SF_ST_EXIT, sf_cp_guest_arg());
-        } else if (val == SF_CP_SNAPSHOT || val == SF_CP_RESTORE) {
+        if (val == SF_CP_SNAPSHOT || val == SF_CP_RESTORE) {
             /* non-stop intent -> panic -> 'x' (snapshot now rejected) */
             sf_gate_park_boundary(SF_CS_PARKED_CRASH, SF_ST_CRASH, 0);
         } else {
@@ -406,16 +422,28 @@ static bool sf_gate_boundary_cmd(const SfCtlCmd *cmd)
 {
     switch (cmd->kind) {
     case SF_CTL_CONTINUE:
-        /* ①b guest-intent guard: a bare continue must not break a self-drive
-         * guest's setjmp assumptions. If the guest asked to RESTORE it expects a
-         * longjmp (its code after the call is unreachable); if it asked to
-         * SNAPSHOT it expects a real node id back. Reject the continue unless the
-         * host already honored the intent (a SNAPSHOT leaves PARKED_SNAPSHOT).
-         * If it asked to EXIT, the code after the call is unreachable too — the
-         * host may snapshot/persist here, but letting the guest run on is
-         * undefined behavior. A NOP/park boundary carries no such expectation → free. */
+        /* At an EXIT boundary a continue means "agreed, go ahead and exit" — it honors
+         * the intent instead of overruling it, so the old objection (the code after the
+         * call is unreachable, letting the guest run on is undefined) never applies: the
+         * guest is not resumed at all. No new verb: the gate already reads a command
+         * against the parked state. The rc is the GUEST's, kept from the park — which is
+         * exactly what HMP `sf_exit` cannot do (there the host invents the code), and why
+         * that one stays a separate host-abort channel: "finished" and "the host cut it
+         * short" must stay distinguishable. The BQL goes first for the same reason as the
+         * self-executed EXIT in sf/checkpoint.c: the exit hooks run on this vcpu thread
+         * with the main loop still live, and a main-loop callback (the stack sampler's
+         * drain timer, same fd) must not interleave with them.
+         *
+         * ①b guest-intent guard: a bare continue must not break a self-drive guest's
+         * setjmp assumptions. If the guest asked to RESTORE it expects a longjmp (its code
+         * after the call is unreachable); if it asked to SNAPSHOT it expects a real node id
+         * back. Reject the continue unless the host already honored the intent (a SNAPSHOT
+         * leaves PARKED_SNAPSHOT). A NOP/park boundary carries no such expectation → free. */
+        if (sf_gate_guest_intent == SF_CP_EXIT) {
+            bql_lock();
+            sf_exit_now((int)sf_gate_exit_rc);   /* never returns */
+        }
         if (sf_gate_guest_intent == SF_CP_RESTORE ||
-            sf_gate_guest_intent == SF_CP_EXIT ||
             (sf_gate_guest_intent == SF_CP_SNAPSHOT &&
              sf_gate_state != SF_CS_PARKED_SNAPSHOT)) {
             sf_control_reply(SF_ST_ERROR, SF_ERR_INVALID_STATE);
