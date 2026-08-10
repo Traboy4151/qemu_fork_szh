@@ -18,7 +18,7 @@
  * internal timeout timer can stop the guest mid-flight; the brain (state machine,
  * gate, timer, both dispatch contexts) is in sf/control/gate.c. This file is the
  * vcpu-thread entry: it hands the guest cmd value to sf_gate_boundary_enter and
- * runs the parked command loop via sf_gate_recv / sf_gate_boundary_cmd.
+ * parks in sf_gate_park_wait.
  *
  * Clean-room: no QEMU-Nyx code.
  */
@@ -66,8 +66,7 @@ static uint64_t sf_cp_read(void *opaque, hwaddr addr, unsigned size)
  * (lockless_io, slice 6a); under TCG the I/O path enters with the BQL held
  * (cputlb BQL_LOCK_GUARD), so drop it for the duration and restore it on exit —
  * the caller's invariant is preserved either way. The guest cmd value routes
- * through the gate; continue/restore/cold-start resume, snapshot replies and
- * loops.
+ * through the gate; continue/restore resume, snapshot replies and loops.
  */
 static void sf_control_boundary(uint64_t val)
 {
@@ -76,22 +75,13 @@ static void sf_control_boundary(uint64_t val)
     if (had_bql) {
         bql_unlock();
     }
-    if (sf_gate_boundary_enter(val)) {
-        /* Resume without parking: either ALLOW self-restore (run to next
-         * boundary), or the timeout timer already won the race (state is
-         * STOPPED_TIMEOUT; return so the in-flight vm_stop parks the vcpu and
-         * the timer's 't' stands). */
-        goto out;
+    if (!sf_gate_boundary_enter(val)) {
+        sf_gate_park_wait();
     }
-    for (;;) {
-        SfCtlCmd cmd;
-        sf_gate_recv(&cmd);             /* blocks; BQL not held */
-        if (sf_gate_boundary_cmd(&cmd)) {
-            break;                      /* c/r/C: resume to the next boundary */
-        }
-        /* else: stay parked, wait for the next command */
-    }
-out:
+    /* else resume without parking: either ALLOW self-restore (run to the next
+     * boundary), or the timeout timer already won the race (state is
+     * STOPPED_TIMEOUT; return so the in-flight vm_stop parks the vcpu and the
+     * timer's 't' stands). */
     if (had_bql) {
         bql_lock();   /* restore the caller's BQL state (TCG path) */
     }
@@ -312,7 +302,11 @@ static void sf_cp_machine_done(Notifier *n, void *unused)
      * predefined no_restore region host-side (register + memfd remap + stamp
      * HEADER) so it persists into the base snapshot and phase2/real_sleep read
      * it. Workers (cold_start_on_boot) get the region back from the store in
-     * sf_cold_rebuild_shm and the boot cold-start BH backfills its HEADER. */
+     * sf_cold_rebuild_shm and the boot cold-start BH backfills its HEADER.
+     * A HOST-DRIVEN cold-start (`C`) cannot be predicted here, so those workers
+     * do this setup and then have it replaced by the same sf_cold_rebuild_shm
+     * when the command lands — one wasted memfd, no observable difference (the
+     * live remap and its fd are swapped wholesale). */
     if (!sf_config()->cold_start_on_boot) {
         sf_shm_setup();
     }
@@ -321,7 +315,11 @@ static void sf_cp_machine_done(Notifier *n, void *unused)
      * one producing content for the next run (T3b S6). */
     sf_shm_save_on_exit();
 
-    /* Boot cold-start (§2.3): schedule it on a main-loop BH rather than inline.
+    /* Boot cold-start = cold-start FORM ONE, guest self-driven (arch/config-model.md
+     * 「cold-start:两种形态」): no host pipe to wait for, so it runs to completion and
+     * lets the guest go. Form two (a host that IS holding the pipe) sends `C` instead
+     * and is handled in sf/control/gate.c — it never comes through here.
+     * Schedule it on a main-loop BH rather than inline.
      * This notifier fires from qdev_machine_creation_done() BEFORE
      * register_global_state() (hw/core/machine.c) — inline cold-start would
      * re-preparse the .dev stream with the 'globalstate' VMSD not yet

@@ -15,6 +15,11 @@
  * kvm-all.c to re-route it). Both are driven by the same channel; the host sees a
  * single serialized stop reason and never the race (plan §4).
  *
+ * Host-driven cold-start (`C`) starts in the main-loop context (nobody is parked)
+ * and ENDS in the vcpu one: it hands the vcpu a work item that walks into the
+ * ordinary park, so the host's next command is answered by the same loop that
+ * answers a guest-yielded boundary.
+ *
  * The state machine (below) lives here and is guarded by gate.c's private
  * sf_gate_mtx. channel.c's read callback routes a
  * parsed command by state: STOPPED_TIMEOUT -> sf_gate_stopped_cmd here;
@@ -62,13 +67,15 @@ void sf_gate_init(void);
  * it. Called from every restore-failure site. */
 bool sf_restore_fail(uint32_t id, const char *reason);
 
-/* Block the vcpu boundary loop until a command is delivered by sf_gate_route.
- * Called from sf/checkpoint.c. */
-void sf_gate_recv(SfCtlCmd *out);
+/* THE park: block on the condvar, execute each host command as it arrives, and
+ * return when one of them resumes the guest (c/r/D). Runs on the vcpu thread
+ * WITHOUT the BQL. Two callers, and they must stay literally the same stop: the
+ * guest's own boundary (sf/checkpoint.c) and the cold-start park work (gate.c). */
+void sf_gate_park_wait(void);
 
 /* Route a parsed command line (channel.c read callback) by state: PARKED_* ->
  * condvar handoff to the vcpu; STOPPED_TIMEOUT -> main-loop dispatch; RUNNING ->
- * drop (protocol violation). */
+ * drop (protocol violation), except `C` which is only accepted there. */
 void sf_gate_route(const SfCtlCmd *cmd);
 
 /* The boundary's resume exit (one of the two framework funnels in gate.c; the park
@@ -91,11 +98,6 @@ void sf_gate_resume_boundary(void);
  * returns true so the vcpu returns and the in-flight vm_stop parks it. */
 bool sf_gate_boundary_enter(uint64_t guest_cmd);
 
-/* Per-command decision in the boundary loop (vcpu parked). Executes the command
- * (BQL save/restore/cold-start or config/reply) and returns true iff the guest
- * resumes (c/r/C: sf/checkpoint.c returns), false to stay parked. */
-bool sf_gate_boundary_cmd(const SfCtlCmd *cmd);
-
 /* Park after a guest OFFER (arch/control-channel.md「大块数据出境」, sf/offer.c).
  * Same parked-checkpoint state a NOP/host-driven boundary lands in — a bare
  * continue closes it, the host may also snapshot/restore/persist/promote from
@@ -107,10 +109,10 @@ void sf_gate_park_offer(uint32_t len, int fd);
 
 /* ---- main-loop stopped dispatch (called from channel.c read callback) ---- */
 
-/* Execute one command in the STOPPED_TIMEOUT state. Resume-class (c/r/C) does
- * vm_start (+ restore/cold-start under BQL first) + arm timer + return (reply is
- * deferred to the next stop). snapshot -> 'e invalid-state'; gate/timeout config
- * -> 'o'; bad -> 'e'. */
+/* Execute one command in the STOPPED_TIMEOUT state. Resume-class (c/r) does
+ * vm_start (+ restore under BQL first) + arm timer + return (reply is deferred to
+ * the next stop). snapshot/dump -> 'e invalid-state'; persist/promote run; bad ->
+ * 'e'. `C` never reaches here (RUNNING-only, see sf_gate_route). */
 void sf_gate_stopped_cmd(const SfCtlCmd *cmd);
 
 /* ---- timer + connection (main loop) ---- */

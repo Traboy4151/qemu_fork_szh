@@ -20,10 +20,18 @@
 
 /* Binary pipe (v2, §2.1): fixed 5-byte command frame [op:u8][arg:u32 LE]; the
  * op byte reuses the ASCII verb letter for debuggability. gate mode + resume
- * timeout are now startup config (sf/control/config.h), not pipe commands;
- * cold-start is a boot action (§2.3), not a pipe command. */
+ * timeout are startup config (sf/control/config.h), not pipe commands. */
 typedef enum {
     SF_CTL_CONTINUE = 'c',   /* resume to next boundary */
+    /* Host-driven cold-start (arch/config-model.md「cold-start:两种形态」): restore
+     * this process onto the configured tree [arg=node id, 0xFFFFFFFF=snap.initial_node]
+     * and park the vcpu on the boundary the snapshot was taken at — reply 'c', same
+     * as any other checkpoint boundary, so the host configures (shm writes, triggers)
+     * there and releases with `c`. Only valid while the guest is RUNNING (it has not
+     * reached a boundary yet), which is where every driver is right after launch.
+     * The other form — `snap.cold_start_on_boot`, no host pipe at all — is a boot
+     * action and never comes through here. */
+    SF_CTL_COLD_START = 'C',
     SF_CTL_SNAPSHOT = 's',   /* save here (RAM), stay parked; reply s <id> */
     SF_CTL_SNAPSHOT_PERSIST = 'S', /* save here straight to disk (durable, non-root);
                                     * skips promote's 2nd copy. stay parked; reply s <id> */

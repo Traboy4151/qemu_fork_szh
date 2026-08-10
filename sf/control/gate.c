@@ -21,9 +21,14 @@
 #include "qemu/timer.h"
 #include "qemu/error-report.h"   /* error_report */
 #include "system/runstate.h"
+#include "system/kvm.h"          /* kvm_enabled */
+#include "hw/core/cpu.h"         /* first_cpu / async_run_on_cpu */
 #include "qapi/error.h"
 #include "sf/sf.h"                /* sf_checkpoint_snapshot */
 #include "sf/checkpoint.h"        /* SF_CP_SNAPSHOT/RESTORE */
+#include "sf/kvm_tsc.h"           /* sf_kvm_get_rip: the cold-start park's tooth */
+#include "sf/shm.h"               /* sf_shm_stamp_header after a cold-start */
+#include "sf/snap/cold.h"         /* sf_cold_start: the `C` command */
 #include "sf/snap/node.h"         /* sf_snap_restore / sf_active / have_snapshot */
 #include "sf/snap/persist.h"      /* sf_snap_persist / sf_snap_promote */
 #include "sf/control/channel.h"   /* sf_control_reply */
@@ -54,9 +59,10 @@ static bool sf_gate_pending;
 static bool sf_gate_connected;
 
 /* The guest's sf_cp intent at the current boundary (SNAPSHOT/RESTORE/NOP-park).
- * Set on the vcpu thread in sf_gate_boundary_enter, read by the command loop on
- * the same thread. Guards a host-driven (DISABLE) self-drive guest from having
- * its setjmp assumptions silently broken (plan 2026-07-13-03 ①b). */
+ * Set on the vcpu thread in sf_gate_boundary_enter (and in the cold-start park,
+ * which no guest asked for → NOP), read by the command loop on the same thread.
+ * Guards a host-driven (DISABLE) self-drive guest from having its setjmp
+ * assumptions silently broken (plan 2026-07-13-03 ①b). */
 static uint64_t sf_gate_guest_intent;
 
 /* ---- helpers (caller holds sf_gate_mtx) ---- */
@@ -206,7 +212,8 @@ bool sf_restore_fail(uint32_t id, const char *reason)
 
 /* ---- vcpu-thread boundary primitives ---- */
 
-void sf_gate_recv(SfCtlCmd *out)
+/* Block until sf_gate_route hands this vcpu a command (park loop, BQL not held). */
+static void sf_gate_recv(SfCtlCmd *out)
 {
     qemu_mutex_lock(&sf_gate_mtx);
     while (!sf_gate_have_cmd) {
@@ -394,8 +401,8 @@ static void sf_gate_do_promote(const SfCtlCmd *cmd)
 }
 
 /* One command in the boundary loop (vcpu parked). Returns true if the guest
- * resumes (c/r), false to stay parked. */
-bool sf_gate_boundary_cmd(const SfCtlCmd *cmd)
+ * resumes (c/r/D), false to stay parked. */
+static bool sf_gate_boundary_cmd(const SfCtlCmd *cmd)
 {
     switch (cmd->kind) {
     case SF_CTL_CONTINUE:
@@ -539,6 +546,115 @@ bool sf_gate_boundary_cmd(const SfCtlCmd *cmd)
         sf_control_reply(SF_ST_ERROR, SF_ERR_BAD_COMMAND);
         return false;
     }
+}
+
+void sf_gate_park_wait(void)
+{
+    for (;;) {
+        SfCtlCmd cmd;
+
+        sf_gate_recv(&cmd);            /* blocks; BQL not held */
+        if (sf_gate_boundary_cmd(&cmd)) {
+            return;                    /* c/r/D: resume to the next boundary */
+        }
+        /* else: stay parked, wait for the next command */
+    }
+}
+
+/* ---- host-driven cold-start (`C`, main loop + a park work item) ---- */
+
+/* RIP the cold-start landed on, taken on the main loop with the VM still stopped.
+ * The park work re-reads it on the vcpu thread and fails loud on a mismatch: the
+ * whole point of the work-item park is that the guest executes NOTHING between
+ * the restore and the host's next command, and a silent violation here is a host
+ * writing shm the guest already read. */
+static uint64_t sf_gate_cold_rip;
+
+/*
+ * The park itself, run by the vcpu via async_run_on_cpu. qemu_process_cpu_events
+ * drains the work list before cpu_can_run, so this is the first thing the vcpu
+ * does after the restore — guest instruction count zero.
+ *
+ * Three threading facts it is built on:
+ *   - cpu_thread_is_idle() is false while the work list is non-empty, so the vcpu
+ *     wakes up for this even though the cold-start left the VM stopped;
+ *   - **vm_start belongs HERE, not on the main loop**: it fires the vm-change-state
+ *     handlers, and the postponed dirty-log start/stop (system/memory.c defers those
+ *     while the VM is stopped — our cold-start re-arms the tracker in exactly that
+ *     window) goes on to kvm_dirty_ring_flush → kvm_cpu_synchronize_kick_all →
+ *     **synchronous run_on_cpu**. From the main loop that waits on qemu_work_cond,
+ *     which is only broadcast after this work item finishes — i.e. never, because
+ *     this one parks. On the vcpu thread the same run_on_cpu runs inline
+ *     (do_run_on_cpu's qemu_cpu_is_self shortcut) and nothing waits. Measured, not
+ *     reasoned: it deadlocked exactly here on the first run.
+ *   - cpu work runs under the BQL, and the park below waits for a host command
+ *     that only the MAIN LOOP can deliver — so the BQL goes last, after vm_start.
+ *     (Same reason the checkpoint MMIO region is lockless_io: a control-channel
+ *     wait must not hold the BQL.) A synchronous run_on_cpu for the park itself
+ *     would deadlock for the mirror-image reason: the main loop would be waiting.
+ * What lands is the ORDINARY park (PARKED_CHECKPOINT + 'c'), so `s` is legal here
+ * and `c` resumes through the normal path — no cold-start special case downstream.
+ */
+static void sf_gate_cold_park(CPUState *cpu, run_on_cpu_data unused)
+{
+    if (kvm_enabled()) {
+        uint64_t rip = sf_kvm_get_rip(cpu);
+
+        if (rip != sf_gate_cold_rip) {
+            error_report("sf-cold: the guest ran before the park (rip 0x%" PRIx64
+                         " != landing 0x%" PRIx64 ")", rip, sf_gate_cold_rip);
+            exit(1);
+        }
+        fprintf(stderr, "sf-cold: parked at the restored boundary node=%u "
+                "rip=0x%" PRIx64 "\n", sf_active ? sf_active->id : 0, rip);
+    }
+    vm_start();   /* resumes THIS vcpu, which is about to park in the loop below */
+    bql_unlock();
+    sf_gate_guest_intent = SF_CP_NOP;   /* no guest asked for this stop: `c` is free */
+    sf_gate_park_boundary(SF_CS_PARKED_CHECKPOINT, SF_ST_CHECKPOINT, 0);
+    sf_gate_park_wait();
+    bql_lock();
+}
+
+/*
+ * `C` — cold-start this process onto the configured tree and park on the boundary
+ * the snapshot was taken at (arch/config-model.md「cold-start:两种形态」).
+ * Main-loop dispatch: the guest is RUNNING, so there is no parked vcpu to run it,
+ * and vm_stop can only be done here. The reply is the park's own 'c', emitted by
+ * the work item above once the vcpu picks it up.
+ */
+static void sf_gate_cold_start_cmd(const SfCtlCmd *cmd)
+{
+    const SfConfig *c = sf_config();
+    uint32_t id = cmd->has_id ? cmd->id : c->initial_node;
+    bool take_bql = !bql_locked();
+    Error *err = NULL;
+
+    qemu_mutex_lock(&sf_gate_mtx);
+    sf_gate_disarm_locked();   /* the deadline for the flight we are cutting short */
+    qemu_mutex_unlock(&sf_gate_mtx);
+
+    /* Same take-it-only-if-not-held pattern as sf_gate_stopped_resume: the chardev
+     * read callback may or may not hold the BQL depending on the dispatch path. */
+    if (take_bql) { bql_lock(); }
+    vm_stop(RUN_STATE_RESTORE_VM);
+    if (sf_cold_start(c->common_dir, c->private_dir, id, true, &err) < 0) {
+        /* A worker exists to run this tree; there is no degraded mode to fall back
+         * to. Answer first so the host reads a diagnosis instead of a closed pipe. */
+        error_report("sf-cold: cold-start(node=%u) failed: %s", id,
+                     error_get_pretty(err));
+        sf_control_reply(SF_ST_ERROR, SF_ERR_RESTORE_FAILED);
+        exit(1);
+    }
+    /* Backfill the sf-shm HEADER with THIS process's scale: sf_cold_rebuild_shm
+     * re-established the region with a HEADER stamped from the config as loaded. */
+    sf_shm_stamp_header();
+    /* Read the landing RIP while the VM is still stopped and the work list is
+     * still empty (this run_on_cpu is synchronous and must not queue behind the
+     * park). vm_start is the park work's job — see sf_gate_cold_park. */
+    sf_gate_cold_rip = kvm_enabled() ? sf_kvm_get_rip(first_cpu) : 0;
+    async_run_on_cpu(first_cpu, sf_gate_cold_park, RUN_ON_CPU_NULL);
+    if (take_bql) { bql_unlock(); }
 }
 
 /* ---- main-loop stopped dispatch (after timeout) ---- */
@@ -708,6 +824,23 @@ void sf_gate_init(void)
 void sf_gate_route(const SfCtlCmd *cmd)
 {
     SfCtlState st;
+
+    if (cmd->kind == SF_CTL_COLD_START) {
+        /* RUNNING only — which is where every cold-start driver is right after
+         * launch (the guest has not reached a boundary yet). At a park the vcpu
+         * owns the boundary and a main-loop restore under it would race the parked
+         * command loop; after a timeout stop the vcpu sits in stock QEMU's run
+         * loop, where it would never pick up the park work. */
+        qemu_mutex_lock(&sf_gate_mtx);
+        st = sf_gate_state;
+        qemu_mutex_unlock(&sf_gate_mtx);
+        if (st == SF_CS_RUNNING) {
+            sf_gate_cold_start_cmd(cmd);
+        } else {
+            sf_control_reply(SF_ST_ERROR, SF_ERR_INVALID_STATE);
+        }
+        return;
+    }
 
     qemu_mutex_lock(&sf_gate_mtx);
     st = sf_gate_state;
