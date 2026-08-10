@@ -5511,6 +5511,29 @@ SRST
     you don't want to exceed the command line character limit.
 ERST
 
+DEF("sf-conf", HAS_ARG, QEMU_OPTION_sf_conf,
+    "-sf-conf <file>\n"
+    "                read an sf config file (`key = value` per line, `#` comments);\n"
+    "                repeatable, later files win\n", QEMU_ARCH_ALL)
+SRST
+``-sf-conf file``
+    Read sf apparatus configuration from *file*: one ``key = value`` per line,
+    ``#`` starts a comment. Repeatable — the files are applied in the order
+    given, so a batch can share a base file and stack a per-arm file on top.
+    An unclaimed key is fatal. See ``tools/sf/arch/config-model.md``.
+ERST
+
+DEF("sf", HAS_ARG, QEMU_OPTION_sf,
+    "-sf <key>=<value>\n"
+    "                set one sf config key; repeatable, wins over -sf-conf\n",
+    QEMU_ARCH_ALL)
+SRST
+``-sf key=value``
+    Set one sf apparatus configuration key. Repeatable, and takes precedence
+    over every ``-sf-conf`` file. ``sf_config`` on the monitor prints the whole
+    table with the values in effect.
+ERST
+
 DEF("no-user-config", 0, QEMU_OPTION_nouserconfig,
     "-no-user-config\n"
     "                do not load default user-provided config files at startup\n",

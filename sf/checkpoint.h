@@ -37,7 +37,7 @@
  * - dump-window open (sf/dump.h): the detour's answer — sf_cp_write dispatches
  *   it BEFORE the gate (the framework answering itself, not guest intent); no
  *   reply, the closing restore is the answer;
- * - gate, SF_OFFER_DIR set + ALLOW: self-execute — lands as a file on the vcpu
+ * - gate, offer.dir set + ALLOW: self-execute — lands as a file on the vcpu
  *   thread, no reply frame, no park, the guest resumes;
  * - gate, otherwise: a boundary (①b's guest-intent guard applies) that never
  *   crashes STRICT (it does not touch the state tree) — parks with SF_ST_OFFER
@@ -59,7 +59,7 @@ uint32_t sf_cp_guest_arg(void);
  * node id for every cmd. It is baked into %rax before the snapshot capture, so
  * snapshot() returns the id uniformly whether the guest just snapshotted, was
  * restored, or cold-started — the guest can always-write its restore target with
- * no first-arrival detection. A failed restore is fatal (SF_RESTORE_FAIL_POLICY),
+ * no first-arrival detection. A failed restore is fatal (ctl.restore_fail_policy),
  * never a readback. */
 
 /* Execute a guest SNAPSHOT/RESTORE/NOP on the vcpu thread and push the reply the

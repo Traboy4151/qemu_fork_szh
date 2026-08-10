@@ -43,7 +43,7 @@ typedef enum {
     SF_CTL_BAD      = 0,     /* unknown op */
 } SfCtlCmdKind;
 
-/* Guest-agency gate at a checkpoint boundary. Startup config (SF_GATE); no longer
+/* Guest-agency gate at a checkpoint boundary. Startup config (ctl.gate); no longer
  * a pipe command. */
 typedef enum {
     SF_CTL_GATE_ALLOW,     /* default: guest may self snapshot/restore/stop */

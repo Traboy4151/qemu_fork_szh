@@ -125,7 +125,7 @@ static void sf_shm_save_exit(Notifier *n, void *unused)
     const char *dir = sf_config()->private_dir;
 
     if (!dir[0]) {
-        error_report("sf-shm: SF_SHM_SAVE is set but there is no SF_PRIVATE_DIR — "
+        error_report("sf-shm: SF_SHM_SAVE is set but there is no snap.private_dir — "
                      "the scenario segment was NOT saved");
         return;
     }

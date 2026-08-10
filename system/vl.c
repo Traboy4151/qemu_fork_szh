@@ -97,6 +97,7 @@
 #include "qapi/qobject-input-visitor.h"
 #include "qemu/option.h"
 #include "qemu/config-file.h"
+#include "sf/control/config.h"   /* -sf / -sf-conf: the sf config table (sf M3) */
 #include "qemu/main-loop.h"
 #ifdef CONFIG_VIRTFS
 #include "fsdev/qemu-fsdev.h"
@@ -3581,6 +3582,12 @@ void qemu_init(int argc, char **argv)
             case QEMU_OPTION_readconfig:
                 qemu_read_config_file(optarg, qemu_parse_config_group, &error_fatal);
                 break;
+            case QEMU_OPTION_sf_conf:
+                sf_config_add_file(optarg);
+                break;
+            case QEMU_OPTION_sf:
+                sf_config_add_arg(optarg);
+                break;
 #ifdef CONFIG_SPICE
             case QEMU_OPTION_spice:
                 opts = qemu_opts_parse_noisily(qemu_find_opts("spice"), optarg, false);
@@ -3724,6 +3731,10 @@ void qemu_init(int argc, char **argv)
      * Best done right after the loop.  Do not insert code here!
      */
     loc_set_none();
+
+    /* Fold -sf-conf files and -sf pairs into the sf config table before anything
+     * is built: an unclaimed key or a bad value dies here, not after a boot. */
+    sf_config_load();
 
     qemu_validate_options(machine_opts_dict);
     qemu_process_sugar_options();

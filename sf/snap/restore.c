@@ -400,9 +400,9 @@ const char *sf_root_backing_dir(void)
         exit(1);
     }
     if (!sf_config()->private_dir[0]) {
-        error_report("sf: SF_ROOT_BACKING=file (the default) needs SF_PRIVATE_DIR — "
+        error_report("sf: SF_ROOT_BACKING=file (the default) needs snap.private_dir — "
                      "the root RAM lands in <private_dir>/root.ram.");
-        error_report("sf:   set SF_PRIVATE_DIR, or ask for SF_ROOT_BACKING=anon "
+        error_report("sf:   set -sf snap.private_dir=<dir>, or ask for SF_ROOT_BACKING=anon "
                      "explicitly (debug only: persist then costs a full-RAM write).");
         exit(1);
     }

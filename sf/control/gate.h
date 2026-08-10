@@ -48,7 +48,7 @@ typedef enum {
  * sf_control_init once the chardev is attached. */
 void sf_gate_init(void);
 
-/* Handle a restore failure (bad id / engine error) per SF_RESTORE_FAIL_POLICY.
+/* Handle a restore failure (bad id / engine error) per ctl.restore_fail_policy.
  * A failed restore is never a guest-visible sentinel — the guest is powerless.
  *   panic  (default): error_report + abort — never returns.
  *   notify: reply SF_ST_ERROR to the host pipe, return false (caller stays

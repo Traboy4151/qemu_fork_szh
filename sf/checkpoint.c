@@ -150,7 +150,7 @@ bool sf_cp_execute_and_reply(uint32_t val)
         if (take_bql) { bql_unlock(); }
         if (!ok) {
             /* A failed restore is never papered over with a guest sentinel — the
-             * guest is powerless. Fail per SF_RESTORE_FAIL_POLICY (no RAX pushed);
+             * guest is powerless. Fail per ctl.restore_fail_policy (no RAX pushed);
              * return the policy's resume decision for the gate caller. */
             return sf_restore_fail(id, "bad id or restore engine error");
         }
@@ -250,8 +250,8 @@ static void sf_boot_cold_start_bh(void *opaque)
     bool was_running = runstate_is_running();
 
     if (c->common_dir[0] == '\0' && c->private_dir[0] == '\0') {
-        error_report("sf-config: cold_start_on_boot set but no "
-                     "SF_COMMON_DIR/SF_PRIVATE_DIR");
+        error_report("sf-config: snap.cold_start_on_boot set but no "
+                     "snap.common_dir/snap.private_dir");
         exit(1);
     }
     if (was_running) {
@@ -277,9 +277,9 @@ static void sf_boot_cold_start_bh(void *opaque)
 
 static void sf_cp_machine_done(Notifier *n, void *unused)
 {
-    /* Read startup config first: sf_control_init()->sf_gate_init() seeds gate
-     * mode + resume timeout from it, and the boot cold-start below reads it. */
-    sf_config_load();
+    /* The config table is already loaded (qemu_init, before the machine was
+     * built); sf_control_init()->sf_gate_init() and the boot cold-start below
+     * just read it. */
 
     /* Gate the dirty-tracking mode here — kvm_state is up, no guest instruction
      * has run yet, so an unsupported mode dies at startup instead of yielding

@@ -151,15 +151,8 @@ void hmp_sf_config(Monitor *mon, const QDict *qdict)
     const char *val = qdict_get_try_str(qdict, "val");
 
     if (!key) {
-        const SfConfig *c = sf_config();
-        static const char *gm[] = { "allow", "disable", "strict" };
-        monitor_printf(mon,
-            "sf config: common_dir=%s private_dir=%s resume_timeout_ms=%" PRId64
-            " gate=%s cold_start_on_boot=%d initial_node=%u\n",
-            c->common_dir[0] ? c->common_dir : "(none)",
-            c->private_dir[0] ? c->private_dir : "(none)",
-            c->resume_timeout_ms, gm[c->gate_mode],
-            c->cold_start_on_boot, c->initial_node);
+        g_autofree char *table = sf_config_dump();
+        monitor_printf(mon, "%s", table);
         return;
     }
     if (!val) {

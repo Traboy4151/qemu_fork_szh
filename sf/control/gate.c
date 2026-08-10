@@ -261,7 +261,7 @@ bool sf_gate_boundary_enter(uint64_t val)
         /* Guest-initiated bulk export (arch/control-channel.md「大块数据出境」):
          * the fifth guest intent. It does not touch the state tree, so it never
          * crashes STRICT. Two sinks (sf/offer.h):
-         * - SF_OFFER_DIR set + ALLOW: self-execute — the range lands as a file on
+         * - offer.dir set + ALLOW: self-execute — the range lands as a file on
          *   this vcpu thread, no reply frame, no park; resume exactly like ALLOW's
          *   SNAPSHOT/RESTORE self-execution (the「落盘落法」: a self-driven dump
          *   loop pays no per-round host round-trip).

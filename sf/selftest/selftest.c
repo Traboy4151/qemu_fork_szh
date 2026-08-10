@@ -42,7 +42,7 @@
 #include "sf/vmstate_replay/preparse.h"
 #include "sf/vmstate_replay/replay.h"
 #include "sf/snap/node.h"
-#include "sf/control/config.h"   /* sf_config_set: point private_dir at a temp dir */
+#include "sf/control/config.h"   /* sf_config_set: point snap.private_dir at a temp dir */
 #include "sf/shm.h"
 #include "sf/snap/tripwire.h"
 #include "sf/snap/persist.h"
@@ -1986,18 +1986,18 @@ static void sf_selftest_durable_snapshot(Monitor *mon, bool *all_ok)
     /* This one goes through the production path, which takes its root backing
      * dir from the live config (SF_ROOT_BACKING=file ⇒ <private_dir>/root.ram),
      * so point private_dir at the temp dir for the duration. */
-    if (sf_config_set("private_dir", dir, &err) < 0) {
+    if (sf_config_set("snap.private_dir", dir, &err) < 0) {
         report(mon, all_ok, "S durable-snapshot root-via-S", false,
                error_get_pretty(err));
         error_free(err); goto out;
     }
     if (sf_snap_save_root(dir, NULL, &err) < 0) {
-        sf_config_set("private_dir", "", NULL);
+        sf_config_set("snap.private_dir", "", NULL);
         report(mon, all_ok, "S durable-snapshot root-via-S", false,
                error_get_pretty(err));
         error_free(err); goto out;
     }
-    sf_config_set("private_dir", "", NULL);
+    sf_config_set("snap.private_dir", "", NULL);
     root = sf_active;
     if (!root || root->state != SF_SNAP_PERSISTED) {
         report(mon, all_ok, "S durable-snapshot root-via-S", false,
