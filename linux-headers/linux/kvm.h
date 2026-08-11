@@ -707,6 +707,10 @@ struct kvm_sf_stack_sample {
 	 * collector read. */
 	/* 保留 id:调用方打的标记(KVM_SF_PERF_MARK),不是任何触发器产的事件。 */
 #define KVM_SF_TRIG_MARK 255
+	/* 标记的 tag 一般由调用方定义(QEMU 的 SF_MARK_*,从 1 往上);**装置自己打的那些**
+	 * 从最大值往下分配,共用一个 __u32 也撞不上。GUEST_DR = sf 断点 armed 期间 guest 自己
+	 * 试图装硬件断点(它的 DR 写只落进影子 db[],断点不会响)。见内核侧 sf_guest_dr_grab()。 */
+#define KVM_SF_MARK_GUEST_DR 0xffffffffu
 	__u8  trig_id;	/* 0 = the hrtimer trigger (the frequency sampler that
 			 * KVM_SF_PERF_TIMER registers); otherwise the id
 			 * KVM_SF_TRIGGERS gave the breakpoint trigger that
