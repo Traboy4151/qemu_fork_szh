@@ -170,7 +170,8 @@ void hmp_sf_config(Monitor *mon, const QDict *qdict)
 
 /* Breakpoint triggers for the perf sampler (plan 2026-08-09-01). The verb and
  * its state live with the sampler (sf/perf/stacks.c); this is only the HMP seat.
- * `sf_trig [list] | add <addr> [<reg>:<off>:<width>]... | del <id>|all`. */
+ * `sf_trig [list] | add timer:<hz>|<addr> [<reg>:<off>:<width>]...
+ * | del|enable|disable <id>|all`. */
 void hmp_sf_trig(Monitor *mon, const QDict *qdict)
 {
     sf_stacks_trig_cmd(mon, qdict_get_try_str(qdict, "args"));

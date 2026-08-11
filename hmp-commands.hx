@@ -389,8 +389,8 @@ ERST
     {
         .name       = "sf_trig",
         .args_type  = "args:S?",
-        .params     = "[list | add <addr> [<reg>:<off>[.<off>...]:<width>]... | del <id>|all]",
-        .help       = "sf (tracer): list/add/remove perf breakpoint triggers; takes effect at the next checkpoint",
+        .params     = "[list | add timer:<hz>|<addr> [<reg>:<off>[.<off>...]:<width>]... | del|enable|disable <id>|all]",
+        .help       = "sf (tracer): register/remove perf triggers (added ones arrive enabled) and switch registered ones on/off; takes effect at the next checkpoint",
         .cmd        = hmp_sf_trig,
     },
 

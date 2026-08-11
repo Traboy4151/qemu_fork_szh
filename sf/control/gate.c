@@ -36,6 +36,7 @@
 #include "sf/control/gate.h"
 #include "sf/dump.h"              /* sf_dump_armed / sf_dump_request: verb `D` */
 #include "sf/offer.h"              /* sf_offer_boundary: SF_CP_OFFER (the 5th intent) */
+#include "sf/perf/stacks.h"        /* trigger enable mask: the verb `m` */
 
 /* ---- sync + state (all under sf_gate_mtx) ---- */
 static QemuMutex sf_gate_mtx;
@@ -574,6 +575,30 @@ static bool sf_gate_boundary_cmd(const SfCtlCmd *cmd)
         sf_gate_do_promote(cmd);
         return false;
 
+    case SF_CTL_TRIG_MASK: {
+        /* Switch pre-registered perf triggers on/off. This runs on the parked
+         * vCPU's own thread with the vCPU out of KVM_RUN, which is exactly what
+         * the per-vCPU debug-register ioctl needs — so the apply happens HERE,
+         * and the mask is in hardware by the time the host reads the reply. (An
+         * HMP edit has no such vCPU under it and has to wait for the next
+         * boundary; it says so rather than pretending.) */
+        uint32_t effective = 0;
+
+        switch (sf_stacks_trig_set_mask(cmd->id, &effective)) {
+        case SF_TRIG_MASK_NO_SESSION:
+            sf_control_reply(SF_ST_ERROR, SF_ERR_INVALID_STATE);
+            return false;
+        case SF_TRIG_MASK_TOO_MANY:
+            sf_control_reply(SF_ST_ERROR, SF_ERR_TRIG_TOO_MANY);
+            return false;
+        case SF_TRIG_MASK_OK:
+            break;
+        }
+        sf_stacks_triggers_apply();
+        sf_control_reply(SF_ST_OK, effective);
+        return false;
+    }
+
     case SF_CTL_BAD:
     default:
         sf_control_reply(SF_ST_ERROR, SF_ERR_BAD_COMMAND);
@@ -744,6 +769,15 @@ void sf_gate_stopped_cmd(const SfCtlCmd *cmd)
     case SF_CTL_SNAPSHOT:
     case SF_CTL_SNAPSHOT_PERSIST:
         /* timeout stop is not a persistable boundary (plan §4) */
+        sf_control_reply(SF_ST_ERROR, SF_ERR_INVALID_STATE);
+        break;
+
+    case SF_CTL_TRIG_MASK:
+        /* No parked vCPU here: the vCPU sits in stock QEMU's run loop, and the
+         * debug-register ioctl this ends in must run on that vCPU's own thread
+         * out of KVM_RUN. Taking the mask and applying it later would answer 'o'
+         * for something that only lands at some unspecified later boundary —
+         * the failure this whole command exists to remove. */
         sf_control_reply(SF_ST_ERROR, SF_ERR_INVALID_STATE);
         break;
 

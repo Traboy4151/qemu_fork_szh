@@ -48,6 +48,15 @@ typedef enum {
      * it back here, it runs on to the next boundary), so like `r` the reply is the
      * NEXT boundary's 'c', not an immediate ack. */
     SF_CTL_DUMP     = 'D',
+    /* Perf trigger switching (sf/perf/stacks.h): arg = the ENABLE MASK, bit i =
+     * registered slot i. The triggers themselves are pre-registered (perf.trig,
+     * or HMP `sf_trig add`) because a definition is heavy and rare; what crosses
+     * the pipe is the cheap frequent half. Handled on the parked vCPU and pushed
+     * to the hardware THERE — that is the one context a per-vCPU debug-register
+     * ioctl can run in, so unlike an HMP edit this one is in effect by the time
+     * the reply comes back. Stays parked; reply 'o' with the mask that actually
+     * took effect (bits with no registered trigger are dropped). */
+    SF_CTL_TRIG_MASK = 'm',
     SF_CTL_BAD      = 0,     /* unknown op */
 } SfCtlCmdKind;
 
@@ -94,6 +103,10 @@ typedef enum {
     SF_ERR_BAD_COMMAND,
     SF_ERR_BAD_FRAME,
     SF_ERR_DUMP_NOT_ARMED,   /* `D` without dump.maps: nowhere to put the payload */
+    /* `m` asked for more enabled breakpoint triggers than there are debug
+     * registers (KVM_SF_TRIG_MAX). Refused whole — arming an arbitrary four of
+     * them would be a profile of something nobody asked for. */
+    SF_ERR_TRIG_TOO_MANY,
 } SfCtlErr;
 
 /* Look for the control chardev (id "sfctl") and attach handlers. Called once at

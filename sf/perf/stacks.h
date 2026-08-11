@@ -19,8 +19,10 @@
  *   perf.trig          `;`-separated `sf_trig add` arguments, e.g.
  *                      "timer:4000" or "timer:4000;0xffffffff81000000 r14:8:8".
  *                      Empty = a session with no triggers (legal: add them over
- *                      HMP later). Timer triggers take effect immediately,
- *                      breakpoints at the first checkpoint (per-vCPU hardware).
+ *                      HMP later). Everything registered here arrives ENABLED —
+ *                      a recipe that sets perf.trig means "sample this run".
+ *                      Timer triggers take effect immediately, breakpoints at
+ *                      the first checkpoint (per-vCPU hardware).
  *   perf.frames        frames per sample (0 = the kernel's 64 cap)
  *   perf.ring          kernel ring size in samples (0 = 16384)
  *   perf.flush_ms      drain period (default 100)
@@ -109,24 +111,55 @@ typedef struct {
  * sampler — re-arming resets the session's time origin (seq / cyc_guest /
  * arm_tsc_wall) and would put a second origin inside one file.
  *
- * sf_stacks_trig_cmd runs the `sf_trig` verb (list / add / del); a collect
- * item is `<reg>:<off>[.<off>...]:<width>`, the offsets being a dereference
- * chain (all but the last are 8-byte pointer hops). The frequency sampler is in
- * the same set under id 0 (`add timer:<hz>` / `del 0`), so starting and stopping
- * it is the same verb as any other trigger. It only edits the desired set;
- * sf_stacks_triggers_apply pushes it to KVM, and the CHECKPOINT boundary
- * (sf/checkpoint.c) is where breakpoints land — that is where the vCPU is parked
- * on its own thread, which is what a per-vCPU debug-register ioctl needs, and it
- * gives the change a definite, guest-visible-nowhere moment instead of
- * "somewhere in the middle of whatever was running". The timer trigger is
- * VM-scope and needs no parked vCPU, which is what lets sf_stacks_init register
- * one from perf.trig before any vCPU exists (boot would go unsampled
- * otherwise).
+ * DEFINITION and SWITCHING are separate (S2d, human 2026-08-11), because they
+ * have opposite costs: defining a trigger carries an address and a collector
+ * description and happens rarely, switching one on or off is a bit and happens
+ * on the hot path. So a trigger is REGISTERED into a numbered slot and the
+ * enable MASK (bit i = slot i) says which registered triggers are live. Slots
+ * are stable: `del` frees its own slot and moves no other, so a mask stays
+ * meaningful across an unrelated removal.
+ *
+ * sf_stacks_trig_cmd runs the `sf_trig` verb (list / add / del / enable /
+ * disable, all addressing triggers by id); a collect item is
+ * `<reg>:<off>[.<off>...]:<width>`, the offsets being a dereference chain (all
+ * but the last are 8-byte pointer hops). The frequency sampler is an ordinary
+ * registered trigger with an ordinary mask bit; its id is 0 because that is the
+ * id KVM stamps into every hrtimer sample, which is also why only one may be
+ * registered at a time.
+ *
+ * The verb only edits the registry and the mask. sf_stacks_triggers_apply pushes
+ * whatever changed to KVM: the timer through KVM_SF_PERF_TIMER (VM scope, needs
+ * no vCPU, which is what lets sf_stacks_init arm a boot-time `timer:` from
+ * perf.trig before any vCPU exists — boot would go unsampled otherwise) and the
+ * breakpoints through the per-vCPU KVM_SF_TRIGGERS, which needs this vCPU parked
+ * on its own thread. That channel split is a hardware fact and lives entirely
+ * inside the apply; the verb and the pipe command treat both kinds alike.
+ *
+ * Apply runs at the CHECKPOINT boundary (sf/checkpoint.c) — a definite,
+ * guest-visible-nowhere moment instead of "somewhere in the middle of whatever
+ * was running" — and again in the gate's own command loop right after
+ * SF_CTL_TRIG_MASK, which is already standing on such a boundary.
  *
  * Returns false if the verb was rejected — mon == NULL prints to stderr and is
  * how perf.trig reuses this parser at startup. */
 bool sf_stacks_trig_cmd(Monitor *mon, const char *args);
 void sf_stacks_triggers_apply(void);
+
+/* Set the enable mask: bit i enables registered slot i (`sf_trig list` prints
+ * the slot numbers). This is the control pipe's SF_CTL_TRIG_MASK — the cheap,
+ * frequent half of trigger control, with the expensive half (what the triggers
+ * ARE) pre-registered from perf.trig or HMP.
+ *
+ * Bits with no registered trigger are dropped, so 0xffffffff means "everything I
+ * registered"; @effective gets what actually took effect and is what the host is
+ * answered with, so "the bit I set was not a trigger" is visible instead of
+ * being assumed. The caller applies afterwards — this only edits the mask. */
+typedef enum {
+    SF_TRIG_MASK_OK,
+    SF_TRIG_MASK_NO_SESSION,   /* no perf.out session: nothing to enable into */
+    SF_TRIG_MASK_TOO_MANY,     /* > KVM_SF_TRIG_MAX breakpoints; mask unchanged */
+} SfTrigMaskRc;
+SfTrigMaskRc sf_stacks_trig_set_mask(uint32_t mask, uint32_t *effective);
 
 /* 往事件流里打一条标记(记录 trig_id = KVM_SF_TRIG_MARK、collect[0] = tag)。装置只记 tag,
  * 不解释它 —— 谁在什么边界上打、把两条标记之间读成什么,都是调用方与读侧的事。走同一个

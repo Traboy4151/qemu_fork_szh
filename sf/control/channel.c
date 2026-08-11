@@ -57,6 +57,13 @@ static void sf_ctl_decode(const uint8_t *frame, SfCtlCmd *c)
 
     memset(c, 0, sizeof(*c));
     switch (frame[0]) {
+    case SF_CTL_TRIG_MASK:
+        /* arg is a MASK, not a node id: 0xffffffff is the legitimate "everything
+         * registered", so it must not be swallowed by the no-id sentinel. */
+        c->kind = SF_CTL_TRIG_MASK;
+        c->has_id = true;
+        c->id = arg;
+        break;
     case SF_CTL_CONTINUE:
     case SF_CTL_COLD_START:
     case SF_CTL_SNAPSHOT:

@@ -43,23 +43,49 @@ static uint64_t   g_ident_misattrib;
 static uint64_t   g_ident_no_anchor;
 static uint32_t   g_ident_mode;   /* KVM_SF_IDENT_* as armed */
 
-/* plan 2026-08-09-01: the breakpoint trigger set. `g_trig` is what the operator
- * has ASKED for; KVM only learns about it at a CHECKPOINT boundary, so a change
- * made over HMP mid-run lands at a definite point instead of somewhere inside
- * whatever the guest was doing. g_trig_dr7 is KVM's answer from the last push —
- * 0 means nothing of ours is armed in hardware. */
-static struct kvm_sf_triggers g_trig;
-static bool     g_trig_dirty;
+/* plan 2026-08-09-01 S2d: the trigger REGISTRY. Defining a trigger is rare and
+ * heavy (an address plus a collector description); switching one on and off is
+ * frequent and cheap. So the two are separate state: `g_slot[]` is what has been
+ * REGISTERED (`sf_trig add`, perf.trig) and `g_trig_mask` is which of those are
+ * ENABLED — bit i is slot i, and the control pipe's SF_CTL_TRIG_MASK carries
+ * exactly that u32.
+ *
+ * Slots never move: `del` frees its slot and leaves every other slot where it
+ * is, and the next `add` takes the lowest free one. Otherwise a mask the host
+ * computed from a `sf_trig list` would, after some unrelated trigger went away,
+ * silently switch on a different trigger than it meant to.
+ *
+ * The hrtimer trigger is an ordinary slot with an ordinary mask bit, added and
+ * removed and enabled with the same verbs. Its id is 0 because that is what KVM
+ * stamps into every hrtimer sample (linux/kvm.h: trig_id "0 = the hrtimer
+ * trigger"), which is also why only one may be registered — two would be one id
+ * in the file. What differs is the DOWNSTREAM CHANNEL (KVM_SF_PERF_TIMER is VM
+ * scope and needs no parked vCPU; breakpoints go through the per-vCPU
+ * KVM_SF_TRIGGERS), and that split lives in sf_stacks_triggers_apply alone. */
+#define SF_TRIG_SLOTS    32     /* one per bit of the enable mask */
+#define SF_TRIG_TIMER_ID 0      /* KVM's record ABI for hrtimer samples */
+
+typedef struct {
+    bool     used;
+    bool     timer;
+    uint32_t hz;                  /* timer slot */
+    struct kvm_sf_trigger bp;     /* breakpoint slot (bp.id is 1..255) */
+} SfTrigSlot;
+
+static SfTrigSlot g_slot[SF_TRIG_SLOTS];
+static uint32_t   g_trig_mask;        /* enabled slots; `add` sets its own bit */
+static bool       g_trig_dirty;
+static uint8_t    g_trig_next_id = 1; /* ids are never reused; 0 is the timer's */
+
+/* What KVM already has. Both ioctls are declarative (each call replaces the
+ * whole channel), so "did anything change" is a compare against these — which is
+ * what keeps a boundary that changed nothing from re-registering the hrtimer or
+ * re-programming DR7. g_trig_dr7 is KVM's answer from the last push; 0 means
+ * nothing of ours is armed in hardware. */
+static uint32_t g_pushed_hz;
+static struct kvm_sf_trigger g_pushed_bp[KVM_SF_TRIG_MAX];
+static uint32_t g_pushed_n;
 static uint64_t g_trig_dr7;
-static uint8_t  g_trig_next_id = 1;   /* 0 is the hrtimer trigger's id */
-/* plan 2026-08-09-01 S2c: the hrtimer trigger is part of the same set, id 0. It
- * lives in its own variable rather than in g_trig[] because the hardware differs
- * — KVM takes it through KVM_SF_PERF_TIMER (VM scope, software timer) while the
- * breakpoints go through the per-vCPU KVM_SF_TRIGGERS, and because trig[i] owning
- * DR<i> is what makes a #DB's DR6 bit name its trigger with no side table. What
- * is unified is the model the operator sees: one `sf_trig` verb, one id space. */
-static uint32_t g_trig_hz;
-static bool     g_trig_hz_dirty;
 
 
 /* The sf_trig verbs report through the monitor when a human typed them and to
@@ -106,60 +132,113 @@ void sf_stacks_perf_mark(uint32_t tag)
     kvm_vm_ioctl(kvm_state, KVM_SF_PERF_MARK, &tag);
 }
 
+static uint8_t sf_trig_slot_id(const SfTrigSlot *s)
+{
+    return s->timer ? SF_TRIG_TIMER_ID : s->bp.id;
+}
+
+/* Breakpoint slots that @mask would enable — the DR-slot budget (timer slots do
+ * not consume one). */
+static uint32_t sf_trig_enabled_bp(uint32_t mask)
+{
+    uint32_t n = 0;
+
+    for (uint32_t i = 0; i < SF_TRIG_SLOTS; i++) {
+        if (g_slot[i].used && !g_slot[i].timer && (mask & (1u << i))) {
+            n++;
+        }
+    }
+    return n;
+}
+
+static uint32_t sf_trig_registered_mask(void)
+{
+    uint32_t m = 0;
+
+    for (uint32_t i = 0; i < SF_TRIG_SLOTS; i++) {
+        m |= g_slot[i].used ? (1u << i) : 0;
+    }
+    return m;
+}
+
 void sf_stacks_triggers_apply(void)
 {
     struct kvm_sf_triggers t;
+    uint32_t hz = 0;
     bool take_bql;
     int r;
 
-    /* The hrtimer trigger goes first and goes anywhere: it is VM-scope and needs
-     * no parked vCPU, which is what lets sf_stacks_init push a boot-time
-     * `timer:` trigger before any vCPU exists. Without that, every profile would
-     * start at the first CHECKPOINT and boot — the part of the run this project
-     * measures most — would go unsampled. */
-    if (g_trig_hz_dirty) {
-        uint32_t hz = g_trig_hz;
+    /* Unlocked peek. g_trig_dirty is set under the BQL by whoever edited, so the
+     * worst a stale read here can do is defer the change by one boundary. */
+    if (!g_trig_dirty) {
+        return;
+    }
+    /* Snapshot the enabled set under the BQL, or a half-written registry gets
+     * installed in hardware — this runs on the parked vCPU thread (BQL-free
+     * lockless_io) while the monitor thread edits the registry under the BQL.
+     * Take-if-not-held because TCG enters the I/O path with it already held,
+     * same shape as the snapshot/restore cases in sf/checkpoint.c. The ioctls
+     * below run outside the lock: they touch KVM, not this state. */
+    take_bql = !bql_locked();
+    if (take_bql) {
+        bql_lock();
+    }
+    g_trig_dirty = false;
+    memset(&t, 0, sizeof(t));
+    for (uint32_t i = 0; i < SF_TRIG_SLOTS; i++) {
+        if (!g_slot[i].used || !(g_trig_mask & (1u << i))) {
+            continue;
+        }
+        if (g_slot[i].timer) {
+            hz = g_slot[i].hz;
+        } else {
+            /* Every edit path refuses to enable a fifth breakpoint, so this
+             * cannot overflow; truncating silently would arm a trigger set
+             * nobody asked for. */
+            assert(t.n < KVM_SF_TRIG_MAX);
+            t.trig[t.n++] = g_slot[i].bp;
+        }
+    }
+    if (take_bql) {
+        bql_unlock();
+    }
 
-        g_trig_hz_dirty = false;
-        r = kvm_vm_ioctl(kvm_state, KVM_SF_PERF_TIMER, &hz);
+    /* The hrtimer channel goes first and goes anywhere: VM scope, no parked vCPU
+     * needed, which is what lets sf_stacks_init push a boot-time `timer:`
+     * trigger before any vCPU exists. Without that, every profile would start at
+     * the first CHECKPOINT and boot — the part of the run this project measures
+     * most — would go unsampled. */
+    if (hz != g_pushed_hz) {
+        uint32_t arg = hz;
+
+        r = kvm_vm_ioctl(kvm_state, KVM_SF_PERF_TIMER, &arg);
         if (r < 0) {
             error_report("sf-stacks: KVM_SF_PERF_TIMER(hz=%u) failed: %s",
                          hz, strerror(-r));
             exit(1);
         }
+        g_pushed_hz = hz;
         fprintf(stderr, "sf-stacks: timer trigger hz=%u\n", hz);
     }
-    /* Unlocked peek. g_trig_dirty is set by the monitor thread under the BQL, so
-     * the worst a stale read here can do is defer the change by one boundary. */
-    if (!g_trig_dirty) {
-        return;
+
+    if (t.n == g_pushed_n &&
+        !memcmp(t.trig, g_pushed_bp, t.n * sizeof(t.trig[0]))) {
+        return;                     /* breakpoint channel unchanged */
     }
     /* Breakpoints need this vCPU parked (below). At machine_init_done there is
      * no vCPU at all, so a boot-time breakpoint from perf.trig stays pending
-     * until the first CHECKPOINT — announced there, not silently. */
+     * until the first CHECKPOINT — said out loud, not silently. */
     if (!current_cpu) {
+        g_trig_dirty = true;
+        fprintf(stderr, "sf-stacks: %u breakpoint trigger(s) pending — no vCPU "
+                "exists yet, they arm at the first checkpoint\n", t.n);
         return;
-    }
-    /* The CHECKPOINT boundary runs BQL-free (lockless_io) while `sf_trig` edits
-     * the set from the monitor thread under the BQL — so the COPY has to be
-     * locked, or a half-written set gets installed in hardware. Same
-     * take-if-not-held shape the snapshot/restore cases in sf/checkpoint.c use
-     * (TCG enters the I/O path with the BQL already held). The ioctl itself is
-     * outside the lock: it touches only this vCPU. */
-    take_bql = !bql_locked();
-    if (take_bql) {
-        bql_lock();
-    }
-    t = g_trig;
-    g_trig_dirty = false;
-    if (take_bql) {
-        bql_unlock();
     }
     /* Per-vCPU ioctl, and it must run on that vCPU's own thread with the vCPU out
      * of KVM_RUN — from any other thread it would block on vcpu->mutex until the
-     * vCPU exits, which for a running guest is never. The CHECKPOINT boundary is
-     * exactly that: current_cpu is the parked vCPU (sf_cp_write refuses to run
-     * anywhere else), which is why this has one caller and it is there. */
+     * vCPU exits, which for a running guest is never. Both callers are exactly
+     * that: the CHECKPOINT boundary (current_cpu is the parked vCPU, sf_cp_write
+     * refuses to run anywhere else) and the parked vCPU's own gate command loop. */
     r = sf_kvm_triggers(current_cpu, &t);
     if (r < 0) {
         /* A trigger that silently did not arm looks exactly like a trigger whose
@@ -167,26 +246,71 @@ void sf_stacks_triggers_apply(void)
         error_report("sf-stacks: KVM_SF_TRIGGERS(n=%u) failed: %s", t.n, strerror(-r));
         exit(1);
     }
+    memcpy(g_pushed_bp, t.trig, sizeof(g_pushed_bp));
+    g_pushed_n = t.n;
     g_trig_dr7 = t.dr7;
     fprintf(stderr, "sf-stacks: triggers applied n=%u dr7=0x%" PRIx64 "\n",
             t.n, g_trig_dr7);
 }
 
+SfTrigMaskRc sf_stacks_trig_set_mask(uint32_t mask, uint32_t *effective)
+{
+    bool take_bql;
+    uint32_t eff;
+
+    if (g_fd < 0) {
+        return SF_TRIG_MASK_NO_SESSION;
+    }
+    take_bql = !bql_locked();   /* called on the parked vCPU thread (gate.c) */
+    if (take_bql) {
+        bql_lock();
+    }
+    /* Bits with no registered trigger are dropped rather than refused, so
+     * "0xffffffff = everything I registered" is a usable idiom; the caller is
+     * told what actually took effect instead of having to assume. */
+    eff = mask & sf_trig_registered_mask();
+    if (sf_trig_enabled_bp(eff) > KVM_SF_TRIG_MAX) {
+        if (take_bql) {
+            bql_unlock();
+        }
+        return SF_TRIG_MASK_TOO_MANY;
+    }
+    if (g_trig_mask != eff) {
+        g_trig_mask = eff;
+        g_trig_dirty = true;
+    }
+    if (take_bql) {
+        bql_unlock();
+    }
+    *effective = eff;
+    return SF_TRIG_MASK_OK;
+}
+
 static void sf_trig_list(Monitor *mon)
 {
-    sf_trig_msg(mon, "sf_trig: %u trigger(s), dr7=0x%" PRIx64 "%s\n",
-                   g_trig.n + (g_trig_hz ? 1 : 0), g_trig_dr7,
-                   (g_trig_dirty || g_trig_hz_dirty) ? " (pending)" : "");
-    if (g_trig_hz) {
-        sf_trig_msg(mon, "  id=0 timer:%u\n", g_trig_hz);
-    }
-    for (uint32_t i = 0; i < g_trig.n; i++) {
-        const struct kvm_sf_trigger *tr = &g_trig.trig[i];
+    uint32_t n = 0;
 
-        sf_trig_msg(mon, "  id=%u addr=0x%" PRIx64 " collect=%u", tr->id,
-                       (uint64_t)tr->addr, tr->n_collect);
-        for (uint32_t j = 0; j < tr->n_collect; j++) {
-            const struct kvm_sf_collect *c = &tr->collect[j];
+    for (uint32_t i = 0; i < SF_TRIG_SLOTS; i++) {
+        n += g_slot[i].used;
+    }
+    sf_trig_msg(mon, "sf_trig: %u registered, mask=0x%08x, dr7=0x%" PRIx64 "%s\n",
+                n, g_trig_mask, g_trig_dr7, g_trig_dirty ? " (pending)" : "");
+    for (uint32_t i = 0; i < SF_TRIG_SLOTS; i++) {
+        const SfTrigSlot *s = &g_slot[i];
+        const char *on = (g_trig_mask & (1u << i)) ? "on " : "off";
+
+        if (!s->used) {
+            continue;
+        }
+        if (s->timer) {
+            sf_trig_msg(mon, "  slot=%u %s id=%u timer:%u\n", i, on,
+                        sf_trig_slot_id(s), s->hz);
+            continue;
+        }
+        sf_trig_msg(mon, "  slot=%u %s id=%u addr=0x%" PRIx64 " collect=%u", i, on,
+                    s->bp.id, (uint64_t)s->bp.addr, s->bp.n_collect);
+        for (uint32_t j = 0; j < s->bp.n_collect; j++) {
+            const struct kvm_sf_collect *c = &s->bp.collect[j];
 
             sf_trig_msg(mon, " %s:%d", sf_trig_regs[c->reg], (int)c->off[0]);
             for (uint32_t k = 1; k < c->n_off; k++) {
@@ -258,7 +382,13 @@ bool sf_stacks_trig_cmd(Monitor *mon, const char *args)
     g_autofree char *line = g_strdup(args ?: "");
     g_auto(GStrv) tok = g_strsplit_set(line, " \t", 0);
     g_autoptr(GPtrArray) w = g_ptr_array_new();
+    const char *verb;
 
+    /* Registry edits run on the monitor thread (HMP) or in machine_init_done
+     * (perf.trig); the parked vCPU reads the registry in
+     * sf_stacks_triggers_apply. The BQL is what keeps those two apart, and both
+     * callers already hold it. */
+    assert(bql_locked());
     for (char **p = tok; *p; p++) {
         if (**p) {
             g_ptr_array_add(w, *p);
@@ -274,8 +404,10 @@ bool sf_stacks_trig_cmd(Monitor *mon, const char *args)
         sf_trig_msg(mon, "sf_trig: no perf session is open (perf.out)\n");
         return false;
     }
-    if (!strcmp(g_ptr_array_index(w, 0), "add")) {
-        struct kvm_sf_trigger *tr;
+    verb = g_ptr_array_index(w, 0);
+    if (!strcmp(verb, "add")) {
+        SfTrigSlot *s = NULL;
+        uint32_t slot = 0;
         char *end;
 
         if (w->len < 2) {
@@ -283,9 +415,23 @@ bool sf_stacks_trig_cmd(Monitor *mon, const char *args)
                         "[<reg>:<off>[.<off>...]:<width>]...\n");
             return false;
         }
-        /* The frequency sampler is a trigger like any other, added and removed
-         * with the same verb. It carries id 0 — the id a record already uses for
-         * "produced by the hrtimer" — so there is one id space, not two. */
+        for (uint32_t i = 0; i < SF_TRIG_SLOTS; i++) {
+            if (!g_slot[i].used) {           /* lowest free slot; freed slots are
+                                              * reused, occupied ones never move */
+                s = &g_slot[i];
+                slot = i;
+                break;
+            }
+        }
+        if (!s) {
+            sf_trig_msg(mon, "sf_trig: all %d registry slots are taken — `del` one "
+                        "first (the enable mask has one bit per slot)\n", SF_TRIG_SLOTS);
+            return false;
+        }
+        /* Registering ENABLES: `perf.trig` recipes and a typed `add` both mean
+         * "start observing this", and an add that landed switched-off while the
+         * console said "added" is exactly the looks-armed-isn't failure this rig
+         * keeps paying for. Switching off is an explicit act (disable / mask). */
         if (g_str_has_prefix(g_ptr_array_index(w, 1), "timer:")) {
             const char *hz_s = (char *)g_ptr_array_index(w, 1) + 6;
             uint64_t hz = g_ascii_strtoull(hz_s, &end, 0);
@@ -299,20 +445,35 @@ bool sf_stacks_trig_cmd(Monitor *mon, const char *args)
                 sf_trig_msg(mon, "sf_trig: bad rate '%s' — want 1..100000\n", hz_s);
                 return false;
             }
-            if (g_trig_hz) {
-                sf_trig_msg(mon, "sf_trig: the timer trigger is already registered "
-                            "at %u Hz — `del 0` first (one rate, one id)\n", g_trig_hz);
-                return false;
+            for (uint32_t i = 0; i < SF_TRIG_SLOTS; i++) {
+                if (g_slot[i].used && g_slot[i].timer) {
+                    /* Not a privilege: KVM stamps trig_id=0 into every hrtimer
+                     * sample, so a second one would be the same trigger in the
+                     * file. Rate changes are `del 0` + `add timer:<hz>`; what the
+                     * mask is for is switching the registered one on and off. */
+                    sf_trig_msg(mon, "sf_trig: a timer trigger is already registered "
+                                "at %u Hz (slot %u) — every hrtimer sample carries "
+                                "trig_id=0, so there can only be one; `del 0` "
+                                "first\n", g_slot[i].hz, i);
+                    return false;
+                }
             }
-            g_trig_hz = (uint32_t)hz;
-            g_trig_hz_dirty = true;
-            sf_trig_msg(mon, "sf_trig: added id=0 timer:%u — takes effect at the "
-                        "next checkpoint\n", g_trig_hz);
+            memset(s, 0, sizeof(*s));
+            s->used = true;
+            s->timer = true;
+            s->hz = (uint32_t)hz;
+            g_trig_mask |= 1u << slot;
+            g_trig_dirty = true;
+            sf_trig_msg(mon, "sf_trig: added slot=%u id=%u timer:%u (enabled) — takes "
+                        "effect at the next checkpoint\n", slot, SF_TRIG_TIMER_ID, s->hz);
             return true;
         }
-        if (g_trig.n >= KVM_SF_TRIG_MAX) {
-            sf_trig_msg(mon, "sf_trig: all %d breakpoint slots are taken "
-                           "(hardware debug registers)\n", KVM_SF_TRIG_MAX);
+        if (sf_trig_enabled_bp(g_trig_mask) >= KVM_SF_TRIG_MAX) {
+            /* More may be REGISTERED than the hardware has debug registers, but
+             * an add arrives enabled, so this one has nowhere to go. */
+            sf_trig_msg(mon, "sf_trig: %d breakpoint triggers are already enabled "
+                        "(one hardware debug register each) — `disable <id>` one "
+                        "first\n", KVM_SF_TRIG_MAX);
             return false;
         }
         if (w->len - 2 > KVM_SF_COLLECT_MAX) {
@@ -320,78 +481,112 @@ bool sf_stacks_trig_cmd(Monitor *mon, const char *args)
                            KVM_SF_COLLECT_MAX);
             return false;
         }
-        tr = &g_trig.trig[g_trig.n];
-        memset(tr, 0, sizeof(*tr));
-        tr->addr = g_ascii_strtoull(g_ptr_array_index(w, 1), &end, 0);
-        if (*end || !tr->addr) {
+        memset(s, 0, sizeof(*s));
+        s->bp.addr = g_ascii_strtoull(g_ptr_array_index(w, 1), &end, 0);
+        if (*end || !s->bp.addr) {
             sf_trig_msg(mon, "sf_trig: bad address '%s'\n",
                            (char *)g_ptr_array_index(w, 1));
             return false;
         }
         for (guint i = 2; i < w->len; i++) {
             if (!sf_trig_parse_collect(mon, g_ptr_array_index(w, i),
-                                       &tr->collect[i - 2])) {
+                                       &s->bp.collect[i - 2])) {
+                memset(s, 0, sizeof(*s));   /* a rejected add registers nothing */
                 return false;
             }
         }
-        tr->n_collect = (uint8_t)(w->len - 2);
+        s->bp.n_collect = (uint8_t)(w->len - 2);
         /* Ids are never reused within a run: a `.sfstk` reader joins events to
-         * triggers by id, so recycling one would silently merge two sites. */
+         * triggers by id, so recycling one would silently merge two sites. The
+         * id travels to KVM in the descriptor and comes back stamped on every
+         * event — it is NOT the slot number and NOT the DR index, both of which
+         * move as the enabled subset changes. */
         if (!g_trig_next_id) {
             g_trig_next_id = 1;         /* wrapped; 0 stays the hrtimer's */
         }
-        tr->id = g_trig_next_id++;
-        g_trig.n++;
+        s->bp.id = g_trig_next_id++;
+        s->used = true;
+        g_trig_mask |= 1u << slot;
         g_trig_dirty = true;
-        sf_trig_msg(mon, "sf_trig: added id=%u addr=0x%" PRIx64
-                       " collect=%u — takes effect at the next checkpoint\n",
-                       tr->id, (uint64_t)tr->addr, tr->n_collect);
+        sf_trig_msg(mon, "sf_trig: added slot=%u id=%u addr=0x%" PRIx64
+                       " collect=%u (enabled) — takes effect at the next checkpoint\n",
+                       slot, s->bp.id, (uint64_t)s->bp.addr, s->bp.n_collect);
         return true;
     }
-    if (!strcmp(g_ptr_array_index(w, 0), "del")) {
+    /* del / enable / disable all address a trigger the same way — by id, or
+     * `all`. Never by slot: the id is the handle that also appears in the file. */
+    if (!strcmp(verb, "del") || !strcmp(verb, "enable") || !strcmp(verb, "disable")) {
         const char *what = w->len > 1 ? g_ptr_array_index(w, 1) : "";
+        bool all = !strcmp(what, "all");
+        SfTrigSlot *s = NULL;
+        uint32_t slot = 0, want;
+        uint64_t id = 0;
         char *end;
-        uint64_t id;
 
-        if (!strcmp(what, "all")) {
-            g_trig.n = 0;
-            g_trig_dirty = true;
-            g_trig_hz = 0;              /* "all" means all: the timer trigger too */
-            g_trig_hz_dirty = true;
-            sf_trig_msg(mon, "sf_trig: all removed — takes effect at the next checkpoint\n");
-            return true;
-        }
-        id = g_ascii_strtoull(what, &end, 0);
-        if (!*what || *end) {
-            sf_trig_msg(mon, "sf_trig: del <id>|all\n");
-            return false;
-        }
-        if (id == 0) {
-            if (!g_trig_hz) {
-                sf_trig_msg(mon, "sf_trig: the timer trigger is not registered\n");
+        if (!all) {
+            id = g_ascii_strtoull(what, &end, 0);
+            if (!*what || *end) {
+                sf_trig_msg(mon, "sf_trig: %s <id>|all\n", verb);
                 return false;
             }
-            g_trig_hz = 0;
-            g_trig_hz_dirty = true;
-            sf_trig_msg(mon, "sf_trig: removed id=0 (timer) — takes effect at the "
-                        "next checkpoint\n");
-            return true;
-        }
-        for (uint32_t i = 0; i < g_trig.n; i++) {
-            if (g_trig.trig[i].id == id) {
-                g_trig.trig[i] = g_trig.trig[g_trig.n - 1];
-                g_trig.n--;
-                g_trig_dirty = true;
-                sf_trig_msg(mon, "sf_trig: removed id=%" PRIu64
-                               " — takes effect at the next checkpoint\n", id);
-                return true;
+            for (uint32_t i = 0; i < SF_TRIG_SLOTS; i++) {
+                if (g_slot[i].used && sf_trig_slot_id(&g_slot[i]) == id) {
+                    s = &g_slot[i];
+                    slot = i;
+                    break;
+                }
+            }
+            if (!s) {
+                sf_trig_msg(mon, "sf_trig: no trigger with id=%" PRIu64 "\n", id);
+                return false;
             }
         }
-        sf_trig_msg(mon, "sf_trig: no trigger with id=%" PRIu64 "\n", id);
-        return false;
+        if (!strcmp(verb, "del")) {
+            if (all) {
+                memset(g_slot, 0, sizeof(g_slot));
+                g_trig_mask = 0;
+            } else {
+                /* Frees this slot ONLY: every other slot keeps its number, so a
+                 * mask the host is holding still means the triggers it meant. */
+                memset(s, 0, sizeof(*s));
+                g_trig_mask &= ~(1u << slot);
+            }
+            g_trig_dirty = true;
+            if (all) {
+                sf_trig_msg(mon, "sf_trig: all removed — takes effect at the next "
+                            "checkpoint\n");
+            } else {
+                sf_trig_msg(mon, "sf_trig: removed id=%" PRIu64 " (slot %u is free "
+                            "for the next add) — takes effect at the next "
+                            "checkpoint\n", id, slot);
+            }
+            return true;
+        }
+        if (!strcmp(verb, "enable")) {
+            want = all ? sf_trig_registered_mask() : (g_trig_mask | (1u << slot));
+        } else {
+            want = all ? 0 : (g_trig_mask & ~(1u << slot));
+        }
+        if (sf_trig_enabled_bp(want) > KVM_SF_TRIG_MAX) {
+            sf_trig_msg(mon, "sf_trig: that would enable %u breakpoint triggers and "
+                        "the hardware has %d debug registers — `disable <id>` one "
+                        "first\n", sf_trig_enabled_bp(want), KVM_SF_TRIG_MAX);
+            return false;
+        }
+        if (want != g_trig_mask) {
+            g_trig_mask = want;
+            g_trig_dirty = true;
+        }
+        /* "Recorded", not "done": the hardware only learns about this at the next
+         * boundary (the host pipe's SF_CTL_TRIG_MASK is the form that lands on the
+         * spot, because it is already standing on one). */
+        sf_trig_msg(mon, "sf_trig: mask=0x%08x recorded — takes effect at the next "
+                    "checkpoint\n", g_trig_mask);
+        return true;
     }
     sf_trig_msg(mon, "sf_trig: [list] | add timer:<hz> "
-                   "| add <addr> [<reg>:<off>[.<off>...]:<width>]... | del <id>|all\n");
+                   "| add <addr> [<reg>:<off>[.<off>...]:<width>]... "
+                   "| del <id>|all | enable <id>|all | disable <id>|all\n");
     return false;
 }
 
