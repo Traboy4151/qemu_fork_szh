@@ -19,8 +19,11 @@
 #define SF_CP_SNAPSHOT   1
 #define SF_CP_RESTORE    2
 /* EXIT: the guest is done — run the exit hooks and end the process, ebx = exit
- * code (see sf_exit_now). It shares the single outl site: that rule protects
- * RESTORE's longjmp target, and EXIT neither returns nor touches the tree. */
+ * code (see sf_exit_now). Whether it self-executes or first parks as
+ * PARKED_EXIT ('q' + rc, host decides) is ctl.pause_on_exit + gate mode
+ * (gate.c sf_gate_boundary_enter). It shares the single outl site: that rule
+ * protects RESTORE's longjmp target, and EXIT neither returns nor touches the
+ * tree. */
 #define SF_CP_EXIT       3
 /* Verb 4 (DUMP_ACK) retired 2026-08-03 (plan 2026-08-03-02): the dump detour's
  * answer is an OFFER issued while the dump-window is open — same staging, same

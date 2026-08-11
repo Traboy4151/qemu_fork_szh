@@ -540,9 +540,14 @@ static bool sf_gate_boundary_cmd(const SfCtlCmd *cmd)
          * dump's guest work would stay in the measured run — fail loud rather than
          * quietly dump into the run. PARKED_EXIT/CHECKPOINT are snapshot-able but are
          * not AT a node; the just-restored position is a known blind spot (that path
-         * resumes without parking, see arch/control-channel.md). */
+         * resumes without parking, see arch/control-channel.md).
+         * The intent guard closes the s-then-D hole: an `s` at PARKED_EXIT flips the
+         * state to PARKED_SNAPSHOT, but resuming THIS guest runs it off the EXIT
+         * outl into its exit path — the dump's OFFER never comes and the host waits
+         * out its timeout. Same judge-the-intent rule as SF_CTL_CONTINUE above. */
         qemu_mutex_lock(&sf_gate_mtx);
-        bool at_node = sf_gate_state == SF_CS_PARKED_SNAPSHOT;
+        bool at_node = sf_gate_state == SF_CS_PARKED_SNAPSHOT
+                       && sf_gate_guest_intent != SF_CP_EXIT;
         qemu_mutex_unlock(&sf_gate_mtx);
         if (!at_node || !sf_active) {
             sf_control_reply(SF_ST_ERROR, SF_ERR_INVALID_STATE);

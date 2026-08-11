@@ -43,7 +43,8 @@ typedef enum {
                                 * ALLOW self-snapshot never reaches it: that path replies and
                                 * resumes without parking. */
     SF_CS_PARKED_CRASH,        /* vcpu at boundary after STRICT panic; snapshot rejected; owed 'x' */
-    SF_CS_PARKED_EXIT,         /* vcpu at boundary after guest EXIT; snapshot OK, continue rejected; owed 'q <code>' */
+    SF_CS_PARKED_EXIT,         /* vcpu at boundary after guest EXIT; snapshot OK; continue = agree,
+                                * exit with the guest's rc (gate.c SF_CTL_CONTINUE); owed 'q <code>' */
     SF_CS_STOPPED_TIMEOUT,     /* timer fired -> vm_stop; main-loop dispatch; snapshot rejected; owed 't' */
 } SfCtlState;
 
