@@ -318,6 +318,22 @@ static void sf_trig_list(Monitor *mon)
             }
             sf_trig_msg(mon, ":%u", c->width);
         }
+        /* Echo the resume pair too: `list` is how an operator confirms what is
+         * actually registered, and a walk that silently continues onto another
+         * stack is exactly the thing you want stated out loud. */
+        if (s->bp.resume_max) {
+            const struct kvm_sf_collect *r[2] = { &s->bp.resume_pc, &s->bp.resume_bp };
+
+            sf_trig_msg(mon, " resume=");
+            for (uint32_t j = 0; j < 2; j++) {
+                sf_trig_msg(mon, "%s%s:%d", j ? "/" : "", sf_trig_regs[r[j]->reg],
+                            (int)r[j]->off[0]);
+                for (uint32_t k = 1; k < r[j]->n_off; k++) {
+                    sf_trig_msg(mon, ".%d", (int)r[j]->off[k]);
+                }
+                sf_trig_msg(mon, ":8");
+            }
+        }
         sf_trig_msg(mon, "\n");
     }
 }
@@ -374,6 +390,37 @@ static bool sf_trig_parse_collect(Monitor *mon, char *spec, struct kvm_sf_collec
     out->reg = (uint8_t)reg;
     out->width = (uint8_t)w;
     out->n_off = (uint8_t)n;
+    return true;
+}
+
+/* `resume=<pc chain>/<fp chain>` — where the walk picks up when the frame-pointer
+ * chain runs dry (struct kvm_sf_trigger.resume_max). Both halves use the collect
+ * syntax above; their width is ignored (KVM reads 8 — a resume point is a
+ * (pc, fp) pair), so write `:8` and mean it.
+ *
+ * The Go case reads `g0 -> m -> curg -> sched`, and the offsets are looked up in
+ * DWARF by the caller (tools/sf/analysis/gen_wake_triggers.py), never written
+ * here: nothing in QEMU or KVM knows this is Go.
+ *
+ * ponytail: resume_max is fixed at 1 — one parked stack is what a Go g0 switch
+ * leaves behind. The field is already per-trigger in the ABI, so a nesting
+ * runtime only needs a `@<n>` suffix here.
+ */
+static bool sf_trig_parse_resume(Monitor *mon, char *spec, struct kvm_sf_trigger *out)
+{
+    char *slash = strchr(spec, '/');
+
+    if (!slash) {
+        sf_trig_msg(mon, "sf_trig: bad resume '%s' — want "
+                    "resume=<pc chain>/<fp chain>\n", spec);
+        return false;
+    }
+    *slash++ = '\0';
+    if (!sf_trig_parse_collect(mon, spec, &out->resume_pc) ||
+        !sf_trig_parse_collect(mon, slash, &out->resume_bp)) {
+        return false;
+    }
+    out->resume_max = 1;
     return true;
 }
 
@@ -476,11 +523,6 @@ bool sf_stacks_trig_cmd(Monitor *mon, const char *args)
                         "first\n", KVM_SF_TRIG_MAX);
             return false;
         }
-        if (w->len - 2 > KVM_SF_COLLECT_MAX) {
-            sf_trig_msg(mon, "sf_trig: at most %d collect items per trigger\n",
-                           KVM_SF_COLLECT_MAX);
-            return false;
-        }
         memset(s, 0, sizeof(*s));
         s->bp.addr = g_ascii_strtoull(g_ptr_array_index(w, 1), &end, 0);
         if (*end || !s->bp.addr) {
@@ -488,14 +530,36 @@ bool sf_stacks_trig_cmd(Monitor *mon, const char *args)
                            (char *)g_ptr_array_index(w, 1));
             return false;
         }
+        /* Trailing args are collect items, except `resume=…` which configures
+         * where the walk continues (it is not a reading, so it does not spend
+         * one of the collect slots). */
         for (guint i = 2; i < w->len; i++) {
-            if (!sf_trig_parse_collect(mon, g_ptr_array_index(w, i),
-                                       &s->bp.collect[i - 2])) {
+            char *a = g_ptr_array_index(w, i);
+
+            if (g_str_has_prefix(a, "resume=")) {
+                if (s->bp.resume_max) {
+                    sf_trig_msg(mon, "sf_trig: one resume= per trigger\n");
+                    memset(s, 0, sizeof(*s));
+                    return false;
+                }
+                if (!sf_trig_parse_resume(mon, a + strlen("resume="), &s->bp)) {
+                    memset(s, 0, sizeof(*s));
+                    return false;
+                }
+                continue;
+            }
+            if (s->bp.n_collect >= KVM_SF_COLLECT_MAX) {
+                sf_trig_msg(mon, "sf_trig: at most %d collect items per trigger\n",
+                            KVM_SF_COLLECT_MAX);
+                memset(s, 0, sizeof(*s));
+                return false;
+            }
+            if (!sf_trig_parse_collect(mon, a, &s->bp.collect[s->bp.n_collect])) {
                 memset(s, 0, sizeof(*s));   /* a rejected add registers nothing */
                 return false;
             }
+            s->bp.n_collect++;
         }
-        s->bp.n_collect = (uint8_t)(w->len - 2);
         /* Ids are never reused within a run: a `.sfstk` reader joins events to
          * triggers by id, so recycling one would silently merge two sites. The
          * id travels to KVM in the descriptor and comes back stamped on every

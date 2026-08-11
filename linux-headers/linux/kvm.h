@@ -721,7 +721,23 @@ struct kvm_sf_stack_sample {
 	__u8  collect_bad; /* bitmask of collect[] entries whose guest read
 			 * faulted (value left 0). A zero here and a zero value
 			 * are different facts — a goid really can be 0. */
-	__u8  pad2;
+	/* plan 2026-08-09-01 S7: index into frames[] of the first frame that came
+	 * from a RESUME (see kvm_sf_trigger.resume_max), i.e. where one stack ends
+	 * and the parked one picks up. 0 = this walk never resumed — frames[0] is
+	 * always the sampled rip, so it can never be a resume point and makes a
+	 * safe sentinel. Without it the two stacks are spliced into one frames[]
+	 * and read back as a single call chain, which is precisely the
+	 * plausible-looking-but-false chain this project refuses to produce.
+	 *
+	 * The file magic does NOT bump for this field (unlike `ident`, carved out
+	 * of the same pad): an older capture's zero here reads as "never resumed",
+	 * which is exactly what an older capture means.
+	 *
+	 * ponytail: only the FIRST resume is located. resume_max > 1 is allowed
+	 * and each resume still happens, but the later boundaries are not in the
+	 * record; today's only user resumes once (Go's g0 -> curg). Upgrade path
+	 * if a second one ever matters: pad3 holds three more u8 slots. */
+	__u8  resume_at;
 	__u32 pad3;
 	__u64 frames[KVM_SF_STACK_MAX_FRAMES];
 	/* plan 2026-08-09-01: the rich collector's readings, in descriptor
@@ -844,14 +860,40 @@ struct kvm_sf_collect {
 	__s32 off[KVM_SF_DEREF_MAX];	/* signed byte offsets, applied in order */
 };
 
+/* Frame-pointer walks stop where the chain stops, and on a runtime that parks
+ * one stack to run on another the interesting half is on the OTHER side of that
+ * stop. Go is the case this exists for: runtime.ready routinely runs on the g0
+ * stack, whose FP chain dead-ends at the systemstack switch, so the walk sees
+ * runtime internals and never the goroutine that did the waking (measured
+ * 2026-08-11: 96% of ready samples ended at runtime.systemstack_switch).
+ *
+ * A resume descriptor says where to pick the walk back up: two chains (same
+ * form as a collect item) naming the saved PC and the saved frame pointer of
+ * the parked stack. When the walk runs dry, it reads those two, and if the
+ * frame pointer is usable it keeps walking from there — the same FP machinery,
+ * a different starting frame. resume_max bounds how many times.
+ *
+ * KVM knows nothing about Go: it reads two numbers from wherever the caller
+ * points it and treats them as (pc, fp). What makes them "g0 -> m -> curg ->
+ * sched" is entirely in the offsets the caller sends down (which it looks up in
+ * DWARF, never hardcodes). Any runtime with a saved-context word pair works the
+ * same way. */
 struct kvm_sf_trigger {
 	__u8  id;	/* 1..255, stamped into every event this trigger produces.
 			 * 0 is reserved for the hrtimer trigger. */
 	__u8  n_collect;
-	__u16 pad;
+	__u8  resume_max;	/* 0 = never resume (resume_pc/bp ignored);
+				 * >0 = at most this many resumes per walk */
+	__u8  pad;
 	__u32 flags;	/* 0 */
 	__u64 addr;	/* guest linear address of the instruction to break on */
 	struct kvm_sf_collect collect[KVM_SF_COLLECT_MAX];
+	/* Read only when resume_max > 0. Both are read with width 8; their
+	 * `width` field is ignored, since a resume point is a (pc, fp) pair by
+	 * construction and a narrower read would produce a truncated address
+	 * rather than an error. */
+	struct kvm_sf_collect resume_pc;
+	struct kvm_sf_collect resume_bp;
 };
 
 struct kvm_sf_triggers {
