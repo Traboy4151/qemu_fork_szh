@@ -182,6 +182,17 @@ static int sf_cold_rebuild_shm(const char *overlay, const char *base, Error **er
     memcpy(seed + SF_SHM_SCN_OFF, content, len);
     sf_shm_register((uint64_t)(uintptr_t)host, size);
     ret = sf_shm_remap(seed, true, errp);
+    if (ret == 0) {
+        /* One word survives the zeroing: the tree's exec capability. It is not an
+         * instruction crossing time (that is what the zeroing is for) but a fact
+         * about the guest binary frozen in this tree, and the guest cannot restamp
+         * it — a cold-started worker parks with zero guest instructions executed,
+         * which is exactly when the host wants to read it. Overlay first, then the
+         * common base, same precedence as the shm store copy above. */
+        uint32_t cap = overlay ? sf_snap_read_exec_cap(overlay) : 0;
+
+        sf_shm_write_exec_cap(cap ? cap : sf_snap_read_exec_cap(base));
+    }
     g_free(seed);
     g_free(content);
     g_free(path);

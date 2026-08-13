@@ -44,7 +44,7 @@
 #include "sf/track/tracker.h"  /* sf_track_validate: gate the mode at startup */
 #include "sf/perf/stacks.h"    /* sf_stacks_init: guest stack sampler sink */
 #include "sf/dump.h"           /* sf_dump_init / sf_dump_offer_hint: the dump detour */
-#include "sf/exec.h"           /* sf_exec_init / sf_exec_window_open: the exec detour */
+#include "sf/exec.h"           /* sf_exec_init: the exec detour's exit check */
 
 /* sf_cp reply readback for the standalone (TCG) path: snapshot/restore/cold-start
  * all return the node id now (baked into %rax before capture), so g_sf_cp_reply

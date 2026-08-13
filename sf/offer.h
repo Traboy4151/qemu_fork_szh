@@ -48,9 +48,9 @@
 void sf_offer_boundary(void);
 
 /* The exec detour's hand-off: same memfd sink as sf_offer_boundary, but empty
- * output is legal and the park state is SF_CS_PARKED_SNAPSHOT — after sf_exec_close
- * restores, the guest really is back at a node, and the next `X`/`D` must be
- * accepted there. */
+ * output is legal and the park state is SF_CS_PARKED_SNAPSHOT — after
+ * sf_exec_park_back restores, the guest really is back at a node, and the next
+ * `X`/`D` must be accepted there. */
 void sf_offer_boundary_exec(void);
 
 /* The self-execute sink (offer.dir + ALLOW; caller = the same OFFER intercept,

@@ -139,13 +139,13 @@
  * guest->host in this segment:
  *   CAP/RC   guest writes, host reads.
  *   CMDLEN/CMD host writes, guest reads.
- * CAP is a capability word, NOT a request: the guest's framework service stamps it
- * every time it serves a boundary, so the host can tell "this tree's sfabi knows
- * exec" from "this tree predates it". It is re-stamped rather than written once
- * because sf_cold_rebuild_shm zeroes the whole segment — same reason every word in
- * the app area has to treat 0 as "unset". A host that reads 0 has NOT proven the
- * guest is too old (it may simply not have reached a boundary yet); the load-bearing
- * check is the host hard-judging the first frame (see the adr's「老树上发 exec」). */
+ * CAP is a capability word, NOT a request: the guest stamps it BEFORE entering the
+ * outl (sfabi's stamp_exec_cap), so any guest that has reached one boundary has a
+ * truthful CAP standing at every stop the host can read it from. It is re-stamped on
+ * each boundary rather than written once because sf_cold_rebuild_shm zeroes the whole
+ * segment — and for the cold-start case the value is put back from the tree's
+ * manifest (sf_snap_read_exec_cap), because the cold-started guest does not run a
+ * single instruction before the host wants to read it. */
 #define SF_SHM_CTL_EXEC_CAP_OFF      64u    /* u32, guest: 0 = unknown, else version */
 #define SF_SHM_CTL_EXEC_CAP_V1        1u
 #define SF_SHM_CTL_EXEC_RC_OFF       68u    /* u32 (i32 LE): exit status, or 128+signo if killed */
@@ -169,6 +169,15 @@ void sf_shm_setup(void);
  * what the framework wants here is exactly what the guest wrote. In every normal run
  * the two are the same pages (MAP_FIXED), so this is the zero-copy read either way. */
 uint8_t *sf_shm_ctl(void);
+
+/* SF_SHM_CTL_EXEC_CAP as it stands right now (0 with no region). Persist records it
+ * in the tree's manifest so a cold-started worker can have it back. */
+uint32_t sf_shm_read_exec_cap(void);
+
+/* Put @cap back into a control segment being built from scratch — cold start, after
+ * the zeroed seed (sf/snap/cold.c). The guest that would otherwise stamp it does not
+ * execute a single instruction before the host reads it. */
+void sf_shm_write_exec_cap(uint32_t cap);
 
 /* HEADER-only backfill after cold-start (worker): the region is already
  * re-established by sf_cold_rebuild_shm; stamp this worker's scale. */

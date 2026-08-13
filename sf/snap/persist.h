@@ -73,6 +73,11 @@ int  sf_snap_load_overlay(const char *dir, SfSnapNode *base_root, Error **errp);
  * (self-contained single-dir tree). Newly-allocated; caller g_free()s. */
 char *sf_snap_read_common_ref(const char *dir);
 
+/* Peek the tree's recorded exec capability (SF_SHM_CTL_EXEC_CAP_V1, or 0 for a tree
+ * whose guest cannot serve the exec detour / predates the field). Cold start puts it
+ * back into the rebuilt control segment; never errors. */
+uint32_t sf_snap_read_exec_cap(const char *dir);
+
 /* Free a tree returned by sf_snap_load (no tripwire side effects). */
 void sf_snap_free_loaded(SfSnapNode *root);
 

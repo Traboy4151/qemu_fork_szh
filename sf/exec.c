@@ -14,13 +14,13 @@
 
 /* Set when the request goes out, cleared by the closing restore. Only the CLOSE
  * axis lives here — the sink is picked by the gate exactly as for any other OFFER. */
-static bool g_window_open;
+static bool g_exec_in_flight;
 static uint32_t g_back_to;      /* the node the detour restores back to */
 static unsigned g_execs_done;   /* console evidence: how many detours completed */
 
-bool sf_exec_window_open(void)
+bool sf_exec_in_flight(void)
 {
-    return g_window_open;
+    return g_exec_in_flight;
 }
 
 void sf_exec_request(uint32_t node_id)
@@ -33,7 +33,7 @@ void sf_exec_request(uint32_t node_id)
         error_report("sf-exec: no sf-shm region — the command has nowhere to live");
         exit(1);
     }
-    if (g_window_open) {
+    if (g_exec_in_flight) {
         error_report("sf-exec: a detour is already in flight (node=%u)", g_back_to);
         exit(1);
     }
@@ -55,21 +55,21 @@ void sf_exec_request(uint32_t node_id)
     memcpy(ctl + SF_SHM_CTL_OFFER_LEN_OFF, &zero32, sizeof(zero32));
     memcpy(ctl + SF_SHM_CTL_REQ_OFF, &req, sizeof(req));
     g_back_to = node_id;
-    g_window_open = true;
+    g_exec_in_flight = true;
     fprintf(stderr, "sf-exec: request out (%u bytes of command), will restore back to "
             "node=%u\n", cmd_len, node_id);
 }
 
-void sf_exec_close(void)
+bool sf_exec_park_back(void)
 {
     uint64_t offer_rip = 0;
     bool take_bql;
 
-    if (!g_window_open) {
-        error_report("sf-exec: close with no detour in flight");
+    if (!g_exec_in_flight) {
+        error_report("sf-exec: park-back with no detour in flight");
         exit(1);
     }
-    g_window_open = false;
+    g_exec_in_flight = false;
     g_execs_done++;
 
     /* Back to the node. Same vcpu-thread restore the gate's `r` does (BQL only around
@@ -89,8 +89,10 @@ void sf_exec_close(void)
         bql_unlock();
     }
     if (!ok) {
+        /* sf_restore_fail already told the host (NOTIFY sends 'e') or killed the
+         * process; either way this detour has no boundary frame to report. */
         sf_restore_fail(g_back_to, "exec detour: restore back to the exec node");
-        return;
+        return false;
     }
     if (kvm_enabled()) {
         uint64_t node_rip = sf_kvm_get_rip(current_cpu);
@@ -106,15 +108,19 @@ void sf_exec_close(void)
             g_execs_done, g_back_to);
     /* No resume exit here, unlike the dump detour: the caller parks at the restored
      * node. Several exec calls in a row is the normal case (chunked reads), and
-     * resuming would make the host pay a wasted workload stretch + an `r` per chunk. */
+     * resuming would make the host pay a wasted workload stretch + an `r` per chunk.
+     * The caller emits this park's boundary frame — restore-then-park has to send it
+     * by hand (a restore is not a boundary event, so nothing sends one on its own;
+     * cold start does the same at sf_gate_cold_park). */
+    return true;
 }
 
-/* A window still open at exit = the request went out and the guest never answered
- * (a tree whose guest predates the framework service). Loud: the host is otherwise
- * left blaming its own protocol. */
+/* A detour still in flight at exit = the request went out and the guest never
+ * answered (a tree whose guest predates the framework service). Loud: the host is
+ * otherwise left blaming its own protocol. */
 static void sf_exec_exit_check(Notifier *n, void *unused)
 {
-    if (g_window_open) {
+    if (g_exec_in_flight) {
         error_report("sf-exec: detour still in flight at exit (node=%u) — the guest "
                      "never answered; is this tree's sfabi too old to serve exec?",
                      g_back_to);

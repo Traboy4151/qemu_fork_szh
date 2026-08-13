@@ -54,6 +54,26 @@ uint8_t *sf_shm_ctl(void)
     return (uint8_t *)(uintptr_t)sf_shm_host + SF_SHM_HEADER_LEN;
 }
 
+uint32_t sf_shm_read_exec_cap(void)
+{
+    uint8_t *ctl = sf_shm_ctl();
+    uint32_t cap = 0;
+
+    if (ctl) {
+        memcpy(&cap, ctl + SF_SHM_CTL_EXEC_CAP_OFF, sizeof(cap));
+    }
+    return cap;
+}
+
+void sf_shm_write_exec_cap(uint32_t cap)
+{
+    uint8_t *ctl = sf_shm_ctl();
+
+    if (ctl) {
+        memcpy(ctl + SF_SHM_CTL_EXEC_CAP_OFF, &cap, sizeof(cap));
+    }
+}
+
 void sf_shm_clear(void)
 {
     if (g_shm_fd >= 0) {
