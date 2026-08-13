@@ -63,6 +63,13 @@ typedef struct {
     SfCtlGateMode gate_mode;
     bool          pause_on_exit;       /* SF_CP_EXIT parks instead of ending the process */
     SfRestoreFailPolicy restore_fail_policy;
+    /* ctl.fatal_exit_code: 0 = a fatal aborts (core dump, the default). Non-zero =
+     * the CALLER has declared that this run's fatal is expected, so end with
+     * exit(code) — no core, and the code itself is a verdict the caller can check.
+     * Deliberately orthogonal to restore_fail_policy: that one picks WHAT a restore
+     * failure does, this one only says whether the resulting death leaves a core,
+     * so a gate driving a fatal on purpose still exercises the DEFAULT policy. */
+    uint32_t      fatal_exit_code;
     bool          cold_start_on_boot;
     uint32_t      initial_node;
     char          offer_dir[1024];   /* OFFER self-execute sink; empty = hand fd */
