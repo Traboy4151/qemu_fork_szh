@@ -47,6 +47,12 @@
  * success. */
 void sf_offer_boundary(void);
 
+/* The exec detour's hand-off: same memfd sink as sf_offer_boundary, but empty
+ * output is legal and the park state is SF_CS_PARKED_SNAPSHOT — after sf_exec_close
+ * restores, the guest really is back at a node, and the next `X`/`D` must be
+ * accepted there. */
+void sf_offer_boundary_exec(void);
+
 /* The self-execute sink (offer.dir + ALLOW; caller = the same OFFER intercept,
  * which then resumes the boundary itself — this one does NOT park). Same vcpu-
  * thread requirement and the same fail-loud discipline as sf_offer_boundary;
@@ -59,7 +65,11 @@ void sf_offer_selfexec(void);
  * read + validate the staged (VA,len) descriptor (fail-loud exit(1) on a missing
  * region or a bogus len), and copy the range into a host buffer. Both must run on
  * the vcpu's own thread, inside the outl handler. */
-void sf_offer_read_desc(uint64_t *va, uint32_t *len);
+/* @allow_empty: the exec detour stages len=0 for a command with no stdout (an
+ * everyday case), and there a missing answer shows up as no OFFER at all rather
+ * than an empty one. Everywhere else len=0 means "the guest never staged" and
+ * stays fail-loud. */
+void sf_offer_read_desc(uint64_t *va, uint32_t *len, bool allow_empty);
 int sf_offer_read_guest(void *dst, uint64_t va, uint32_t len);
 
 #endif /* SF_OFFER_H */

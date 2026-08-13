@@ -127,6 +127,31 @@
  * Mirrors sfabi::shm's CTL_APP_LEN. */
 #define SF_SHM_CTL_APP_RESERVED  32u
 #define SF_SHM_CTL_REQ_MAPS    1u    /* "dump the filtered /proc/<pid>/maps, OFFER it" */
+#define SF_SHM_CTL_REQ_EXEC    2u    /* "run the staged command, OFFER its stdout" */
+
+/* exec detour fields (arch/control-channel.md「exec 绕行」). They sit in the MIDDLE
+ * of the segment — the 12K the maps payload vacated — and deliberately NOT at the
+ * retired offsets 4/8 (a stale reader must keep seeing zeros there, not a live
+ * field). Unlike the tail fields these are not anchored to SF_SHM_CTL_LEN: nothing
+ * in the middle is, and roadmap I.11 is where that gets re-planned wholesale.
+ *
+ * Direction is mixed and that is fine — the OFFER descriptor already established
+ * guest->host in this segment:
+ *   CAP/RC   guest writes, host reads.
+ *   CMDLEN/CMD host writes, guest reads.
+ * CAP is a capability word, NOT a request: the guest's framework service stamps it
+ * every time it serves a boundary, so the host can tell "this tree's sfabi knows
+ * exec" from "this tree predates it". It is re-stamped rather than written once
+ * because sf_cold_rebuild_shm zeroes the whole segment — same reason every word in
+ * the app area has to treat 0 as "unset". A host that reads 0 has NOT proven the
+ * guest is too old (it may simply not have reached a boundary yet); the load-bearing
+ * check is the host hard-judging the first frame (see the adr's「老树上发 exec」). */
+#define SF_SHM_CTL_EXEC_CAP_OFF      64u    /* u32, guest: 0 = unknown, else version */
+#define SF_SHM_CTL_EXEC_CAP_V1        1u
+#define SF_SHM_CTL_EXEC_RC_OFF       68u    /* u32 (i32 LE): exit status, or 128+signo if killed */
+#define SF_SHM_CTL_EXEC_CMDLEN_OFF   72u    /* u32, host */
+#define SF_SHM_CTL_EXEC_CMD_OFF      76u    /* host: the command, no NUL terminator */
+#define SF_SHM_CTL_EXEC_CMD_MAX    4096u
 
 /* Scenario-segment size knob (pages), shm.scn_pages. Default 2 ⇒ a
  * 3-page region. Only the SETUP run reads it: a cold-started worker takes the

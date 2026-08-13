@@ -1,0 +1,57 @@
+/*
+ * sf/exec — the exec detour: run one host-supplied command inside the guest at a
+ * frozen node, take its stdout out through the ordinary OFFER sinks, and put the
+ * guest back where it started. Design (authoritative):
+ * arch/control-channel.md「exec 绕行:host 派命令 + guest 跑 + OFFER 出境 + 收尾回原点」.
+ *
+ *   host stages cmd_len+cmd in the sf-shm control segment and sends `X` at a parked
+ *   snapshot node -> QEMU writes the control word and opens the EXEC-CLOSE bit ->
+ *   continue -> the guest's framework service (sfabi::service) runs the command with
+ *   its stdout on a memfd, mmaps it and stages (VA,len) -> OFFER -> the gate routes
+ *   it to whichever sink is configured (memfd hand-off, or offer.dir self-exec)
+ *   -> this file closes: RESTORE back to the node, then park there.
+ *
+ * Three axes, and this file only owns the third:
+ *   who asks   — the host (unlike the dump detour's guest hint);
+ *   where the data goes — unchanged, the existing OFFER sinks (sf/offer.h);
+ *   how it closes — restore back + PARK (unlike the dump detour's restore + resume,
+ *                   and unlike a plain OFFER's park-without-restore).
+ * Splitting the third axis out of the dump-window is the whole point: the window
+ * there doubles as the sink router, so it cannot express "another sink, same close".
+ *
+ * The EXEC-CLOSE bit and the dump-window are mutually exclusive for free: there is
+ * ONE control word in the segment, so at most one framework request is ever in
+ * flight.
+ *
+ * Include qemu/osdep.h before this header. Clean-room: no QEMU-Nyx code.
+ */
+#ifndef SF_EXEC_H
+#define SF_EXEC_H
+
+/* Register the exit check (a detour still in flight at exit is a fail-loud).
+ * Call once at machine_init_done, beside sf_dump_init — sf/checkpoint.c. */
+void sf_exec_init(void);
+
+/* Stage the request: control word + EXEC-CLOSE bit; @node_id is where the closing
+ * restore goes, so the caller must be AT that node (gate.c's `X` owns that check —
+ * only SF_CS_PARKED_SNAPSHOT means "stopped at a node we can restore back to").
+ * The COMMAND itself is not passed here: the host writes it straight into the
+ * control segment (a fixed-size pipe frame cannot carry it, and the host already
+ * has the write path). Fails loud if there is no region, if a request is already in
+ * flight, or if the host left cmd_len empty/oversized — a silently dropped command
+ * would leave the host waiting for a reply that never comes. */
+void sf_exec_request(uint32_t node_id);
+
+/* Is an exec detour in flight? The OFFER path asks this to decide how to CLOSE
+ * (not where the data goes — the sink is picked as usual). */
+bool sf_exec_window_open(void);
+
+/* The guest answered and its OFFER has already been handed to a sink: close the
+ * detour by restoring back to the node the request started from. Does not return to
+ * the guest's offer site — the restore replaces the vcpu state — and unlike the dump
+ * detour it does NOT resume: the caller parks at the restored node so the host can
+ * issue the next command (several exec calls in a row is the normal case, e.g. a
+ * chunked read of a large file). */
+void sf_exec_close(void);
+
+#endif /* SF_EXEC_H */

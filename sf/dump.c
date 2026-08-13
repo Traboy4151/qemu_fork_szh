@@ -189,7 +189,7 @@ void sf_dump_consume_offer(void)
     /* (VA,len) staged by the guest; validation (missing region / len out of
      * (0, cap]) is fail-loud inside — a guest that never staged reads back the
      * zeroed descriptor from sf_dump_request and dies there, not here. */
-    sf_offer_read_desc(&va, &len);
+    sf_offer_read_desc(&va, &len, false);
     raw = g_malloc(len);
     if (sf_offer_read_guest(raw, va, len) < 0) {
         exit(1);   /* the helper already reported which page failed */

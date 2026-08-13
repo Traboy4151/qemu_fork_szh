@@ -36,6 +36,7 @@
 #include "sf/control/gate.h"
 #include "sf/dump.h"              /* sf_dump_armed / sf_dump_request: verb `D` */
 #include "sf/offer.h"              /* sf_offer_boundary: SF_CP_OFFER (the 5th intent) */
+#include "sf/exec.h"               /* sf_exec_window_open / sf_exec_close: the exec detour */
 #include "sf/perf/stacks.h"        /* trigger enable mask: the verb `m` */
 
 /* ---- sync + state (all under sf_gate_mtx) ---- */
@@ -176,6 +177,11 @@ void sf_gate_park_offer(uint32_t len, int fd)
     sf_gate_park_boundary_fd(SF_CS_PARKED_CHECKPOINT, SF_ST_OFFER, len, fd);
 }
 
+void sf_gate_park_offer_at_node(uint32_t len, int fd)
+{
+    sf_gate_park_boundary_fd(SF_CS_PARKED_SNAPSHOT, SF_ST_OFFER, len, fd);
+}
+
 void sf_gate_resume_boundary(void)
 {
     qemu_mutex_lock(&sf_gate_mtx);
@@ -288,6 +294,19 @@ bool sf_gate_boundary_enter(uint64_t val)
          * vcpu thread; the ①b guest-intent guard in sf_gate_boundary_cmd already
          * treats a bare continue as OFFER's normal close (SF_CP_OFFER matches
          * none of RESTORE/EXIT/un-parked-SNAPSHOT). */
+        if (sf_exec_window_open()) {
+            /* The exec detour: the sink is picked exactly as below, only the CLOSE
+             * differs — restore back to the node and stay parked there (sf/exec.h).
+             * Note it does NOT resume even under ALLOW+offer.dir: the close axis is
+             * the requester's, not the sink's. */
+            if (mode == SF_CTL_GATE_ALLOW && sf_config()->offer_dir[0]) {
+                sf_offer_selfexec();
+            } else {
+                sf_offer_boundary_exec();
+            }
+            sf_exec_close();
+            return false;
+        }
         if (mode == SF_CTL_GATE_ALLOW && sf_config()->offer_dir[0]) {
             sf_offer_selfexec();
             sf_gate_resume_boundary();
@@ -567,6 +586,26 @@ static bool sf_gate_boundary_cmd(const SfCtlCmd *cmd)
         return true;
     }
 
+    case SF_CTL_EXEC: {
+        /* The exec detour, always host-driven (sf/exec.h). Same state judge as `D`
+         * for the same reason — there must be a node to come back to — but the close
+         * differs: the guest is restored back here and PARKED, so the host reads two
+         * frames (the OFFER's 'f' + fd, then this node's boundary reply) and can send
+         * the next `X` straight away. No arming knob: sending the verb IS the explicit
+         * act, unlike `D` whose guest-side hint fires on its own. */
+        qemu_mutex_lock(&sf_gate_mtx);
+        bool at_node = sf_gate_state == SF_CS_PARKED_SNAPSHOT
+                       && sf_gate_guest_intent != SF_CP_EXIT;
+        qemu_mutex_unlock(&sf_gate_mtx);
+        if (!at_node || !sf_active) {
+            sf_control_reply(SF_ST_ERROR, SF_ERR_INVALID_STATE);
+            return false;
+        }
+        sf_exec_request(sf_active->id);
+        sf_gate_resume_boundary();
+        return true;
+    }
+
     case SF_CTL_PERSIST:
         sf_gate_do_persist();   /* stays parked; replies o / e */
         return false;
@@ -782,6 +821,7 @@ void sf_gate_stopped_cmd(const SfCtlCmd *cmd)
         break;
 
     case SF_CTL_DUMP:
+    case SF_CTL_EXEC:
         /* Same reason, one step further: a mid-flight timeout stop is not at a node,
          * so there is nothing to restore the guest back to after the dump. `S` joins
          * the case above for the same reason it always should have: it is a known verb

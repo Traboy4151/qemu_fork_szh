@@ -108,6 +108,11 @@ bool sf_gate_boundary_enter(uint64_t guest_cmd);
  * Takes ownership of @fd: sends it then closes the sender's copy. */
 void sf_gate_park_offer(uint32_t len, int fd);
 
+/* Same frame as sf_gate_park_offer, but parks as SF_CS_PARKED_SNAPSHOT: the exec
+ * detour's closing restore puts the guest back AT a node, and the next `X`/`D`
+ * there must be accepted. Used only by sf_offer_boundary_exec. */
+void sf_gate_park_offer_at_node(uint32_t len, int fd);
+
 /* ---- main-loop stopped dispatch (called from channel.c read callback) ---- */
 
 /* Execute one command in the STOPPED_TIMEOUT state. Resume-class (c/r) does

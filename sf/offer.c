@@ -191,7 +191,7 @@ int sf_offer_read_guest(void *dst, uint64_t va, uint32_t len)
  * control segment. Shared by every sink (memfd hand-off / self-execute file /
  * dump-detour consume); every failure is fail-loud exit(1) — see the
  * trust-boundary comments inline. */
-void sf_offer_read_desc(uint64_t *va, uint32_t *len)
+void sf_offer_read_desc(uint64_t *va, uint32_t *len, bool allow_empty)
 {
     uint8_t *ctl = sf_shm_ctl();
     uint32_t cap;
@@ -211,7 +211,7 @@ void sf_offer_read_desc(uint64_t *va, uint32_t *len)
      * that looks like success. Fail-loud, not a silent clamp — the ADR is
      * explicit that this is not in the simplification budget. */
     cap = sf_config()->offer_max_bytes;
-    if (*len == 0 || *len > cap) {
+    if ((*len == 0 && !allow_empty) || *len > cap) {
         error_report("sf-offer: SF_CP_OFFER len=%u out of (0, %u] (offer.max_bytes)",
                      *len, cap);
         exit(1);
@@ -225,7 +225,7 @@ void sf_offer_boundary(void)
     int fd;
     Error *err = NULL;
 
-    sf_offer_read_desc(&va, &len);
+    sf_offer_read_desc(&va, &len, false);
 
     fd = qemu_memfd_create("sf-offer", len, false, 0, 0, &err);
     if (fd < 0) {
@@ -237,6 +237,29 @@ void sf_offer_boundary(void)
         exit(1);   /* the helper already reported which page/call failed */
     }
     sf_gate_park_offer(len, fd);   /* takes ownership of fd: sends it, then closes it */
+}
+
+void sf_offer_boundary_exec(void)
+{
+    uint64_t va;
+    uint32_t len;
+    int fd;
+    Error *err = NULL;
+
+    sf_offer_read_desc(&va, &len, true);
+
+    fd = qemu_memfd_create("sf-offer", len ? len : 1, false, 0, 0, &err);
+    if (fd < 0) {
+        error_report("sf-offer: memfd_create(%u bytes): %s", len, error_get_pretty(err));
+        exit(1);
+    }
+    /* len==0 is a command with no stdout — an everyday case (`echo hi > /tmp/x`).
+     * The frame still goes out: it is what tells the host the detour completed. */
+    if (len && sf_offer_write_guest(fd, va, len) < 0) {
+        close(fd);
+        exit(1);   /* the helper already reported which page/call failed */
+    }
+    sf_gate_park_offer_at_node(len, fd);
 }
 
 void sf_offer_selfexec(void)
@@ -251,7 +274,7 @@ void sf_offer_selfexec(void)
     char *path;
     int fd;
 
-    sf_offer_read_desc(&va, &len);
+    sf_offer_read_desc(&va, &len, false);
 
     if (!seq_by_node) {
         seq_by_node = g_hash_table_new(NULL, NULL);

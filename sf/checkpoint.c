@@ -44,6 +44,7 @@
 #include "sf/track/tracker.h"  /* sf_track_validate: gate the mode at startup */
 #include "sf/perf/stacks.h"    /* sf_stacks_init: guest stack sampler sink */
 #include "sf/dump.h"           /* sf_dump_init / sf_dump_offer_hint: the dump detour */
+#include "sf/exec.h"           /* sf_exec_init / sf_exec_window_open: the exec detour */
 
 /* sf_cp reply readback for the standalone (TCG) path: snapshot/restore/cold-start
  * all return the node id now (baked into %rax before capture), so g_sf_cp_reply
@@ -297,6 +298,7 @@ static void sf_cp_machine_done(Notifier *n, void *unused)
     /* The dump detour's arming knob (plan 07-29-01 T3). After sf_stacks_init: a
      * dump-window has to be able to reach an already-armed sampler. */
     sf_dump_init();
+    sf_exec_init();
 
     /* sf-shm region: on the setup/builder run (no boot cold-start) establish the
      * predefined no_restore region host-side (register + memfd remap + stamp

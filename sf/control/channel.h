@@ -57,6 +57,13 @@ typedef enum {
      * the reply comes back. Stays parked; reply 'o' with the mask that actually
      * took effect (bits with no registered trigger are dropped). */
     SF_CTL_TRIG_MASK = 'm',
+    /* Exec detour (sf/exec.h): run the command the host already staged in the
+     * sf-shm control segment, at THIS parked snapshot node, and put the guest back
+     * here afterwards. Only valid at SF_CS_PARKED_SNAPSHOT, same reason as `D`.
+     * Unlike `D` it does NOT resume: the host gets the OFFER frame ('f' + memfd)
+     * and then this node's boundary reply, and the guest is parked right back here
+     * — so a chunked read is N x `X` with nothing in between. */
+    SF_CTL_EXEC     = 'X',
     SF_CTL_BAD      = 0,     /* unknown op */
 } SfCtlCmdKind;
 
