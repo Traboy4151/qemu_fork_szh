@@ -38,6 +38,7 @@
 #include "sf/offer.h"              /* sf_offer_boundary: SF_CP_OFFER (the 5th intent) */
 #include "sf/exec.h"               /* sf_exec_in_flight / sf_exec_park_back: the exec detour */
 #include "sf/perf/stacks.h"        /* trigger enable mask: the verb `m` */
+#include <sys/prctl.h>             /* PR_SET_DUMPABLE: abort without a core, see sf_restore_fail */
 
 /* ---- sync + state (all under sf_gate_mtx) ---- */
 static QemuMutex sf_gate_mtx;
@@ -224,6 +225,17 @@ bool sf_restore_fail(uint32_t id, const char *reason)
 
     error_report("sf-restore: fatal — aborting (policy=panic%s)",
                  pol == SF_RFP_NOTIFY ? ", notify without chardev" : "");
+    /* Die loudly but WITHOUT a core: this is the engine's own controlled verdict on a
+     * restore it already described (id + reason, right above), not the kind of failure
+     * a full-memory dump explains. The gate that exercises this path on purpose
+     * (smoke/id-restore.sh's bad-id tooth) left a 1.1 GB core per `make smoke` run
+     * otherwise — and with a guest bigger than the host's core cap that dump is
+     * truncated anyway, so it would not even carry a usable backtrace.
+     * Want the live scene instead? That is what ctl.restore_fail_policy=pause is for
+     * (vm_stop, then attach/gcore). PR_SET_DUMPABLE goes HERE and not at startup on
+     * purpose: a permanently undumpable QEMU has its /proc/<pid> owned by root, and
+     * the host reaches sf-shm through /proc/<pid>/fd (sf_controller::Shm::open_memfd). */
+    prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
     abort();
 }
 
