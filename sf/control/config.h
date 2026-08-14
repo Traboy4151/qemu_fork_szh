@@ -128,7 +128,7 @@ typedef struct {
     bool          restore_time;        /* the sf-time: line + the PMC groups */
 
     /* shm.* / dump.* / offer.* / vm.* */
-    uint32_t      shm_scn_pages;
+    uint32_t      shm_exp_pages;
     bool          shm_no_remap;
     bool          shm_save;
     bool          maps_dump;

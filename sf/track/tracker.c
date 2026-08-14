@@ -99,7 +99,7 @@ static void sf_track_arena_init(size_t total_pages)
      * candidates nor count a host-side zap of one of their leaves as spill.
      * Lockup root-fix, plan 2026-07-17-03; widened from one gfn to a range in
      * 07-29-01 T2 so the region can grow past a page. The GPA is a compile-time
-     * constant, the length is not (shm.scn_pages / the base's manifest) — it
+     * constant, the length is not (shm.exp_pages / the base's manifest) — it
      * covers the region, not the larger constant memmap= window, whose unused
      * tail is ordinary tracked RAM. Region not established yet ⇒ len 0 = "none". */
     g_ahdr->ignore_base = SF_SHM_GPA >> 12;

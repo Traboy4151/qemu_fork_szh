@@ -122,7 +122,7 @@ static void sf_exec_exit_check(Notifier *n, void *unused)
 {
     if (g_exec_in_flight) {
         error_report("sf-exec: detour still in flight at exit (node=%u) — the guest "
-                     "never answered; is this tree's sfabi too old to serve exec?",
+                     "never answered; is this tree's sf-guest too old to serve exec?",
                      g_back_to);
     }
 }

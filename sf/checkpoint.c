@@ -49,7 +49,7 @@
 /* sf_cp reply readback for the standalone (TCG) path: snapshot/restore/cold-start
  * all return the node id now (baked into %rax before capture), so g_sf_cp_reply
  * carries the active node id. The generation counter was retired — nothing read
- * it (taskchan's park() ignores its return; the scenario dispatches on its own
+ * it (taskchan's park() ignores its return; the experiment dispatches on its own
  * NO_RESTORE phase, not the sf_cp return). */
 static uint32_t g_sf_cp_reply;   /* last inl readback value (standalone path only) */
 
@@ -312,7 +312,7 @@ static void sf_cp_machine_done(Notifier *n, void *unused)
     if (!sf_config()->cold_start_on_boot) {
         sf_shm_setup();
     }
-    /* exit hook ②: the scenario segment into the store on the way out (opt-in,
+    /* exit hook ②: the experiment segment into the store on the way out (opt-in,
      * shm.save). Registered on both paths — a cold-started worker can be the
      * one producing content for the next run (T3b S6). */
     sf_shm_save_on_exit();

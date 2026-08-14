@@ -8,7 +8,7 @@
  * store, see sf_shm_path). Three packed segments: a framework-owned HEADER
  * (this file's schema, written only by QEMU), a framework control segment
  * (control word + the framework's own data — see SF_SHM_CTL_* below and
- * sf/dump.h), and a scenario segment (opaque here).
+ * sf/dump.h), and an experiment segment (opaque here).
  * The guest reads the region via /dev/mem at the fixed GPA (memmap= reserved).
  *
  * Exactly one region: the exclusion "table" is this one range. KVM's arena
@@ -18,7 +18,7 @@
  *
  * HEADER is single-source (QEMU): stamped at machine_done on the setup/builder
  * run (persisted into the base snapshot), and backfilled after cold-start in the
- * worker (its own scale). Layout MUST mirror sfabi::shm (Rust guest side) — keep
+ * worker (its own scale). Layout MUST mirror sf_layout (the shared Rust definition) — keep
  * in sync.  Clean-room: no QEMU-Nyx code.
  *
  * Include qemu/osdep.h before this header.
@@ -49,7 +49,7 @@
 #define SF_SHM_GPA        0x10000000u
 #define SF_SHM_MAX_SIZE   0x40000u
 
-/* HEADER (mirror of sfabi::shm). magic proves QEMU stamped it (guards a consumer
+/* HEADER (mirror of sf_layout). magic proves QEMU stamped it (guards a consumer
  * reading an un-set-up / mis-GPA region — reads garbage instead of silent 0).
  * `_OFF` = where the field sits inside HEADER. The layout fields make the region
  * self-describing: a consumer maps one page, reads them, then maps the whole
@@ -63,15 +63,15 @@
 #define SF_SHM_TOTAL_OFF      36u           /* u32, whole region incl. HEADER */
 #define SF_SHM_CTL_OFF_OFF    40u           /* u32 */
 #define SF_SHM_CTL_LEN_OFF    44u           /* u32 */
-#define SF_SHM_SCN_OFF_OFF    48u           /* u32 */
-#define SF_SHM_SCN_LEN_OFF    52u           /* u32 */
+#define SF_SHM_EXP_OFF_OFF    48u           /* u32 */
+#define SF_SHM_EXP_LEN_OFF    52u           /* u32 */
 
 /* Segments are packed, NOT page-aligned (only the region as a whole is —
- * sf_shm_register enforces that): [HEADER | framework control | scenario].
- * HEADER and the control segment are fixed-size, so the scenario segment starts
+ * sf_shm_register enforces that): [HEADER | framework control | experiment].
+ * HEADER and the control segment are fixed-size, so the experiment segment starts
  * at a constant too; the sizes still travel through HEADER so a consumer that
  * reads them keeps working if these change.
- * Scenario code owns [SCN_OFF, SCN_OFF+scn_len) and nothing else. */
+ * Experiment code owns [EXP_OFF, EXP_OFF+exp_len) and nothing else. */
 #define SF_SHM_HEADER_LEN     64u
 
 /* The framework control segment: a task word at the head plus small fixed fields
@@ -80,14 +80,14 @@
  * sized at 16K in the first place (plan 07-29-01 T3 measured tidb3 at 5342 B) —
  * now leaves the guest as an OFFER out of ordinary guest RAM, so the middle of
  * the segment is unused. The 16K size stays: every persisted base's HEADER and
- * the scenario segment's constant start are laid out against it, and the cost is
+ * the experiment segment's constant start are laid out against it, and the cost is
  * nil (no_restore pages, RAM only). */
 #define SF_SHM_CTL_LEN        16384u
-#define SF_SHM_SCN_OFF        (SF_SHM_HEADER_LEN + SF_SHM_CTL_LEN)
+#define SF_SHM_EXP_OFF        (SF_SHM_HEADER_LEN + SF_SHM_CTL_LEN)
 
-/* Inside the control segment (mirror of sfabi::shm's CTL_*, relative to CTL_OFF).
+/* Inside the control segment (mirror of sf_layout's CTL_*, relative to CTL_OFF).
  * The task word is framework -> guest and consume-and-clear. Layout is framework-
- * internal: both ends are framework code, the scenario API cannot reach this
+ * internal: both ends are framework code, the experiment API cannot reach this
  * segment at all. (PAYLEN/DATA — the old dump payload area at offsets 4/8 — are
  * retired, see the segment comment above; the offsets are left unassigned so a
  * stale reader shows up as zeros, not as someone else's field.) */
@@ -116,16 +116,16 @@
 /* Application word area, reserved immediately BEFORE the OFFER descriptor (same tail-placement
  * rationale as OFFER above: tail offsets anchor to SF_SHM_CTL_LEN and never move). These bytes
  * belong to the EXPERIMENT layer: host->guest u32 words such as probe arming bits, written
- * directly by the outer Rust controller (mmap of this memfd) and read by the guest's own sfabi.
+ * directly by the outer Rust controller (mmap of this memfd) and read by the guest's own sf-guest.
  * QEMU C code never touches them — the engine's only involvement is zeroing the whole segment on
  * cold-start rebuild, which is why every word in here has to treat 0 as "unset".
  *
  * Deliberately ANONYMOUS: how many words live here, what they mean and how they are encoded is
- * defined in the experiment layer (tools/exp/race-loop/scn), not in this ABI. It used to be one
+ * defined in the experiment layer (tools/exp/race-loop/common), not in this ABI. It used to be one
  * named macro per probe, i.e. the ABI grew with every experiment batch; the header now only
  * reserves the bytes, so that no framework field is ever placed on top of them.
- * Mirrors sfabi::shm's CTL_APP_LEN. */
-#define SF_SHM_CTL_APP_RESERVED  32u
+ * Mirrors sf_layout's CTL_EXP_LEN. */
+#define SF_SHM_CTL_EXP_RESERVED  32u
 #define SF_SHM_CTL_REQ_MAPS    1u    /* "dump the filtered /proc/<pid>/maps, OFFER it" */
 #define SF_SHM_CTL_REQ_EXEC    2u    /* "run the staged command, OFFER its stdout" */
 
@@ -140,7 +140,7 @@
  *   CAP/RC   guest writes, host reads.
  *   CMDLEN/CMD host writes, guest reads.
  * CAP is a capability word, NOT a request: the guest stamps it BEFORE entering the
- * outl (sfabi's stamp_exec_cap), so any guest that has reached one boundary has a
+ * outl (sf-guest's core::stamp_exec_cap), so any guest that has reached one boundary has a
  * truthful CAP standing at every stop the host can read it from. It is re-stamped on
  * each boundary rather than written once because sf_cold_rebuild_shm zeroes the whole
  * segment — and for the cold-start case the value is put back from the tree's
@@ -153,10 +153,10 @@
 #define SF_SHM_CTL_EXEC_CMD_OFF      76u    /* host: the command, no NUL terminator */
 #define SF_SHM_CTL_EXEC_CMD_MAX    4096u
 
-/* Scenario-segment size knob (pages), shm.scn_pages. Default 2 ⇒ a
+/* Experiment-segment size knob (pages), shm.exp_pages. Default 2 ⇒ a
  * 3-page region. Only the SETUP run reads it: a cold-started worker takes the
  * size from the manifest and fails loud if the env disagrees. */
-#define SF_SHM_SCN_PAGES_DEFAULT  2u
+#define SF_SHM_EXP_PAGES_DEFAULT  2u
 
 /* Full setup on the setup/builder run (machine_done, !cold_start_on_boot):
  * register + memfd remap + stamp HEADER. Persisted into the base snapshot. */
@@ -185,14 +185,14 @@ void sf_shm_stamp_header(void);
 
 /* Compose the HEADER of a @total-byte region into @hdr (SF_SHM_HEADER_LEN bytes).
  * For a caller that builds the region's initial content in a buffer: cold start
- * seeds the new memfd with [HEADER | zeroed control | stored scenario], so there
+ * seeds the new memfd with [HEADER | zeroed control | stored experiment], so there
  * is no window where a consumer could read magic == 0. */
 void sf_shm_fill_header(void *hdr, uint32_t total);
 
-/* Write the region's SCENARIO segment (SF_SHM_SCN_OFF .. end) to <dir>/shm.buf,
- * atomically (tmp+rename). THE cross-time channel for scenario content: the live
+/* Write the region's EXPERIMENT segment (SF_SHM_EXP_OFF .. end) to <dir>/shm.buf,
+ * atomically (tmp+rename). THE cross-time channel for experiment content: the live
  * backing is a memfd that dies with the process, and cold start rebuilds the
- * region from this file's length and seeds the scenario segment from its bytes.
+ * region from this file's length and seeds the experiment segment from its bytes.
  *
  * HEADER and the framework control segment are deliberately NOT stored. HEADER is
  * QEMU's alone (stamped per run, per worker scale) — storing it would create a
@@ -209,7 +209,7 @@ int sf_shm_save(const char *dir);
  * way out (T3b hook ②). Opt-in via shm.save, default OFF, because
  * cold-start prefers a worker's own private copy over the base's: a worker that
  * saved on exit would hand the next run of the same private dir its own stale
- * scenario segment, silently. Exactly the builder-class instances turn it on. */
+ * experiment segment, silently. Exactly the builder-class instances turn it on. */
 void sf_shm_save_on_exit(void);
 
 /*

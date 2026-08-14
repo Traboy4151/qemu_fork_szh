@@ -57,7 +57,7 @@
 #define SF_ST_NPAGES    4096
 #define SF_ST_WATCH     64      /* subset checked in the plain correctness case */
 
-/* Scenario-segment marker of the sf-shm cold-start case ("SFRN"), and the poison
+/* Experiment-segment marker of the sf-shm cold-start case ("SFRN"), and the poison
  * for the segments that must NOT come back from the store. */
 #define SF_ST_SHM_MARKER  0x4e525346U
 #define SF_ST_SHM_POISON  0xdeadbeefU
@@ -1676,7 +1676,7 @@ static void sf_selftest_cold_start(Monitor *mon, bool *all_ok)
         root = root->parent;
     }
     /* §4.2-3 + T3b teeth: the NO_RESTORE region must survive persist → cold-start
-     * with its SCENARIO segment flowing from the store's shm.buf, while the
+     * with its EXPERIMENT segment flowing from the store's shm.buf, while the
      * framework's own segments (HEADER, control) do NOT. The region lives at the
      * fixed SF_SHM_GPA and is memfd-backed by sf_shm_setup — the same path
      * production takes, since that constant plus shm.buf's length are all
@@ -1690,7 +1690,7 @@ static void sf_selftest_cold_start(Monitor *mon, bool *all_ok)
     /* Written AFTER the root snapshot, so root.ram holds the pre-write value:
      * reading this back post cold-start proves the content came from the store,
      * not from the restored RAM. */
-    *(uint32_t *)(hx + SF_SHM_SCN_OFF) = SF_ST_SHM_MARKER;
+    *(uint32_t *)(hx + SF_SHM_EXP_OFF) = SF_ST_SHM_MARKER;
 
     if (sf_snap_persist(root, dir, NULL, &err) < 0) {
         report(mon, all_ok, "8 cold-start", false, error_get_pretty(err));
@@ -1742,17 +1742,17 @@ static void sf_selftest_cold_start(Monitor *mon, bool *all_ok)
         snprintf(buf, sizeof(buf), "host=0x%" PRIx64 " want=%p size=%" PRIu64
                  " want=%" PRIu64, rh, want, rs, shm_size);
         report(mon, all_ok, "8 shm region rebuilt from gpa+store", excl_ok, buf);
-        /* Segment-wise: the scenario marker beats root.ram (pre-write value) and
+        /* Segment-wise: the experiment marker beats root.ram (pre-write value) and
          * the live memfd, while HEADER comes back stamped by QEMU and the control
          * segment comes back zeroed. */
-        uint32_t scn = *(uint32_t *)(hx + SF_SHM_SCN_OFF);
+        uint32_t exp = *(uint32_t *)(hx + SF_SHM_EXP_OFF);
         uint32_t magic = *(uint32_t *)hx;
         uint32_t ctl = *(uint32_t *)(hx + SF_SHM_HEADER_LEN);
-        bool content_ok = scn == SF_ST_SHM_MARKER && magic == SF_SHM_MAGIC && !ctl;
-        snprintf(buf, sizeof(buf), "scn=0x%08x want=0x%08x magic=0x%08x want=0x%08x "
+        bool content_ok = exp == SF_ST_SHM_MARKER && magic == SF_SHM_MAGIC && !ctl;
+        snprintf(buf, sizeof(buf), "exp=0x%08x want=0x%08x magic=0x%08x want=0x%08x "
                  "ctl=0x%08x want=0 (0x%08x = whole region stored / stale memfd)",
-                 scn, SF_ST_SHM_MARKER, magic, SF_SHM_MAGIC, ctl, SF_ST_SHM_POISON);
-        report(mon, all_ok, "8 scenario segment from store, HEADER/control not",
+                 exp, SF_ST_SHM_MARKER, magic, SF_SHM_MAGIC, ctl, SF_ST_SHM_POISON);
+        report(mon, all_ok, "8 experiment segment from store, HEADER/control not",
                content_ok, buf);
     }
 

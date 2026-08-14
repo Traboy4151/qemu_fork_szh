@@ -100,8 +100,8 @@ int sf_shm_save(const char *dir)
 {
     uint64_t host, size;
     GError *gerr = NULL;
-    uint8_t *scn;
-    size_t scn_len;
+    uint8_t *exp;
+    size_t exp_len;
     char *path;
     ssize_t got;
     int fd, ret = -1;
@@ -115,28 +115,28 @@ int sf_shm_save(const char *dir)
         error_report("sf-shm: save: region has no memfd backing");
         return -1;
     }
-    scn_len = size - SF_SHM_SCN_OFF;
-    scn = g_malloc(scn_len);
+    exp_len = size - SF_SHM_EXP_OFF;
+    exp = g_malloc(exp_len);
     path = sf_shm_path(dir);
-    got = pread(fd, scn, scn_len, SF_SHM_SCN_OFF);
-    if (got != (ssize_t)scn_len) {
-        error_report("sf-shm: save: read scenario segment (%zd/%zu): %s",
-                     got, scn_len, strerror(errno));
+    got = pread(fd, exp, exp_len, SF_SHM_EXP_OFF);
+    if (got != (ssize_t)exp_len) {
+        error_report("sf-shm: save: read experiment segment (%zd/%zu): %s",
+                     got, exp_len, strerror(errno));
         goto out;
     }
     /* g_file_set_contents is tmp+rename: a torn shm.buf would fail every worker
      * cold-starting off this store. */
-    if (!g_file_set_contents(path, (const char *)scn, scn_len, &gerr)) {
+    if (!g_file_set_contents(path, (const char *)exp, exp_len, &gerr)) {
         error_report("sf-shm: save: write %s: %s", path, gerr->message);
         g_error_free(gerr);
         goto out;
     }
-    fprintf(stderr, "sf-shm: saved scenario segment (%zu bytes) -> %s\n",
-            scn_len, path);
+    fprintf(stderr, "sf-shm: saved experiment segment (%zu bytes) -> %s\n",
+            exp_len, path);
     ret = 0;
 out:
     g_free(path);
-    g_free(scn);
+    g_free(exp);
     return ret;
 }
 
@@ -146,7 +146,7 @@ static void sf_shm_save_exit(Notifier *n, void *unused)
 
     if (!dir[0]) {
         error_report("sf-shm: shm.save is set but there is no snap.private_dir — "
-                     "the scenario segment was NOT saved");
+                     "the experiment segment was NOT saved");
         return;
     }
     sf_shm_save(dir);   /* reports its own failures; an exit hook must not abort */
@@ -220,18 +220,18 @@ int sf_shm_remap(const void *seed, bool map_fixed, Error **errp)
 
 /* ---- region setup + HEADER ---- */
 
-/* Whole-region size for @scn_pages scenario pages: the three packed segments,
+/* Whole-region size for @exp_pages experiment pages: the three packed segments,
  * rounded up to a page (sf_shm_register requires page granularity). exit()s
  * rather than clamping if it would not fit the constant memmap= window — a
- * silently smaller region is a scenario writing past the reserved area. */
-static uint32_t sf_shm_total_for(uint32_t scn_pages)
+ * silently smaller region is an experiment writing past the reserved area. */
+static uint32_t sf_shm_total_for(uint32_t exp_pages)
 {
     size_t psize = qemu_real_host_page_size();
-    uint64_t total = ROUND_UP(SF_SHM_SCN_OFF + (uint64_t)scn_pages * psize, psize);
+    uint64_t total = ROUND_UP(SF_SHM_EXP_OFF + (uint64_t)exp_pages * psize, psize);
 
-    if (scn_pages == 0 || total > SF_SHM_MAX_SIZE) {
-        error_report("sf-shm: shm.scn_pages=%u ⇒ %" PRIu64 " bytes, outside "
-                     "(0, %u] (the memmap= window)", scn_pages, total,
+    if (exp_pages == 0 || total > SF_SHM_MAX_SIZE) {
+        error_report("sf-shm: shm.exp_pages=%u ⇒ %" PRIu64 " bytes, outside "
+                     "(0, %u] (the memmap= window)", exp_pages, total,
                      SF_SHM_MAX_SIZE);
         exit(1);
     }
@@ -246,7 +246,7 @@ void sf_shm_fill_header(void *hdr_out, uint32_t total)
     uint64_t khz = c->tsc_khz;
     uint32_t ppm = c->scale_ppm;
     uint32_t ctl_off = SF_SHM_HEADER_LEN, ctl_len = SF_SHM_CTL_LEN;
-    uint32_t scn_off = SF_SHM_SCN_OFF, scn_len = total - SF_SHM_SCN_OFF;
+    uint32_t exp_off = SF_SHM_EXP_OFF, exp_len = total - SF_SHM_EXP_OFF;
     char str[SF_SHM_SCALE_STR_LEN];
 
     memset(p, 0, SF_SHM_HEADER_LEN);
@@ -260,15 +260,15 @@ void sf_shm_fill_header(void *hdr_out, uint32_t total)
     memcpy(p + SF_SHM_TOTAL_OFF, &total, sizeof(total));
     memcpy(p + SF_SHM_CTL_OFF_OFF, &ctl_off, sizeof(ctl_off));
     memcpy(p + SF_SHM_CTL_LEN_OFF, &ctl_len, sizeof(ctl_len));
-    memcpy(p + SF_SHM_SCN_OFF_OFF, &scn_off, sizeof(scn_off));
-    memcpy(p + SF_SHM_SCN_LEN_OFF, &scn_len, sizeof(scn_len));
+    memcpy(p + SF_SHM_EXP_OFF_OFF, &exp_off, sizeof(exp_off));
+    memcpy(p + SF_SHM_EXP_LEN_OFF, &exp_len, sizeof(exp_len));
 }
 
 /* Stamp HEADER into both views of the region. Writing @host is enough in the
  * normal case (it IS the memfd, MAP_FIXED), but under the shm.no_remap tooth
  * it is not — and that tooth isolates the remap, not the HEADER's reachability:
  * a control process must still be able to read the layout out of the memfd
- * (it does, to find the scenario segment) and then observe that its write does
+ * (it does, to find the experiment segment) and then observe that its write does
  * not reach the guest. Same bytes twice in the normal case, harmless. */
 static void sf_shm_write_header(void *host, uint32_t total)
 {
@@ -286,7 +286,7 @@ static void sf_shm_write_header(void *host, uint32_t total)
 void sf_shm_stamp_header(void)
 {
     void *host = sf_gpa_to_host(SF_SHM_GPA);
-    uint32_t scn_pages = sf_config()->shm_scn_pages;
+    uint32_t exp_pages = sf_config()->shm_exp_pages;
 
     if (!host) {
         error_report("sf-shm: GPA 0x%x not in RAM at stamp", SF_SHM_GPA);
@@ -296,10 +296,10 @@ void sf_shm_stamp_header(void)
      * the worker takes it from there. A knob that disagrees would silently do
      * nothing — the exact "same site, different run" divergence the knob is
      * least likely to be suspected of. */
-    if (scn_pages && sf_shm_total_for(scn_pages) != sf_shm_len) {
-        error_report("sf-shm: shm.scn_pages=%u contradicts the base's region "
+    if (exp_pages && sf_shm_total_for(exp_pages) != sf_shm_len) {
+        error_report("sf-shm: shm.exp_pages=%u contradicts the base's region "
                      "(%" PRIu64 " bytes); the size is fixed when the base is built",
-                     scn_pages, sf_shm_len);
+                     exp_pages, sf_shm_len);
         exit(1);
     }
     sf_shm_write_header(host, (uint32_t)sf_shm_len);
@@ -307,9 +307,9 @@ void sf_shm_stamp_header(void)
 
 void sf_shm_setup(void)
 {
-    uint32_t scn_pages = sf_config()->shm_scn_pages;
-    uint32_t total = sf_shm_total_for(scn_pages ? scn_pages
-                                                : SF_SHM_SCN_PAGES_DEFAULT);
+    uint32_t exp_pages = sf_config()->shm_exp_pages;
+    uint32_t total = sf_shm_total_for(exp_pages ? exp_pages
+                                                : SF_SHM_EXP_PAGES_DEFAULT);
     void *host = sf_gpa_to_host(SF_SHM_GPA);
     Error *err = NULL;
     /* shm.no_remap = S5 tooth: create+seed the memfd but skip MAP_FIXED, so a
@@ -321,7 +321,7 @@ void sf_shm_setup(void)
     if (!host || !sf_gpa_to_host(SF_SHM_GPA + total - 1)) {
         /* A guest small enough to miss the window is a misconfiguration (the
          * memmap= reservation and this GPA are constants); continuing would
-         * boot a region-less QEMU whose first symptom is a scenario probe
+         * boot a region-less QEMU whose first symptom is an experiment probe
          * reading magic=0 from inside the guest. */
         error_report("sf-shm: [0x%x, 0x%x) not in RAM", SF_SHM_GPA,
                      SF_SHM_GPA + total);
@@ -331,15 +331,15 @@ void sf_shm_setup(void)
 
     /* Back the region with a memfd, seeded from the bytes already there. Needs no
      * workdir, so it is unconditional: an out-of-process controller reaches the
-     * scenario segment through /proc/<pid>/fd, and persist carries the content
-     * into the store for cold start. Every scenario depends on that channel —
+     * experiment segment through /proc/<pid>/fd, and persist carries the content
+     * into the store for cold start. Every experiment depends on that channel —
      * fail loud. */
     if (sf_shm_remap(host, map_fixed, &err) < 0) {
         error_report("sf-shm: remap failed: %s", error_get_pretty(err));
         exit(1);
     }
     sf_shm_write_header(host, total);
-    fprintf(stderr, "sf-shm: region gpa=0x%x size=%u scn=[%u,+%u) host=%p scale=%s\n",
-            SF_SHM_GPA, total, SF_SHM_SCN_OFF, total - SF_SHM_SCN_OFF, host,
+    fprintf(stderr, "sf-shm: region gpa=0x%x size=%u exp=[%u,+%u) host=%p scale=%s\n",
+            SF_SHM_GPA, total, SF_SHM_EXP_OFF, total - SF_SHM_EXP_OFF, host,
             sf_config()->scale_str);
 }

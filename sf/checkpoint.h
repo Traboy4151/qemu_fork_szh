@@ -2,8 +2,8 @@
  * sf/checkpoint — guest→host CHECKPOINT channel ABI.
  *
  * Authoritative for the command codes; the guest side mirrors them in exactly two
- * places — tools/sf/sfabi/csrc/sfabi.h (C: both static probes) and
- * tools/sf/sfabi/src/lib.rs (Rust). Keep them in sync.
+ * places — tools/sf/guest/csrc/sfabi.h (C: both static probes) and
+ * tools/sf/guest/src/abi.rs (Rust). Keep them in sync.
  */
 #ifndef SF_CHECKPOINT_H
 #define SF_CHECKPOINT_H

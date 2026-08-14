@@ -6,7 +6,7 @@
  *
  *   host stages cmd_len+cmd in the sf-shm control segment and sends `X` at a parked
  *   snapshot node -> QEMU writes the control word and marks a detour in flight ->
- *   continue -> the guest's framework service (sfabi::service) runs the command with
+ *   continue -> the guest's framework service (sf_guest::core) runs the command with
  *   its stdout on a memfd, mmaps it and stages (VA,len) -> OFFER -> the gate routes
  *   it to whichever sink is configured (memfd hand-off, or offer.dir self-exec)
  *   -> sf_exec_park_back: RESTORE back to the node, then park there.

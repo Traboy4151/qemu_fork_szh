@@ -133,12 +133,12 @@ static char *sf_shm_store_lookup(const char *overlay, const char *base)
  * Both halves come from constants plus the store file, no manifest record:
  *   where — SF_SHM_GPA is a compile-time constant (the guest's memmap= window is
  *           literal too), so sf_gpa_to_host resolves the host address directly;
- *   how big — shm.buf holds exactly the scenario segment, so the whole region is
- *           ROUND_UP(SF_SHM_SCN_OFF + file length).
+ *   how big — shm.buf holds exactly the experiment segment, so the whole region is
+ *           ROUND_UP(SF_SHM_EXP_OFF + file length).
  * The seed is the three segments: a freshly stamped HEADER (QEMU is its only
  * source, and building it into the seed leaves no window where the region reads
  * magic == 0), a zeroed framework control segment (its consume-and-clear
- * instructions must not cross time), and the stored scenario segment.
+ * instructions must not cross time), and the stored experiment segment.
  *
  * fail-loud (07-29-01 T4): every tree is expected to carry the region, so a
  * missing or unusable store copy is a broken tree, not a case to skip. Silently
@@ -166,7 +166,7 @@ static int sf_cold_rebuild_shm(const char *overlay, const char *base, Error **er
         g_free(path);
         return -1;
     }
-    size = ROUND_UP(SF_SHM_SCN_OFF + (uint64_t)len, psize);
+    size = ROUND_UP(SF_SHM_EXP_OFF + (uint64_t)len, psize);
     if (!len || size > SF_SHM_MAX_SIZE || !host ||
         !sf_gpa_to_host(SF_SHM_GPA + size - 1)) {
         error_setg(errp, "sf_cold_start: %s is %zu bytes ⇒ a %" PRIu64
@@ -179,7 +179,7 @@ static int sf_cold_rebuild_shm(const char *overlay, const char *base, Error **er
     }
     seed = g_malloc0(size);
     sf_shm_fill_header(seed, (uint32_t)size);
-    memcpy(seed + SF_SHM_SCN_OFF, content, len);
+    memcpy(seed + SF_SHM_EXP_OFF, content, len);
     sf_shm_register((uint64_t)(uintptr_t)host, size);
     ret = sf_shm_remap(seed, true, errp);
     if (ret == 0) {
@@ -296,7 +296,7 @@ int sf_cold_start(const char *common_dir, const char *private_dir,
      * before restore: the region is registered once per process by sf_shm_setup()
      * at machine_done, which a cold-starting worker never runs, and the block
      * remap above blew away any existing backing (plan 04 §2.4 order ①). Without
-     * it the worker has no excluded region and restore rolls back its scenario
+     * it the worker has no excluded region and restore rolls back its experiment
      * segment (§4.2-3). */
     if (sf_cold_rebuild_shm(overlay_dir, base_dir, errp) < 0) {
         goto out;
