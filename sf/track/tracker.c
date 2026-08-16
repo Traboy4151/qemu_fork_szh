@@ -598,7 +598,7 @@ void sf_track_invalidate(void *target)
 #ifdef __x86_64__
 /* Non-temporal (streaming) stores for the destination pages, skipping the
  * write-allocate RFO read of every destination line. Default ON — production
- * is high-C where it nets races/s 1.30–1.50× (grid3); track.apply_nt=0 opts out
+ * is high-C where it nets rounds/s 1.30–1.50× (grid3); track.apply_nt=0 opts out
  * for low-C diagnostic runs, where the guest-first-read tax makes it a small
  * net loss (plan 2026-07-14-02 / tag sf-restore-perf). */
 static bool sf_apply_nt(void)

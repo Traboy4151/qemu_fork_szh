@@ -680,7 +680,7 @@ SfSnapNode *sf_snap_build_diff(SfSnapNode *parent, bool activate,
  * (idempotent: same src for the same dst). Left unoptimized only because
  * cross-node is the non-hot rebuild path; its speed is UNMEASURED. Redesign per
  * roadmap I.4 (reference Agamotto) when it turns hot or R5 shows it drags
- * races/s — not with a bolt-on dedup. */
+ * rounds/s — not with a bolt-on dedup. */
 static size_t sf_push_path_pages(SfSnapNode *target, const SfRamStore *s,
                                  SfPlanPage *out)
 {
