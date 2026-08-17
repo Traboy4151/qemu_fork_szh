@@ -93,11 +93,9 @@ uint32_t sf_cp_guest_arg(void)
     return kvm_enabled() ? (uint32_t)sf_kvm_get_rbx(current_cpu) : 0;
 }
 
-/* Retired 2026-08-06: SF_EXIT_DUMP (flat 4GiB RAM dump at the EXIT boundary, read
- * back as a faked single-root tree). The terminal state now comes from an ordinary
- * checkpoint boundary the guest yields BEFORE it asks to exit — the host takes `S`
- * there and gets a MB-sized diff node the microscope reads on its main path. See
- * tools/sf/doc/usage/control.md「exit」; the EXIT verb is untouched. */
+/* Terminal state capture: the guest yields an ordinary checkpoint boundary BEFORE
+ * it asks to exit — the host takes `S` there and gets a MB-sized diff node the
+ * microscope reads on its main path. See tools/sf/doc/usage/control.md「exit」. */
 
 bool sf_cp_execute_and_reply(uint32_t val)
 {
