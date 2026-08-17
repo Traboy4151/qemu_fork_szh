@@ -41,7 +41,7 @@
 #include "sf/kvm_tsc.h"        /* sf_kvm_put_rax (outl reply in %rax, Nyx-style) */
 #include "sf/snap/node.h"      /* sf_active */
 #include "sf/shm.h"            /* sf_shm_setup / sf_shm_stamp_header */
-#include "sf/track/tracker.h"  /* sf_track_validate: gate the mode at startup */
+#include "sf/track/tracker.h"  /* sf_track_validate + arena presetup at startup */
 #include "sf/perf/stacks.h"    /* sf_stacks_init: guest stack sampler sink */
 #include "sf/dump.h"           /* sf_dump_init / sf_dump_offer_hint: the dump detour */
 #include "sf/exec.h"           /* sf_exec_init: the exec detour's exit check */
@@ -276,6 +276,12 @@ static void sf_cp_machine_done(Notifier *n, void *unused)
      * has run yet, so an unsupported mode dies at startup instead of yielding
      * numbers under a mode nobody selected. */
     sf_track_validate();
+
+    /* wp-cold: register the arena now, so the kernel's 4K-leaf gate covers the
+     * guest from its first NPT fault. Must precede any guest instruction —
+     * leaves built before this are 2 MiB under host THP and REPROTECT_ALL
+     * cannot split them. Arming still happens at the first snapshot. */
+    sf_track_arena_register();
 
     memory_region_init_io(&sf_cp_io, NULL, &sf_cp_ops, NULL,
                           "sf-checkpoint", SF_CP_PORT_SIZE);

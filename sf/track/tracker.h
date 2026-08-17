@@ -96,6 +96,17 @@ const char *sf_track_mode_name(SfTrackMode m);
  */
 void sf_track_validate(void);
 
+/*
+ * wp-cold only: register the kernel arena at machine_init_done, before the
+ * guest's first instruction. That turns on the kernel's 4K-leaf gate for every
+ * NPT fault the guest ever takes; arming (REPROTECT_ALL) still waits for the
+ * first snapshot. Called right after sf_track_validate — see tracker.c for why
+ * a late registration cannot work (REPROTECT_ALL write-protects leaves but does
+ * not split them, so host-THP-built 2 MiB leaves survive and trip the kernel's
+ * 4K-only invariant). No-op in the other modes.
+ */
+void sf_track_arena_register(void);
+
 /* D-bit backends (WP_COLD/NPT_SCAN): pages stay writable, dirty harvested via the
  * NPT D-bit ioctls — no dirty ring, no per-round reprotect. */
 static inline bool sf_track_dbit(SfTrackMode m)

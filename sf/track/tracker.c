@@ -18,6 +18,8 @@
 #include "system/kvm.h"
 #include "system/memory.h"
 #include "system/address-spaces.h"
+#include "system/ramblock.h"     /* sf_track_arena_register: total guest pages */
+#include "system/ramlist.h"
 #include "sf/track/tracker.h"
 #include "sf/shm.h"              /* SF_SHM_GPA + sf_shm_len: the arena ignore range */
 #include "sf/control/config.h"   /* the track.* / vm.mlock rows of the config table */
@@ -117,6 +119,49 @@ static void sf_track_arena_init(size_t total_pages)
      * skip-harvest flag if a future workload shows otherwise. */
     g_round = 0;
     g_wp_target = NULL;
+}
+
+/*
+ * Register the arena for the whole process lifetime, from machine_init_done on
+ * (sf/checkpoint.c, right after sf_track_validate) — wp-cold only.
+ *
+ * The kernel's 4K-leaf gate is exactly "kvm->sf_arena_kaddr != NULL":
+ * kvm_mmu_hugepage_adjust() returns early when the arena is registered, so
+ * every NPT fault builds a 4K leaf. Arming is a separate, later thing (the
+ * fault/host-write hooks only fire once REPROTECT_ALL has published
+ * sf_round_bmap), so registering this early has no other effect.
+ *
+ * It has to be this early because REPROTECT_ALL write-protects leaves but does
+ * NOT split them: any 2 MiB leaf built before the first snapshot survives as a
+ * read-only 2 MiB leaf, and the next write to it hits the kernel's
+ * KVM_BUG_ON(level != PG_LEVEL_4K). Host THP backing guest RAM makes those
+ * leaves the normal case, not a corner case.
+ *
+ * Registration is per-VM state the kernel replaces cleanly, so the re-register
+ * sf_track_arena_init() does at each arm is a no-op for the gate; only the hdr
+ * contents (ignore range, cap) get refreshed there.
+ */
+void sf_track_arena_register(void)
+{
+    size_t psize = qemu_real_host_page_size();
+    size_t cap = 0;
+    RAMBlock *block;
+
+    if (sf_track_mode() != SF_WP_COLD) {
+        return;   /* other modes never register an arena — behaviour unchanged */
+    }
+    WITH_RCU_READ_LOCK_GUARD() {
+        RAMBLOCK_FOREACH(block) {
+            if (block->host && block->used_length) {
+                cap += DIV_ROUND_UP(block->used_length, psize);
+            }
+        }
+    }
+    if (!cap) {
+        error_report("sf: wp-cold arena registration found no guest RAM");
+        abort();
+    }
+    sf_track_arena_init(cap);
 }
 
 /* Stage A per-round doorbell (plan 2026-07-16-03). The kernel owns the candidate
@@ -410,6 +455,10 @@ void sf_track_begin(const SfBlockReg *blocks, size_t n_blocks,
              * and nothing for a dirty ring to steal (the old wp-cold/ring
              * incompatibility is root-fixed; a ring in the accel just idles). */
             g_armed = true;
+            /* Re-init over the presetup registration: same arena, but sized to
+             * the block registry and with the hdr refreshed (the sf-shm ignore
+             * range is only known once the region exists, i.e. after presetup).
+             * The 4K gate has been on since machine_init_done either way. */
             sf_track_arena_init(cap);
             /* Baseline discard: one doorbell to drop anything appended between
              * arena registration and now (n_cand=0). sf_track_set_active(active)
@@ -466,7 +515,13 @@ void sf_track_end(void)
     if (g_armed) {
         SfTrackMode mode = sf_track_mode();
         if (mode == SF_WP_COLD) {
-            sf_kvm_arena_teardown();   /* unpin; re-armed by the next begin */
+            sf_kvm_arena_teardown();   /* unpin + kernel-side disarm (bmap NULL) */
+            /* Teardown also clears sf_arena_kaddr, i.e. it switches the 4K-leaf
+             * gate off. Put it straight back: between a tree teardown and the
+             * next arm the guest may run, and any 2 MiB leaf built in that
+             * window is one REPROTECT_ALL cannot split. Registering leaves the
+             * hooks disarmed, same as at presetup. */
+            sf_track_arena_register();
             g_free(g_wp_plan);
             g_wp_plan = NULL;
             g_wp_plan_cap = 0;
