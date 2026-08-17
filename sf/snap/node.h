@@ -40,7 +40,9 @@ typedef uint64_t SfPageKey;
  * reserved id 0 (worker 0, local 0); a non-root node built by worker W gets
  * worker_id = W. Multi-worker trees branched off the same base then never
  * collide, and a controller-side treelib can merge them without renumbering
- * (snapshot-tree.md «跨 worker» 的 id 复合段). Bit split 8/24 → 256 workers × 16M locals.
+ * (snapshot-tree.md «跨 worker» 的 id 复合段). Bit split 8/24 → 255 workers × 16M
+ * locals: SF_ID_MAX_WORKER is the 8-bit MASK and is used as an exclusive bound,
+ * so the legal worker ids are 0..254 (vm.worker_id refuses 255 at startup).
  */
 #define SF_ID_WORKER_BITS 8
 #define SF_ID_LOCAL_BITS  24

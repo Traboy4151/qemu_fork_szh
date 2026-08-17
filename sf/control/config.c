@@ -7,6 +7,8 @@
 #include "qemu/error-report.h"
 #include "qapi/error.h"
 #include "sf/control/config.h"
+#include "sf/snap/node.h"      /* SF_ID_MAX_WORKER: vm.worker_id's upper bound */
+#include "sf/track/tracker.h"  /* SfTrackMode: the track.mode row's .vals order */
 
 static SfConfig sf_cfg;
 static bool sf_cfg_loaded;
@@ -36,6 +38,7 @@ typedef struct {
     size_t      cap;        /* SF_T_STR: sizeof(that field) */
     const char *vals;       /* SF_T_ENUM: "a|b|c", position = enum value */
     int64_t     min;        /* SF_T_I64 lower bound; 0 unless the row says otherwise */
+    uint64_t    max;        /* SF_T_U32/U64 upper bound; 0 = the type's own limit */
     const char *help;
     char       *cur;        /* value in effect, as written (for `sf_config`) */
     char       *src;        /* where that value came from (see item_set) */
@@ -79,8 +82,8 @@ static SfCfgItem sf_cfg_table[] = {
       .dst = &sf_cfg.restore_fail_policy, .vals = "panic|notify|pause",
       .help = "a failed restore is fatal to the run and never a guest-visible sentinel, so this only picks HOW it dies: panic = report + abort (see ctl.fatal_exit_code), notify = reply SF_ST_ERROR and stay parked so the host can act, falling back to panic when no sfctl chardev is attached, pause = deferred vm_stop for HMP/gdb triage, after which the guest leaves the park and the control pipe is effectively dead" },
     { .key = "ctl.fatal_exit_code", .type = SF_T_U32, .def = "0", .runtime = true,
-      .dst = &sf_cfg.fatal_exit_code,
-      .help = "caller declares THIS run's restore failure is expected: end with exit(<code>) instead of abort(), so no core is written and the code doubles as the gate's verdict (0 = off, abort as usual, which is what an UNDECLARED fatal wants). Reaches only the restore-failure path, and only under the panic policy; exit() keeps the low 8 bits, so stay under 256" },
+      .dst = &sf_cfg.fatal_exit_code, .max = 255,
+      .help = "caller declares THIS run's restore failure is expected: end with exit(<code>) instead of abort(), so no core is written and the code doubles as the gate's verdict (0 = off, abort as usual, which is what an UNDECLARED fatal wants). Reaches only the restore-failure path, and only under the panic policy. 1..255: exit() keeps the low 8 bits, so 256 would end the process with 0 — a fatal reported as success — and is refused here" },
 
     /* ---- vm.*: how the process/machine is built. The two time-base rows are
      * recorded into the sf-shm HEADER for the experiment side; what actually
@@ -92,8 +95,8 @@ static SfCfgItem sf_cfg_table[] = {
       .dst = &sf_cfg.scale_ppm,
       .help = "perceived-time scale (1 = matched), stamped into the HEADER both as ppm and as the raw string. QEMU only records it; the launcher is what multiplies it into -cpu tsc-frequency and what bounds how far it may go" },
     { .key = "vm.worker_id", .type = SF_T_U32, .def = "0", .runtime = false,
-      .dst = &sf_cfg.worker_id,
-      .help = "this process' worker identity 0..254 — the high field of every node id it mints, and 0 additionally declares the tree COMMON (a persist skips a common prefix). Enforced lazily at the first node id, so an out-of-range value aborts there rather than at startup" },
+      .dst = &sf_cfg.worker_id, .max = SF_ID_MAX_WORKER - 1,
+      .help = "this process' worker identity 0..254 — the high field of every node id it mints, and 0 additionally declares the tree COMMON (a persist skips a common prefix). Out of range refuses to start, whether or not this run ever touches the snapshot tree" },
     { .key = "vm.mlock", .type = SF_T_BOOL, .def = "0", .runtime = false,
       .dst = &sf_cfg.mlock,
       .help = "declare that the launcher pinned guest RAM (-overcommit mem-lock). Nothing here verifies the claim; track.spill_teeth is what turns it into an assertion, probing that a madvise-class zap really is refused (one succeeding means the pinning is absent, and aborts)" },
@@ -120,9 +123,9 @@ static SfCfgItem sf_cfg_table[] = {
     { .key = "track.evict_after", .type = SF_T_U32, .def = "64", .runtime = true,
       .dst = &sf_cfg.evict_after,
       .help = "wp-cold: write-protect a candidate again once it has stayed clean for MORE than this many rounds, dropping it from the arena so the next write re-faults it in (0 = never evict). Set below the workload's burst cadence it turns into an evict storm; the default sits well above the cadences seen so far" },
-    { .key = "track.spill_teeth", .type = SF_T_I64, .def = "-1", .runtime = true,
-      .dst = &sf_cfg.spill_teeth, .min = -1,
-      .help = "tooth, wp-cold only: at the Nth doorbell, mprotect-zap every candidate's NPT leaf to force a spill (-1 and 0 both = off; an empty candidate set means it silently does not bite). Under vm.mlock it first probes that a madvise-class zap really is refused" },
+    { .key = "track.spill_teeth", .type = SF_T_I64, .def = "0", .runtime = true,
+      .dst = &sf_cfg.spill_teeth,
+      .help = "tooth, wp-cold only: at the Nth doorbell, mprotect-zap every candidate's NPT leaf to force a spill (doorbells count from 1, so 0 = off; an empty candidate set means it silently does not bite). Under vm.mlock it first probes that a madvise-class zap really is refused" },
     { .key = "track.ring_debug", .type = SF_T_BOOL, .def = "0", .runtime = true,
       .dst = &sf_cfg.ring_debug,
       .help = "diagnostic, ring modes only: an sf-ring: line per vCPU per collect and per non-empty mark, plus a warning whenever KVM's reset count disagrees with sf's either way" },
@@ -184,7 +187,7 @@ static SfCfgItem sf_cfg_table[] = {
       .help = "resume a cold-start at whatever RIP the snapshot holds and re-execute the instruction there, instead of requiring an `out %eax,(%dx)` opcode to step over. A snapshot not taken at a checkpoint outl is a suspect snapshot, so the default refuses it" },
     { .key = "snap.cp_skip_device", .type = SF_T_STR, .def = "", .runtime = true,
       .dst = sf_cfg.cp_skip_device, .cap = sizeof(sf_cfg.cp_skip_device),
-      .help = "tooth, GUEST-driven restores only (a host `r` or a cold-start ignores it without a word): exactly ONE device-replay skip token, skip-mblock=N / skip-get=N / skip-pre=N / skip-post=N with decimal N; empty or unparsable = replay everything" },
+      .help = "tooth, GUEST-driven restores only: exactly ONE device-replay skip token, skip-mblock=N / skip-get=N / skip-pre=N / skip-post=N with decimal N; empty = replay everything. Any restore that cannot carry the skip (a host `r`, a cold-start, an unparsable token, a node with no captured device tables) is fatal rather than a quiet full replay — a tooth that does not bite would turn the gate green for the wrong reason" },
     { .key = "snap.cp_skip_tsc", .type = SF_T_BOOL, .def = "0", .runtime = true,
       .dst = &sf_cfg.cp_skip_tsc,
       .help = "tooth: skip the TSC refreeze at the end of restore AND of snapshot (proves the T-TSC gate bites)" },
@@ -206,9 +209,9 @@ static SfCfgItem sf_cfg_table[] = {
     { .key = "snap.tripwire", .type = SF_T_ENUM, .def = "abort", .runtime = true,
       .dst = &sf_cfg.tripwire_abort, .vals = "count|abort",
       .help = "a host write reaching snapshot RAM once the tripwire is armed, i.e. once a tree exists: abort, or just count + log. Such a write bypasses dirty tracking and silently loses the page from the next snapshot, hence abort by default" },
-    { .key = "snap.tripwire_teeth", .type = SF_T_I64, .def = "-1", .runtime = true,
-      .dst = &sf_cfg.tripwire_teeth, .min = -1,
-      .help = "tooth: at the Nth drain — a process-wide counter that saves, restores and dirty-ring-full exits all advance, so N is not a restore number — host-write gpa 0x100000 through the memory API, which must trip the tripwire (-1 and 0 both = off)" },
+    { .key = "snap.tripwire_teeth", .type = SF_T_I64, .def = "0", .runtime = true,
+      .dst = &sf_cfg.tripwire_teeth,
+      .help = "tooth: at the Nth drain — a process-wide counter that saves, restores and dirty-ring-full exits all advance, so N is not a restore number — host-write gpa 0x100000 through the memory API, which must trip the tripwire (drains count from 1, so 0 = off)" },
 
     /* ---- perf.*: stack sampling / symbol tables / PMC. perf.out unset disarms
      * the sampler and with it every perf.* row below except restore_time,
@@ -392,6 +395,11 @@ static int item_set(SfCfgItem *it, const char *val, const char *src, Error **err
             error_setg(errp, "%s=%s invalid (want an unsigned integer)", it->key, val);
             return -1;
         }
+        if (it->max && u > it->max) {
+            error_setg(errp, "%s=%s out of range (want <= %" PRIu64 ")",
+                       it->key, val, it->max);
+            return -1;
+        }
         if (it->type == SF_T_U32) {
             if (u > UINT32_MAX) {
                 error_setg(errp, "%s=%s out of range (u32)", it->key, val);
@@ -571,6 +579,27 @@ void sf_config_load(void)
     QEMU_BUILD_BUG_ON(sizeof(SfRootBacking) != sizeof(unsigned));
     QEMU_BUILD_BUG_ON(sizeof(SfPrefault) != sizeof(unsigned));
     QEMU_BUILD_BUG_ON(sizeof(SfIdentMode) != sizeof(unsigned));
+    QEMU_BUILD_BUG_ON(sizeof(SfTrackMode) != sizeof(unsigned));
+
+    /* And the ORDER. A row's stored value IS the token's position in its .vals
+     * string, so inserting a member into the C enum re-points every token below
+     * it — silently, since the width asserts above cannot see order. One assert
+     * per enum, pinning each constant to the position it occupies in the table:
+     * counting the '|'-separated tokens of the row named in the comment is the
+     * whole review. (track.apply_threads "auto|1|2" and snap.tripwire
+     * "count|abort" have no C enum to drift against — their consumers read the
+     * position itself, tracker.c sf_apply_threads / tripwire.c.) */
+    QEMU_BUILD_BUG_ON(SF_CTL_GATE_ALLOW != 0 || SF_CTL_GATE_DISABLE != 1 ||
+                      SF_CTL_GATE_STRICT != 2);                       /* ctl.gate */
+    QEMU_BUILD_BUG_ON(SF_RFP_PANIC != 0 || SF_RFP_NOTIFY != 1 ||
+                      SF_RFP_PAUSE != 2);                  /* ctl.restore_fail_policy */
+    QEMU_BUILD_BUG_ON(SF_WP_ALL != 0 || SF_WP_ALL_EVERY_N != 1 ||
+                      SF_NPT_SCAN != 2 || SF_WP_COLD != 3);           /* track.mode */
+    QEMU_BUILD_BUG_ON(SF_ROOT_BACKING_FILE != 0 ||
+                      SF_ROOT_BACKING_ANON != 1);               /* snap.root_backing */
+    QEMU_BUILD_BUG_ON(SF_PREFAULT_OFF != 0 || SF_PREFAULT_DIFF != 1 ||
+                      SF_PREFAULT_STORE != 2 || SF_PREFAULT_LIVE != 3); /* snap.prefault */
+    QEMU_BUILD_BUG_ON(SF_IDENT_EXACT != 0 || SF_IDENT_CACHED != 1);     /* perf.ident */
 
     sf_config_assert_no_sf_env();
     for (size_t i = 0; i < ARRAY_SIZE(sf_cfg_table); i++) {

@@ -902,8 +902,17 @@ void sf_stacks_init(void)
     int r;
 
     /* The output file IS the session: no path, nothing to open, no ring. Triggers
-     * are a separate question (perf.trig, or `sf_trig add` later on). */
+     * are a separate question (perf.trig, or `sf_trig add` later on).
+     * This return is also the only thing between perf.utab_selftest and the blob
+     * it promises to build and exit(0) on — the maps artifact it reads is
+     * <perf.out>.maps — so say so instead of running the whole batch unprofiled
+     * with a selftest that never fired (its other preconditions: sf/perf/utab.c). */
     if (!out[0]) {
+        if (sf_config()->utab_selftest) {
+            error_report("sf-stacks: perf.utab_selftest needs perf.out — the maps "
+                         "artifact it builds the blob from lives at \"<perf.out>.maps\"");
+            exit(1);
+        }
         return;
     }
 

@@ -316,7 +316,10 @@ bool sf_checkpoint_restore(uint32_t id)
         if (sf_parse_restore_debug(NULL, skip, &sf_active->dev.tables, &debug)) {
             dbgp = &debug;
         } else {
-            fprintf(stderr, "sf-cp: bad snap.cp_skip_device='%s' — ignored\n", skip);
+            /* Not recovered from: sf_snap_restore refuses an armed-but-uncarried
+             * skip below, which is the message the operator acts on. This line
+             * only says WHICH of its four reasons applies. */
+            fprintf(stderr, "sf-cp: snap.cp_skip_device='%s' does not parse\n", skip);
         }
     }
     sf_snap_restore(id, dbgp, &err);

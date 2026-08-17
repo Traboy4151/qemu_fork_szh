@@ -25,6 +25,10 @@
  *                      exit(0) WITHOUT calling the ioctl. Lets the blob-building
  *                      logic be exercised against hand-built fixtures before the
  *                      KVM-side routing (T8.2's other slice) exists to accept it.
+ *                      Every precondition it needs (perf.out, perf.user_ftabs,
+ *                      the maps artifact, at least one resolved table) is fatal
+ *                      when missing: a selftest that quietly went on running
+ *                      would report the blob as fine without ever building it.
  */
 #ifndef SF_PERF_UTAB_H
 #define SF_PERF_UTAB_H

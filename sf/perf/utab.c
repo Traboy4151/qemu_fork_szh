@@ -405,16 +405,28 @@ void sf_utab_init(void)
     GError *err = NULL;
     int r;
 
+    /* perf.utab_selftest promises "build the blob, hexdump it, exit(0)". Each
+     * `return` below is a run that would instead go on WITHOUT the blob, i.e.
+     * report success from a selftest that never ran, so under the selftest they
+     * are fatal and name the missing precondition. (perf.out is the fourth one;
+     * it is checked in sf_stacks_init, which returns before calling us.) */
+    bool selftest = sf_config()->utab_selftest;
+
     if (!dir[0]) {
+        if (selftest) {
+            error_report("sf-utab: perf.utab_selftest needs perf.user_ftabs — "
+                         "there is no table directory to build a blob from");
+            exit(1);
+        }
         return;   /* legal: no per-binary tables this run, same as perf.frame_table unset */
-    }
-    if (!out[0]) {
-        error_report("sf-utab: perf.user_ftabs is set but perf.out is missing — "
-                     "the maps artifact this reads lives at \"<perf.out>.maps\"");
-        exit(1);
     }
     maps_path = g_strdup_printf("%s.maps", out);
     if (!g_file_test(maps_path, G_FILE_TEST_EXISTS)) {
+        if (selftest) {
+            error_report("sf-utab: perf.utab_selftest needs the maps artifact, "
+                         "and %s does not exist", maps_path);
+            exit(1);
+        }
         fprintf(stderr, "sf-utab: no maps at %s, user frames FP only this run\n",
                 maps_path);
         return;
@@ -428,10 +440,16 @@ void sf_utab_init(void)
     blob = build_utab(dir, comms);
     g_ptr_array_free(comms, TRUE);
     if (!blob) {
+        if (selftest) {
+            error_report("sf-utab: perf.utab_selftest built no blob — not one "
+                         "mapped binary in %s.maps resolved to a table under %s",
+                         out, dir);
+            exit(1);
+        }
         return;
     }
 
-    if (sf_config()->utab_selftest) {
+    if (selftest) {
         utab_selftest_dump(blob);
         exit(0);
     }

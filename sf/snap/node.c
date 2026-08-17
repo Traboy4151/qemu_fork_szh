@@ -100,11 +100,8 @@ static void sf_id_init_once(void)
         return;
     }
     g_id_inited = true;
-    if (sf_config()->worker_id >= SF_ID_MAX_WORKER) {
-        error_report("sf: vm.worker_id must be in 0..254, got %u",
-                     sf_config()->worker_id);
-        abort();
-    }
+    /* Range is enforced by the config table (vm.worker_id .max), i.e. at
+     * startup and for every run — not only the ones that mint a node id. */
     g_worker_id = sf_config()->worker_id;
     sf_id_reset_local();
 }

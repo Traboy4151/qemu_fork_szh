@@ -68,7 +68,9 @@ typedef struct {
      * exit(code) — no core, and the code itself is a verdict the caller can check.
      * Deliberately orthogonal to restore_fail_policy: that one picks WHAT a restore
      * failure does, this one only says whether the resulting death leaves a core,
-     * so a gate driving a fatal on purpose still exercises the DEFAULT policy. */
+     * so a gate driving a fatal on purpose still exercises the DEFAULT policy.
+     * Range 1..255 (0 = off): exit() keeps only the low 8 bits, so a wider code
+     * would end the process with 0 and report the declared fatal as success. */
     uint32_t      fatal_exit_code;
     bool          cold_start_on_boot;
     uint32_t      initial_node;
@@ -84,7 +86,7 @@ typedef struct {
     int64_t       reset_every_n;       /* -1 = not chosen; 0 = pure blind */
     uint32_t      warmup_reset;
     uint32_t      evict_after;
-    int64_t       spill_teeth;         /* -1 = off */
+    int64_t       spill_teeth;         /* 0 = off (doorbells count from 1) */
     bool          ring_debug;          /* dirty-ring mark/reset diagnostics */
     bool          harvest_noflush;
     bool          harvest_prewarm;
@@ -110,7 +112,7 @@ typedef struct {
     uint32_t      restore_delay_us;
     bool          mmu_stats;
     unsigned      tripwire_abort;      /* 0 = count + log, 1 = abort */
-    int64_t       tripwire_teeth;      /* -1 = off */
+    int64_t       tripwire_teeth;      /* 0 = off (drains count from 1) */
 
     /* perf.* — sampling / symbol tables / PMC */
     char          perf_out[1024];      /* path PREFIX: <out>.<pid>.sfstk, <out>.maps */

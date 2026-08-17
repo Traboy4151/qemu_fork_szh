@@ -153,8 +153,9 @@
 #define SF_SHM_CTL_EXEC_CMD_OFF      76u    /* host: the command, no NUL terminator */
 #define SF_SHM_CTL_EXEC_CMD_MAX    4096u
 
-/* Experiment-segment size knob (pages), shm.exp_pages. Default 2 ⇒ a
- * 3-page region. Only the SETUP run reads it: a cold-started worker takes the
+/* Experiment-segment size knob (pages), shm.exp_pages. HEADER + the 16K control
+ * segment already fill 16448 bytes, so the default 2 ⇒ a 28K (7-page) region.
+ * Only the SETUP run reads it: a cold-started worker takes the
  * size from the manifest and fails loud if the env disagrees. */
 #define SF_SHM_EXP_PAGES_DEFAULT  2u
 

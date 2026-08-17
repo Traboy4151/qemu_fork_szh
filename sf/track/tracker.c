@@ -545,7 +545,7 @@ static void sf_tripwire_teeth_maybe(void)
     static size_t drains;
     int64_t teeth = sf_config()->tripwire_teeth;
 
-    if (teeth < 0) {
+    if (teeth <= 0) {   /* drains count from 1, so 0 is the off value */
         return;
     }
     if ((int64_t)++drains == teeth) {
