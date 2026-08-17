@@ -29,7 +29,7 @@
 #include "sf/perf/stacks.h"
 #include "sf/selftest/selftest.h"
 
-/* ---- device-replay debug skip-knob parsing (HMP debug= / snap.cp_skip_device) ---- */
+/* ---- device-replay debug skip-knob parsing (HMP debug= / snap.replay_skip) ---- */
 
 static bool sf_parse_index(const char *arg, const char *prefix, size_t *out)
 {
@@ -292,7 +292,7 @@ int sf_checkpoint_snapshot_persist(const char *dir, const char *common_ref)
  * already accepts any id; this wrapper just hands it through (the old form
  * hardcoded sf_active->id). sf_snap_restore applies device replay + RAM
  * rollback + CPU/TSC push + the explicit kvmclock/vapic tail (no vm_start
- * here). snap.cp_skip_device injects a device-replay skip to prove a gate
+ * here). snap.replay_skip injects a device-replay skip to prove a gate
  * has teeth. Returns true on success, false on bad id / restore error so the
  * caller can surface a 0xFFFFFFFF readback (plan 2026-07-08 T1 §2.1).
  */
@@ -300,7 +300,7 @@ bool sf_checkpoint_restore(uint32_t id)
 {
     Error *err = NULL;
     SfReplayDebug debug, *dbgp = NULL;
-    const char *skip = sf_config()->cp_skip_device;
+    const char *skip = sf_config()->replay_skip;
 
     if (!sf_snap_have_snapshot()) {
         fprintf(stderr, "sf-cp: restore with no snapshot — ignored\n");
@@ -319,7 +319,7 @@ bool sf_checkpoint_restore(uint32_t id)
             /* Not recovered from: sf_snap_restore refuses an armed-but-uncarried
              * skip below, which is the message the operator acts on. This line
              * only says WHICH of its four reasons applies. */
-            fprintf(stderr, "sf-cp: snap.cp_skip_device='%s' does not parse\n", skip);
+            fprintf(stderr, "sf-cp: snap.replay_skip='%s' does not parse\n", skip);
         }
     }
     sf_snap_restore(id, dbgp, &err);

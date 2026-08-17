@@ -18,6 +18,7 @@
 #include "sf/snap/node.h"
 #include "sf/snap/tripwire.h"   /* disarm on root teardown */
 #include "sf/control/config.h"   /* vm.worker_id / snap.store_verify */
+#include "sf/control/channel.h"  /* SF_CTL_NO_ID: the reserved all-ones id */
 #if defined(__x86_64__)
 #include <immintrin.h>
 #endif
@@ -108,8 +109,8 @@ static void sf_id_init_once(void)
 
 void sf_node_set_worker_id(uint32_t wid)
 {
-    if (wid >= SF_ID_MAX_WORKER) {
-        error_report("sf: worker id must be in 0..254, got %u", wid);
+    if (wid > SF_ID_MAX_WORKER) {
+        error_report("sf: worker id must be in 0..255, got %u", wid);
         abort();
     }
     g_worker_id = wid;
@@ -156,10 +157,14 @@ SfSnapNode *sf_node_new(SfSnapNode *parent)
     } else {
         /* local_id is 24 bits (SF_ID_MAX_LOCAL). Without this, mask wrap in
          * SF_ID() would reuse early ids and corrupt the tree (roadmap I.2
-         * defer). Fail loud before wrap. */
-        if (g_next_local > SF_ID_MAX_LOCAL) {
+         * defer). Worker 255's last local additionally lands on the all-ones
+         * id that the control pipe and the checkpoint readback reserve for
+         * "no id / error" (SF_CTL_NO_ID). Fail loud on both. */
+        if (g_next_local > SF_ID_MAX_LOCAL ||
+            SF_ID(g_worker_id, g_next_local) == SF_CTL_NO_ID) {
             error_report("sf: local_id overflow worker=%u next=%u max=%u "
-                         "(>16M nodes/worker; refuse wrap)",
+                         "(>16M nodes/worker, or the reserved all-ones id; "
+                         "refuse wrap)",
                          g_worker_id, g_next_local, SF_ID_MAX_LOCAL);
             abort();
         }

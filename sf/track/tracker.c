@@ -171,7 +171,7 @@ void sf_track_arena_register(void)
  * the [new_start,new_count) segment. sf_wpcold_plan() then builds the restore
  * plan straight from the arena. Every failure here is fail-loud: an incomplete
  * dirty set rolled back = silent stale, worse than a crash. */
-/* track.spill_teeth=N (teeth only): right before the Nth doorbell, zap every
+/* track.spill_at_round=N (teeth only): right before the Nth doorbell, zap every
  * candidate's NPT leaf with an mprotect flip (RO -> RW back) — the mmu_notifier
  * invalidate fires and KVM drops the leaves, but the page CONTENT survives,
  * exactly like the real host-side zap sources (reclaim swap-out, file-page
@@ -188,28 +188,28 @@ void sf_track_arena_register(void)
  * destroy content if the assertion ever failed silently). mprotect-class zaps
  * are NOT blocked by mlock, so the flip below exercises the record path in
  * that arm too. */
-static void sf_spill_teeth_maybe(void)
+static void sf_spill_at_round_maybe(void)
 {
-    if ((long)g_round == sf_config()->spill_teeth && g_ahdr->n_cand) {
+    if ((long)g_round == sf_config()->spill_at_round && g_ahdr->n_cand) {
         size_t psize = qemu_real_host_page_size();
         if (sf_config()->mlock) {
             if (madvise((void *)(uintptr_t)g_ava[0], psize, MADV_DONTNEED) < 0) {
-                fprintf(stderr, "sf-teeth: spill_teeth madvise blocked by mlock "
+                fprintf(stderr, "sf-teeth: spill_at_round madvise blocked by mlock "
                         "— madvise-class zap impossible, proceeding to mprotect zap\n");
             } else {
-                fprintf(stderr, "sf-teeth: spill_teeth mlock FAILED to block "
+                fprintf(stderr, "sf-teeth: spill_at_round mlock FAILED to block "
                         "madvise — protection broken\n");
                 abort();
             }
         }
-        fprintf(stderr, "sf-teeth: spill_teeth round %zu — mprotect-zapping "
+        fprintf(stderr, "sf-teeth: spill_at_round fired at round %zu — mprotect-zapping "
                 "%llu candidates (content-preserving leaf loss)\n",
                 g_round, (unsigned long long)g_ahdr->n_cand);
         for (uint64_t i = 0; i < g_ahdr->n_cand; i++) {
             void *p = (void *)(uintptr_t)g_ava[i];
             if (mprotect(p, psize, PROT_READ) ||
                 mprotect(p, psize, PROT_READ | PROT_WRITE)) {
-                fprintf(stderr, "sf-teeth: spill_teeth mprotect failed: %s\n",
+                fprintf(stderr, "sf-teeth: spill_at_round mprotect failed: %s\n",
                         strerror(errno));
                 abort();   /* a tooth that cannot bite must not pass silently */
             }
@@ -230,7 +230,7 @@ static void sf_track_drain_hybrid(void)
     g_ahdr->pad = (sf_config()->harvest_noflush ? 1 : 0) |
                   (sf_config()->harvest_prewarm ? 2 : 0);
 
-    sf_spill_teeth_maybe();
+    sf_spill_at_round_maybe();
 
     if (sf_kvm_harvest_list() < 0) {
         /* Doorbell failed: this round's hook-appended new pages sit in the
@@ -534,24 +534,24 @@ void sf_track_end(void)
     }
 }
 
-/* snap.tripwire_teeth=N (teeth only): at the Nth drain, emulate a QEMU-side
+/* snap.tripwire_inject_at_drain=N (teeth only): at the Nth drain, emulate a QEMU-side
  * (userspace) write to snapshot RAM through the memory API — the path device
  * models / DMA would take (F13). It must land in invalidate_and_set_dirty and
  * trip the armed tripwire (default: abort). A silent pass = the userspace-write
  * guard is not actually armed over the e2e flow. gpa 1MiB = kernel image RAM,
  * snapshot-semantic, never NO_RESTORE-excluded. */
-static void sf_tripwire_teeth_maybe(void)
+static void sf_tripwire_inject_at_drain_maybe(void)
 {
     static size_t drains;
-    int64_t teeth = sf_config()->tripwire_teeth;
+    int64_t at_drain = sf_config()->tripwire_inject_at_drain;
 
-    if (teeth <= 0) {   /* drains count from 1, so 0 is the off value */
+    if (at_drain <= 0) {   /* drains count from 1, so 0 is the off value */
         return;
     }
-    if ((int64_t)++drains == teeth) {
+    if ((int64_t)++drains == at_drain) {
         uint64_t junk = 0xabababababababab;
-        fprintf(stderr, "sf-teeth: tripwire_teeth drain %zu — host-writing gpa 0x100000\n",
-                drains);
+        fprintf(stderr, "sf-teeth: tripwire_inject_at_drain fired at drain %zu "
+                "— host-writing gpa 0x100000\n", drains);
         (void)address_space_write(&address_space_memory, 0x100000,
                                   MEMTXATTRS_UNSPECIFIED, &junk, sizeof(junk));
     }
@@ -562,7 +562,7 @@ void sf_track_drain(void)
     size_t n;
     SfTrackMode mode = sf_track_mode();
 
-    sf_tripwire_teeth_maybe();
+    sf_tripwire_inject_at_drain_maybe();
     if (mode == SF_WP_COLD) {   /* Stage A: store-less arena doorbell */
         sf_track_drain_hybrid();
         return;

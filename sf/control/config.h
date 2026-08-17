@@ -59,11 +59,11 @@ typedef enum { SF_IDENT_EXACT = 0, SF_IDENT_CACHED } SfIdentMode;
 typedef struct {
     char          common_dir[1024];
     char          private_dir[1024];
-    int64_t       resume_timeout_ms;   /* 0 = infinite */
+    int64_t       flight_timeout_ms;   /* 0 = infinite */
     SfCtlGateMode gate_mode;
     bool          pause_on_exit;       /* SF_CP_EXIT parks instead of ending the process */
     SfRestoreFailPolicy restore_fail_policy;
-    /* ctl.fatal_exit_code: 0 = a fatal aborts (core dump, the default). Non-zero =
+    /* ctl.restore_fatal_exit_code: 0 = a fatal aborts (core dump, the default). Non-zero =
      * the CALLER has declared that this run's fatal is expected, so end with
      * exit(code) — no core, and the code itself is a verdict the caller can check.
      * Deliberately orthogonal to restore_fail_policy: that one picks WHAT a restore
@@ -71,7 +71,7 @@ typedef struct {
      * so a gate driving a fatal on purpose still exercises the DEFAULT policy.
      * Range 1..255 (0 = off): exit() keeps only the low 8 bits, so a wider code
      * would end the process with 0 and report the declared fatal as success. */
-    uint32_t      fatal_exit_code;
+    uint32_t      restore_fatal_exit_code;
     bool          cold_start_on_boot;
     uint32_t      initial_node;
     char          offer_dir[1024];   /* OFFER self-execute sink; empty = hand fd */
@@ -86,7 +86,7 @@ typedef struct {
     int64_t       reset_every_n;       /* -1 = not chosen; 0 = pure blind */
     uint32_t      warmup_reset;
     uint32_t      evict_after;
-    int64_t       spill_teeth;         /* 0 = off (doorbells count from 1) */
+    int64_t       spill_at_round;         /* 0 = off (doorbells count from 1) */
     bool          ring_debug;          /* dirty-ring mark/reset diagnostics */
     bool          harvest_noflush;
     bool          harvest_prewarm;
@@ -104,7 +104,7 @@ typedef struct {
     bool          store_verify;
     SfPrefault    prefault;
     bool          cold_allow_any_rip;
-    char          cp_skip_device[256];   /* device-replay skip spec (sf_parse_restore_debug) */
+    char          replay_skip[256];   /* device-replay skip spec (sf_parse_restore_debug) */
     bool          cp_skip_tsc;
     bool          cp_skip_kvmclock;
     bool          diff_unsure_only;
@@ -112,7 +112,7 @@ typedef struct {
     uint32_t      restore_delay_us;
     bool          mmu_stats;
     unsigned      tripwire_abort;      /* 0 = count + log, 1 = abort */
-    int64_t       tripwire_teeth;      /* 0 = off (drains count from 1) */
+    int64_t       tripwire_inject_at_drain;      /* 0 = off (drains count from 1) */
 
     /* perf.* — sampling / symbol tables / PMC */
     char          perf_out[1024];      /* path PREFIX: <out>.<pid>.sfstk, <out>.maps */

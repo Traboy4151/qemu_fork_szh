@@ -81,7 +81,7 @@ static uint32_t sf_gate_exit_rc;
 
 static void sf_gate_arm_locked(void)
 {
-    int64_t ms = sf_config()->resume_timeout_ms;
+    int64_t ms = sf_config()->flight_timeout_ms;
     if (ms > 0) {
         timer_mod(sf_gate_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + ms);
     }
@@ -222,16 +222,16 @@ bool sf_restore_fail(uint32_t id, const char *reason)
         break;
     }
 
-    /* A caller that DECLARED this fatal (ctl.fatal_exit_code) ends without a core: it
+    /* A caller that DECLARED this fatal (ctl.restore_fatal_exit_code) ends without a core: it
      * already knows what happened, so the dump is pure disk. Everyone else aborts —
      * an undeclared fatal is exactly the case a core is for. Note this leaves the
      * policy axis alone: a gate driving a fatal on purpose still runs the DEFAULT
      * restore_fail_policy, it only opts out of the dump. */
-    if (sf_config()->fatal_exit_code) {
-        error_report("sf-restore: fatal — exit(%u) as declared by ctl.fatal_exit_code "
-                     "(no core; policy=panic%s)", sf_config()->fatal_exit_code,
+    if (sf_config()->restore_fatal_exit_code) {
+        error_report("sf-restore: fatal — exit(%u) as declared by ctl.restore_fatal_exit_code "
+                     "(no core; policy=panic%s)", sf_config()->restore_fatal_exit_code,
                      pol == SF_RFP_NOTIFY ? ", notify without chardev" : "");
-        exit(sf_config()->fatal_exit_code);
+        exit(sf_config()->restore_fatal_exit_code);
     }
     error_report("sf-restore: fatal — aborting (policy=panic%s)",
                  pol == SF_RFP_NOTIFY ? ", notify without chardev" : "");

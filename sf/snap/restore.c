@@ -1303,17 +1303,17 @@ int sf_snap_restore(uint32_t dst_id, const SfReplayDebug *debug, Error **errp)
 {
     SfSnapNode *dst;
 
-    /* snap.cp_skip_device is armed for the WHOLE run but only the guest-driven
+    /* snap.replay_skip is armed for the WHOLE run but only the guest-driven
      * path (sf_checkpoint_restore) can turn it into a @debug. Every other
      * restore reaching this funnel — host `r`, cold-start — would replay in
      * full, and so would the guest path when the token does not parse or the
      * node carries no device tables. A tooth that does not bite makes the gate
      * green for the wrong reason, so refuse the restore instead. */
-    if (!debug && sf_config()->cp_skip_device[0]) {
-        error_setg(errp, "sf_snap_restore: snap.cp_skip_device='%s' is armed but "
+    if (!debug && sf_config()->replay_skip[0]) {
+        error_setg(errp, "sf_snap_restore: snap.replay_skip='%s' is armed but "
                    "this restore cannot carry it (guest-driven restores only, and "
                    "only with a parseable token on a node that has device tables)",
-                   sf_config()->cp_skip_device);
+                   sf_config()->replay_skip);
         return -EINVAL;
     }
     if (!sf_active) {

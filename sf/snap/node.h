@@ -40,9 +40,14 @@ typedef uint64_t SfPageKey;
  * reserved id 0 (worker 0, local 0); a non-root node built by worker W gets
  * worker_id = W. Multi-worker trees branched off the same base then never
  * collide, and a controller-side treelib can merge them without renumbering
- * (snapshot-tree.md «跨 worker» 的 id 复合段). Bit split 8/24 → 255 workers × 16M
- * locals: SF_ID_MAX_WORKER is the 8-bit MASK and is used as an exclusive bound,
- * so the legal worker ids are 0..254 (vm.worker_id refuses 255 at startup).
+ * (snapshot-tree.md «跨 worker» 的 id 复合段). Bit split 8/24 → 256 workers × 16M
+ * locals: SF_ID_MAX_WORKER is the 8-bit MASK and is an INCLUSIVE bound, so the
+ * legal worker ids are 0..255 (vm.worker_id refuses 256 at startup).
+ *
+ * The one composite id the tree may not mint is all-ones: the control pipe
+ * (SF_CTL_NO_ID) and the checkpoint readback both use it as "no id / error".
+ * Only worker 255's very last local would land on it, and sf_node_new refuses
+ * that one alongside the local-counter wrap.
  */
 #define SF_ID_WORKER_BITS 8
 #define SF_ID_LOCAL_BITS  24
@@ -256,7 +261,7 @@ int   sf_snap_save_root(const char *persist_dir,
                         const char *common_ref, Error **errp);
 int   sf_snap_save_diff(const char *persist_dir,
                         const char *common_ref, Error **errp);
-/* @debug is an optional device-replay skip-knob (HMP debug= / snap.cp_skip_device);
+/* @debug is an optional device-replay skip-knob (HMP debug= / snap.replay_skip);
  * NULL for a normal restore. */
 int   sf_snap_restore(uint32_t dst_id, const SfReplayDebug *debug, Error **errp);
 

@@ -19,7 +19,7 @@
 #define SF_CONTROL_CHANNEL_H
 
 /* Binary pipe (v2, §2.1): fixed 5-byte command frame [op:u8][arg:u32 LE]; the
- * op byte reuses the ASCII verb letter for debuggability. gate mode + resume
+ * op byte reuses the ASCII verb letter for debuggability. gate mode + flight
  * timeout are startup config (sf/control/config.h), not pipe commands. */
 typedef enum {
     SF_CTL_CONTINUE = 'c',   /* resume to next boundary */
@@ -75,7 +75,8 @@ typedef enum {
     SF_CTL_GATE_STRICT,     /* non-stop guest cmd panics -> 'x' */
 } SfCtlGateMode;
 
-/* arg sentinel: "no id, use active". Node ids are small, 0xFFFFFFFF is safe. */
+/* arg sentinel: "no id, use active". Safe because sf_node_new refuses to mint
+ * the all-ones composite id (sf/snap/node.h «Composite node id»). */
 #define SF_CTL_NO_ID 0xFFFFFFFFu
 
 typedef struct {
