@@ -22,7 +22,7 @@
 /* dump.maps is now a bare boolean (plan 07-29-02 T5「定案的形状」 —— "sf map dump 这个
  * 环境变量有歧义…我觉得应该单独一个 allow guest dump 的环境变量"); the artifact no longer
  * takes its own path, it lands beside the perf sampler's output. g_maps_path/g_fp_path
- * are NULL when disarmed. */
+ * are NULL when disabled. */
 static char *g_maps_path;       /* "<perf.out>.maps" */
 static char *g_fp_path;         /* "<perf.out>.maps.fp" */
 static char *g_fp_value;        /* dump.maps_fp, opaque to this file */
@@ -36,7 +36,7 @@ static bool g_window_open;
 static uint32_t g_back_to;      /* the node the detour restores back to */
 static unsigned g_dumps_done;   /* console evidence: how many detours completed */
 
-bool sf_dump_armed(void)
+bool sf_dump_enabled(void)
 {
     return g_maps_path != NULL;
 }
@@ -53,7 +53,7 @@ void sf_dump_request(uint32_t node_id)
     uint64_t zero64 = 0;
 
     if (!ctl) {
-        /* Armed but there is no region: the task word has nowhere to go and the
+        /* Enabled but there is no region: the task word has nowhere to go and the
          * guest could never stage its answer's (VA,len) descriptor either. A config
          * contradiction, not a degraded run. */
         error_report("sf-dump: dump.maps is set but there is no sf-shm region");
@@ -82,7 +82,7 @@ void sf_dump_request(uint32_t node_id)
 
 void sf_dump_offer_hint(uint32_t node_id)
 {
-    if (!sf_dump_armed()) {
+    if (!sf_dump_enabled()) {
         return;   /* the hint is a hint: no perf, no dump, and the guest cannot tell */
     }
     if (g_cache_hit) {
@@ -288,7 +288,7 @@ void sf_dump_init(void)
     bool maps_exists, fp_exists;
 
     if (!sf_config()->maps_dump) {
-        return;   /* disarmed */
+        return;   /* disabled */
     }
     /* The artifact no longer takes its own path (plan 07-29-02 T5): it lands beside
      * the perf sampler's output, so perf.out has to be there to land it beside. */
@@ -344,7 +344,7 @@ void sf_dump_init(void)
         fprintf(stderr, "sf-dump: maps cache hit -> %s (fingerprint matches, dump "
                 "detour will not run)\n", g_maps_path);
     } else {
-        fprintf(stderr, "sf-dump: armed -> %s (no cache, will dump once)\n",
+        fprintf(stderr, "sf-dump: enabled -> %s (no cache, will dump once)\n",
                 g_maps_path);
     }
     qemu_add_exit_notifier(&sf_dump_exit_notifier);

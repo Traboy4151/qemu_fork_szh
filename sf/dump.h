@@ -19,9 +19,9 @@
  * the sampler must not walk during the window (that guest work belongs to no
  * measured run); and the detour adds no snapshot node.
  *
- * ARMING is the boolean dump.maps (off = disarmed, and then a
+ * ENABLING is the boolean dump.maps (off = disabled, and then a
  * guest hint is simply ignored — "没有 perf 的时候可以忽略 dump"; any other value
- * arms it, same convention as shm.save). Maps are byte-for-byte stable across
+ * turns it on, same convention as shm.save). Maps are byte-for-byte stable across
  * boots (plan 07-29-02 T5「定案的形状」), so the artifact lands beside the perf
  * sampler's output (perf.out's prefix, sf/perf/stacks.h) and is reused across
  * boots via a fingerprint (dump.maps_fp — rootfs cpio hash + topology + binary set,
@@ -37,16 +37,16 @@
 #ifndef SF_DUMP_H
 #define SF_DUMP_H
 
-/* Read dump.maps (the arming knob). Call once at machine_init_done, after
+/* Read dump.maps (the enable knob). Call once at machine_init_done, after
  * sf_stacks_init (a dump-window has to be able to reach the sampler) — sf/checkpoint.c. */
 void sf_dump_init(void);
 
-/* Is dumping configured (dump.maps)? A guest hint on an unarmed run is a no-op,
- * and a host `D` on an unarmed run is an error, not a silent success. */
-bool sf_dump_armed(void);
+/* Is dumping configured (dump.maps)? A guest hint on a run with dumping off is a
+ * no-op, and a host `D` on such a run is an error, not a silent success. */
+bool sf_dump_enabled(void);
 
 /* The guest hinted "this boundary is a good place to dump" (SNAPSHOT's ebx). No-op
- * unless armed, and no-op if a cached maps artifact already matches dump.maps_fp (see
+ * unless enabled, and no-op if a cached maps artifact already matches dump.maps_fp (see
  * the file header) — the automatic hint exists to take the one dump a fresh cache
  * needs, not to redo it every boot. @node_id is where the closing restore goes; the
  * caller must only call this where such a node exists — i.e. right after a snapshot.
@@ -59,7 +59,7 @@ void sf_dump_offer_hint(uint32_t node_id);
  * closing restore goes, so the caller must be AT that node. THE handoff, shared by
  * both drivers: gate.c's `D` calls it directly (it owns the state check — only
  * SF_CS_PARKED_SNAPSHOT means "the guest is stopped at a node we can restore it back
- * to" — and checks sf_dump_armed() itself so it can answer 'e dump-not-armed'), the
+ * to" — and checks sf_dump_enabled() itself so it can answer 'e dump-not-enabled'), the
  * guest-hint path goes through sf_dump_offer_hint above. */
 void sf_dump_request(uint32_t node_id);
 

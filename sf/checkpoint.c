@@ -122,7 +122,7 @@ bool sf_cp_execute_and_reply(uint32_t val)
          * must later restore to. */
         g_sf_cp_reply = sf_active ? sf_active->id : 0;
         /* dump hint rides on THIS command's ebx (id) — no new outl site. Honored only
-         * when dumping is armed, and the guest cannot tell either way (dump ends in a
+         * when dumping is enabled, and the guest cannot tell either way (dump ends in a
          * restore back to the node just taken). Only the paths where the GUEST executes
          * the snapshot reach here (standalone + gate=ALLOW); at a host-driven boundary
          * the host asks with `D` instead. */
@@ -299,7 +299,7 @@ static void sf_cp_machine_done(Notifier *n, void *unused)
     /* Guest stack sampler (plan 2026-07-25-01): off unless perf.out is set. */
     sf_stacks_init();
 
-    /* The dump detour's arming knob (plan 07-29-01 T3). After sf_stacks_init: a
+    /* The dump detour's enable knob (plan 07-29-01 T3). After sf_stacks_init: a
      * dump-window has to be able to reach an already-armed sampler. */
     sf_dump_init();
     sf_exec_init();

@@ -273,7 +273,7 @@ static SfCfgItem sf_cfg_table[] = {
      * their binaries. Rides the OFFER path, so offer.max_bytes bounds it. ---- */
     { .key = "dump.maps", .type = SF_T_BOOL, .def = "0", .runtime = false,
       .dst = &sf_cfg.maps_dump,
-      .help = "arm the detour that makes the guest dump /proc/<pid>/maps (needs perf.out + dump.maps_fp). It skips the dump entirely when the cached one already matches the fingerprint, and the host `D` command can ask for a fresh one at any time" },
+      .help = "enable the detour that makes the guest dump /proc/<pid>/maps (needs perf.out + dump.maps_fp). It skips the dump entirely when the cached one already matches the fingerprint, and the host `D` command can ask for a fresh one at any time" },
     { .key = "dump.maps_fp", .type = SF_T_STR, .def = "", .runtime = false,
       .dst = sf_cfg.maps_fp, .cap = sizeof(sf_cfg.maps_fp),
       .help = "opaque fingerprint the maps cache is keyed on; the caller computes it, this side only compares — a mismatch is fatal, never a silent reuse and never a silent re-dump" },

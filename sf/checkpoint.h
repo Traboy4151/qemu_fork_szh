@@ -49,7 +49,7 @@
 #define SF_CP_OFFER      5
 
 /* SNAPSHOT's ebx: the dump hint — "this boundary is a good place to dump" (the
- * framework's dump detour, sf/dump.h). Ignored unless dumping is armed, and honoring
+ * framework's dump detour, sf/dump.h). Ignored unless dumping is enabled, and honoring
  * it is invisible to the guest, so a guest must never depend on the dump happening. */
 #define SF_CP_ARG_DUMP_HINT 1u
 

@@ -34,7 +34,7 @@
 #include "sf/control/channel.h"   /* sf_control_reply */
 #include "sf/control/config.h"    /* sf_config: default gate/timeout */
 #include "sf/control/gate.h"
-#include "sf/dump.h"              /* sf_dump_armed / sf_dump_request: verb `D` */
+#include "sf/dump.h"              /* sf_dump_enabled / sf_dump_request: verb `D` */
 #include "sf/offer.h"              /* sf_offer_boundary: SF_CP_OFFER (the 5th intent) */
 #include "sf/exec.h"               /* sf_exec_in_flight / sf_exec_park_back: the exec detour */
 #include "sf/perf/stacks.h"        /* trigger enable mask: the verb `m` */
@@ -596,8 +596,8 @@ static bool sf_gate_boundary_cmd(const SfCtlCmd *cmd)
             sf_control_reply(SF_ST_ERROR, SF_ERR_INVALID_STATE);
             return false;
         }
-        if (!sf_dump_armed()) {
-            sf_control_reply(SF_ST_ERROR, SF_ERR_DUMP_NOT_ARMED);
+        if (!sf_dump_enabled()) {
+            sf_control_reply(SF_ST_ERROR, SF_ERR_DUMP_NOT_ENABLED);
             return false;
         }
         sf_dump_request(sf_active->id);

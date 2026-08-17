@@ -110,7 +110,7 @@ typedef enum {
     SF_ERR_PROMOTE_FAILED,
     SF_ERR_BAD_COMMAND,
     SF_ERR_BAD_FRAME,
-    SF_ERR_DUMP_NOT_ARMED,   /* `D` without dump.maps: nowhere to put the payload */
+    SF_ERR_DUMP_NOT_ENABLED, /* `D` without dump.maps: nowhere to put the payload */
     /* `m` asked for more enabled breakpoint triggers than there are debug
      * registers (KVM_SF_TRIG_MAX). Refused whole — arming an arbitrary four of
      * them would be a profile of something nobody asked for. */
