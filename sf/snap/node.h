@@ -2,7 +2,7 @@
  * sf/snap — multi-level snapshot tree (M3). Node model, RAM-store, block
  * registry, page-key, owner resolution. See design:
  *   research/plans/2026-07-06-03-m3-multilevel-snapshot-tree.md  (§1–§4)
- *   tools/sf/arch/snapshot-tree.md «进程内树模型»                (当前契约)
+ *   tools/sf/doc/design/snapshot-tree.md                        (当前契约)
  *
  * INV-B (boundary invariant, design §1): at every save/restore boundary the
  * live RAM == the active node's RAM state and dirty tracking is cleared, so the
@@ -72,7 +72,7 @@ typedef uint64_t SfPageKey;
  * loadable. Fine — a base is a throwaway artifact rebuilt per run. */
 
 typedef enum {
-    SF_SNAP_OPEN = 0,     /* just created, process-private */
+    SF_SNAP_TEMP = 0,     /* just created, process-private */
     SF_SNAP_PERSISTED,    /* file-mapped, manifest-recorded */
 } SfSnapState;
 

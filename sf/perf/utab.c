@@ -16,7 +16,7 @@
 #define SF_FT_HDR_BYTES 32
 #define SF_FT_MAGIC     "SFWTAB2\0"
 
-/* SFUTAB1 wire structs (tools/sf/arch/stack-sampler.md "[未落地] SFUTAB1 契约" —
+/* SFUTAB1 wire structs (research/archive/sf-arch/stack-sampler.md「用户态帧表与多表路由」—
  * the only spec; field order chosen so plain C struct layout already matches the
  * documented byte offsets with zero compiler padding, checked below). */
 typedef struct {

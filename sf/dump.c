@@ -31,7 +31,7 @@ static bool g_cache_hit;        /* an existing artifact's fingerprint already ma
 /* The dump-window: set when the task goes out, cleared when the guest's answering
  * OFFER is consumed. It belongs to
  * this control flow; the sampler is only its first reader (it stops walking inside
- * the window — arch/stack-sampler.md「maps 身份」末尾). */
+ * the window — research/archive/sf-arch/stack-sampler.md「maps 身份」末尾). */
 static bool g_window_open;
 static uint32_t g_back_to;      /* the node the detour restores back to */
 static unsigned g_dumps_done;   /* console evidence: how many detours completed */
@@ -98,7 +98,7 @@ void sf_dump_offer_hint(uint32_t node_id)
  * 表是说多次 dump,合成,去掉重复的,顺便还可以合并重复的比如两个进程的 map 一样").
  *
  * pid is dropped (it flaps every boot — the routing table's key is comm, see
- * arch/stack-sampler.md「身份怎么读」) and two blocks with the same (comm, exact map
+ * tools/sf/doc/design/sampling.md「身份在线解」) and two blocks with the same (comm, exact map
  * lines) collapse to one (norandmaps + a single frozen base makes same-comm layouts
  * identical today, e.g. the two tidb-server instances). Dedup keys on content, not
  * just comm: a same-comm divergence — which the routing table's design assumes does

@@ -1,7 +1,7 @@
 /*
  * sf/snap/node — multi-level snapshot tree: node lifecycle, block registry,
  * page-key<->host, ramstore, owner resolution. Impl truth:
- *   tools/sf/arch/snapshot-tree.md «进程内树模型»(结构与 resolve 的当前契约).
+ *   tools/sf/doc/design/snapshot-tree.md「差分存储」「owner 解析」(结构与 resolve 的当前契约).
  *
  * Clean-room: no QEMU-Nyx code.
  */
@@ -167,7 +167,7 @@ SfSnapNode *sf_node_new(SfSnapNode *parent)
     }
     n->parent = parent;
     n->depth = parent ? parent->depth + 1 : 0;
-    n->state = SF_SNAP_OPEN;
+    n->state = SF_SNAP_TEMP;
     QLIST_INIT(&n->children);
     n->ram.fd = -1;
     if (parent) {

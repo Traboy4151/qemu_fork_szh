@@ -63,7 +63,8 @@ typedef struct {
  *  - FULL: after_restore resets + clears; next round ∝ this round's dirty.
  */
 /*
- * Dirty-tracking mode = fault scope × discovery (see tools/sf/arch/dirty-tracking.md).
+ * Dirty-tracking mode = fault scope × discovery
+ * (see research/archive/sf-arch/dirty-tracking.md「两轴模型」+「四模式 + 命名(权威)」).
  * One axis of "how much write-protection"; exit tax decreases top→bottom:
  *   wp-all          reprotect all pages every round, fault-discover     (stock KVM)
  *   wp-all-every-n  reprotect all pages every N rounds, (re-)fault      (stock KVM)

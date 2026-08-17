@@ -3,7 +3,8 @@
  * 2026-07-09-01 C1 + 2026-07-10-02 warmup-reset). A persistent {dst,src} plan
  * + page-index membership bitmap for O(1) dedup. src filled lazily on plan()
  * and cached across rounds.
- * Modes (see arch/dirty-tracking.md): WP_ALL = after_restore reset_ring+clear every
+ * Modes (see research/archive/sf-arch/dirty-tracking.md「四模式 + 命名(权威)」):
+ * WP_ALL = after_restore reset_ring+clear every
  * round; wp-all-every-n = keep writable; its mandatory track.reset_every_n=N = reprotect+
  * clear every N in-place restores (n=1 ≡ WP_ALL; n=0 = pure blind);
  * +track.warmup_reset=K = one-shot full-reset after K in-place rounds

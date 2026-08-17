@@ -2,7 +2,7 @@
  * sf/ — stalefuzz fresh-backend restore engine (M0-S spike).
  *
  * Clean-room: does NOT include or copy QEMU-Nyx code; Nyx is read only as
- * design reference. 装置怎么运作:tools/sf/ARCHITECTURE.md(索引)→ arch/state-model.md。
+ * design reference. 引擎怎么运作:tools/sf/doc/README.md(标题即脊柱,往下分 usage/design)。
  *
  * This header holds sf-internal cross-module declarations. HMP entry points
  * are declared in include/monitor/hmp.h (hmp_sf_*).

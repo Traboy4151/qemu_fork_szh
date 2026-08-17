@@ -256,7 +256,7 @@ int sf_shm_fd(void);
  * kept open for the mapping's lifetime — do NOT close it), and crossing time
  * goes through the persist store (sf_shm_path). This replaced the old named
  * MAP_SHARED file, whose page-cache writeback was the 2026-07 mmu_notifier
- * lockup trigger (arch/dirty-tracking.md).
+ * lockup trigger (tools/sf/doc/design/control.md「memfd 后端」).
  *   @seed      — sf_shm_len bytes of initial content. Setup passes the region's
  *                current bytes (preserve what the guest already wrote); cold
  *                start passes the persisted store copy.

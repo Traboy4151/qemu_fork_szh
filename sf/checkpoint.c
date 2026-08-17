@@ -3,7 +3,7 @@
  * 2026-07-05-03-restore-semantics-implementation-progress.md §CHECKPOINT 通道
  * + 2026-07-07-m3-control-channel.md §5 slice 7).
  *
- * Terminal coherence mechanism (tools/sf/arch/clock.md «CHECKPOINT 边界»): snapshot AND restore
+ * Terminal coherence mechanism (research/archive/sf-arch/clock.md「CHECKPOINT 边界」): snapshot AND restore
  * execute on the vcpu thread at an I/O-exit boundary — the guest is naturally
  * quiescent there (single vCPU, out of KVM_RUN, BQL held), so no vm_stop crutch.
  *
@@ -97,7 +97,7 @@ uint32_t sf_cp_guest_arg(void)
  * back as a faked single-root tree). The terminal state now comes from an ordinary
  * checkpoint boundary the guest yields BEFORE it asks to exit — the host takes `S`
  * there and gets a MB-sized diff node the microscope reads on its main path. See
- * tools/sf/arch/state-model.md「终态 checkpoint 点位」; the EXIT verb is untouched. */
+ * tools/sf/doc/usage/control.md「exit」; the EXIT verb is untouched. */
 
 bool sf_cp_execute_and_reply(uint32_t val)
 {

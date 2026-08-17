@@ -939,8 +939,8 @@ struct kvm_sf_ident {
  *
  * Context: during __switch_to_asm..__switch_to+0x15c, rsp/rbp/cr3 already
  * belong to the INCOMING task but gs:current_task still names the OUTGOING
- * one (tools/sf/arch/stack-sampler.md 「已知边界」/「[未落地] 切换窗身份修法」
- * candidate A) — a sample taken in that window gets a call chain that is
+ * one (research/archive/sf-arch/stack-sampler.md「切换窗身份修法」candidate A)
+ * — a sample taken in that window gets a call chain that is
  * real, tagged with the wrong process. The walker catches this before
  * committing a slot: after reading current_task it also reads task->stack
  * and checks task->stack + THREAD_SIZE − sizeof(struct pt_regs) against the
@@ -1954,8 +1954,8 @@ struct kvm_sf_frame_table {
 /* sf user-space frame tables (plan 2026-07-29-02 T8.2): one SFUTAB1 union blob
  * (per-comm directory + routes + per-binary interval tables) uploaded once by
  * QEMU before arming. Route key is comm (resolved online via the ident
- * mechanism); cr3 is only the entry point. See tools/sf/arch/stack-sampler.md
- * "SFUTAB1 契约". */
+ * mechanism); cr3 is only the entry point. See
+ * research/archive/sf-arch/stack-sampler.md「用户态帧表与多表路由」. */
 struct kvm_sf_user_frame_table {
 	__u64 blob;	/* in: user pointer to the SFUTAB1 image; 0 = drop */
 	__u32 len;	/* in: image bytes (0 with blob=0 to drop) */

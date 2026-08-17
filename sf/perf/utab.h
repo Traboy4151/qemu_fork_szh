@@ -10,11 +10,11 @@
  *     (<perf.out>.maps, "# sf-maps 2" — sf/dump.c), which says which address
  *     ranges belong to which (comm, file); and
  *   - a directory of pre-built per-binary tables (perf.user_ftabs, one
- *     <guest-path>.sfwtab + .meta pair per binary — "[未落地] per-binary 表
- *     资产化" in tools/sf/arch/stack-sampler.md, built by a separate T8.2 slice).
+ *     <guest-path>.sfwtab + .meta pair per binary — research/archive/sf-arch/
+ *     stack-sampler.md「[未落地] per-binary 表资产化」, built by gen-usertabs.sh).
  *
- * Byte layout is frozen in tools/sf/arch/stack-sampler.md "[未落地] SFUTAB1
- * 契约" — that document is the only spec; do not improvise fields here.
+ * Byte layout is frozen in research/archive/sf-arch/stack-sampler.md
+ * 「用户态帧表与多表路由」— do not improvise fields here.
  *
  * Env:
  *   perf.user_ftabs    directory holding the <guest-path>.sfwtab + .meta pairs.

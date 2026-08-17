@@ -1,7 +1,8 @@
 /*
  * sf/snap/restore — top-level snapshot save/restore for the multi-level tree.
- * 当前契约:tools/sf/arch/restore.md(删减矩阵 = restore 为什么这样安全)+
- * arch/snapshot-tree.md(save 落盘与树结构)。 T1 (行为不变闸): only the root node exists; RAM/device still
+ * 当前契约:research/archive/sf-arch/restore.md「stock loadvm 到 sf hot restore 的删减矩阵」
+ * (restore 为什么这样安全)+ tools/sf/doc/design/snapshot-tree.md「落盘布局」(save 落盘与树结构)。
+ * T1 (行为不变闸): only the root node exists; RAM/device still
  * delegate to the existing dirty engine + preparse/replay. The delta-restore
  * resolve path (sf_resolve) is implemented in node.c and exercised by the
  * root-creation self-check; T2/T3 put it on the hot path.

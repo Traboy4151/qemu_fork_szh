@@ -1,9 +1,9 @@
 /*
  * sf/dump — the dump detour: a framework-owned round trip that gets ONE piece of
  * state only the guest can produce, without letting that work into the measured
- * run. Design (authoritative): arch/control-channel.md「dump 绕行:SNAPSHOT 上的
- * hint + 应答 OFFER + restore 回原点」; the consumer side of the data (maps identity
- * for user frames) is arch/stack-sampler.md「maps 身份」.
+ * run. Design (authoritative): research/archive/sf-arch/control-channel.md「dump 绕行:
+ * SNAPSHOT 上的 hint + 应答 OFFER + restore 回原点」; the consumer side of the data
+ * (maps identity for user frames) is research/archive/sf-arch/stack-sampler.md「maps 身份」.
  *
  *   SNAPSHOT boundary (guest hint / host `D`) -> write the control word + open the
  *   dump-window -> continue -> guest consume-and-clears, walks /proc/<pid>/maps,

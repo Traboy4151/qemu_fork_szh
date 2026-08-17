@@ -105,8 +105,8 @@ typedef struct {
     uint32_t entry_bytes;   /* sizeof(struct kvm_sf_ident) */
 } SfStackFileIdentHdr;
 
-/* Trigger management (plan 2026-08-09-01, tools/sf/arch/stack-sampler.md
- * 「触发器动态增删」). A perf event is (trigger) x (collector); starting and
+/* Trigger management (plan 2026-08-09-01, tools/sf/doc/usage/sampling.md
+ * 「定义与开关切两半」). A perf event is (trigger) x (collector); starting and
  * stopping observation is adding and removing triggers, not re-arming the
  * sampler — re-arming resets the session's time origin (seq / cyc_guest /
  * arm_tsc_wall) and would put a second origin inside one file.
