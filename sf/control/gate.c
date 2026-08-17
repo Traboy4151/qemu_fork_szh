@@ -738,7 +738,7 @@ static void sf_gate_cold_park(CPUState *cpu, run_on_cpu_data unused)
 
 /*
  * `C` — cold-start this process onto the configured tree and park on the boundary
- * the snapshot was taken at (arch/config-model.md「cold-start:两种形态」).
+ * the snapshot was taken at (research/archive/sf-arch/config-model.md「cold-start:两种形态」).
  * Main-loop dispatch: the guest is RUNNING, so there is no parked vcpu to run it,
  * and vm_stop can only be done here. The reply is the park's own 'c', emitted by
  * the work item above once the vcpu picks it up.

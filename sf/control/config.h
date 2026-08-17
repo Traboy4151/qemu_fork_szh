@@ -1,6 +1,6 @@
 /*
  * sf/control/config — the sf configuration table (design:
- * tools/sf/arch/config-model.md「一张表 + 分层入口」).
+ * tools/sf/doc/usage/config.md).
  *
  * One table, one row per knob: key / type / default / boot|runtime / one-line
  * help. The table (config.c) is the single source of truth; every entry point

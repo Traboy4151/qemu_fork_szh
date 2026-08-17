@@ -5520,7 +5520,7 @@ SRST
     Read sf apparatus configuration from *file*: one ``key = value`` per line,
     ``#`` starts a comment. Repeatable — the files are applied in the order
     given, so a batch can share a base file and stack a per-arm file on top.
-    An unclaimed key is fatal. See ``tools/sf/arch/config-model.md``.
+    An unclaimed key is fatal. See ``tools/sf/doc/usage/config.md``.
 ERST
 
 DEF("sf", HAS_ARG, QEMU_OPTION_sf,

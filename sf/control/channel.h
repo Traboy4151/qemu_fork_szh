@@ -23,7 +23,7 @@
  * timeout are startup config (sf/control/config.h), not pipe commands. */
 typedef enum {
     SF_CTL_CONTINUE = 'c',   /* resume to next boundary */
-    /* Host-driven cold-start (arch/config-model.md「cold-start:两种形态」): restore
+    /* Host-driven cold-start (research/archive/sf-arch/config-model.md「cold-start:两种形态」): restore
      * this process onto the configured tree [arg=node id, 0xFFFFFFFF=snap.initial_node]
      * and park the vcpu on the boundary the snapshot was taken at — reply 'c', same
      * as any other checkpoint boundary, so the host configures (shm writes, triggers)

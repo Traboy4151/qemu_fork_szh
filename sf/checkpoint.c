@@ -317,7 +317,7 @@ static void sf_cp_machine_done(Notifier *n, void *unused)
      * one producing content for the next run (T3b S6). */
     sf_shm_save_on_exit();
 
-    /* Boot cold-start = cold-start FORM ONE, guest self-driven (arch/config-model.md
+    /* Boot cold-start = cold-start FORM ONE, guest self-driven (research/archive/sf-arch/config-model.md
      * 「cold-start:两种形态」): no host pipe to wait for, so it runs to completion and
      * lets the guest go. Form two (a host that IS holding the pipe) sends `C` instead
      * and is handled in sf/control/gate.c — it never comes through here.
