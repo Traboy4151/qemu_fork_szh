@@ -3729,6 +3729,17 @@ static void do_kvm_cpu_synchronize_state(CPUState *cpu, run_on_cpu_data arg)
     if (!cpu->vcpu_dirty && !kvm_state->guest_state_protected) {
         Error *err = NULL;
         int ret = kvm_arch_get_registers(cpu, &err);
+
+        /* Set before handling the failure, not after it: cpu_dump_state() with
+         * CPU_DUMP_CODE reads guest memory via cpu_memory_rw_debug(), which
+         * calls cpu_synchronize_state() and lands back here. vcpu_dirty is the
+         * only thing that ends that recursion, so leaving it for the tail of
+         * the function means the error path never terminates — it recurses
+         * until the vCPU thread's stack hits its guard page, burying the actual
+         * error under ~130k repeats of it and turning a clean fatal exit into
+         * SIGSEGV. Same shape upstream. */
+        cpu->vcpu_dirty = true;
+
         if (ret) {
             if (err) {
                 error_reportf_err(err, "Failed to synchronize CPU state: ");
@@ -3739,8 +3750,6 @@ static void do_kvm_cpu_synchronize_state(CPUState *cpu, run_on_cpu_data arg)
             cpu_dump_state(cpu, stderr, CPU_DUMP_CODE);
             vm_stop(RUN_STATE_INTERNAL_ERROR);
         }
-
-        cpu->vcpu_dirty = true;
     }
 }
 
