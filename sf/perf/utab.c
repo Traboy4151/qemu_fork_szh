@@ -427,6 +427,15 @@ void sf_utab_init(void)
                          "and %s does not exist", maps_path);
             exit(1);
         }
+        if (!sf_config()->dangerously_skip_frame_table) {
+            /* 人类拍板 2026-08-18:装了表却没有 maps = 用户帧照样退回纯 FP,和压根没装表
+             * 一样坏,而且更隐蔽(配置上看着装了)。所以这里也 fail-stop,同一个开关放行。 */
+            error_report("sf-utab: perf.user_ftabs 给了,但 %s 不存在 —— 用户表要按 maps "
+                         "路由到每个二进制,没有它用户帧就退回纯 FP(断点打在函数入口的栈会"
+                         "静默少一帧)。打开 dump.maps=1 并给 dump.maps_fp,或显式给 "
+                         "perf.dangerously_skip_frame_table=1", maps_path);
+            exit(1);
+        }
         fprintf(stderr, "sf-utab: no maps at %s, user frames FP only this run\n",
                 maps_path);
         return;

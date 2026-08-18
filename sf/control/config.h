@@ -124,6 +124,7 @@ typedef struct {
     char          kernel_offsets[1024];
     char          frame_table[1024];
     char          user_ftabs[1024];
+    bool          dangerously_skip_frame_table;
     bool          utab_selftest;
     bool          guest_pmc;
     bool          stall_pmc;

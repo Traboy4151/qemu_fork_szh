@@ -631,13 +631,31 @@ struct kvm_sf_arena_hdr {
  * software page-table walker, so host `perf kvm --guest` no longer stops at the
  * leaf RIP. Records are fixed-size, so userspace parses the file as a plain
  * struct kvm_sf_stack_sample array. */
-#define KVM_SF_STACK_MAX_FRAMES 64
+#define KVM_SF_STACK_MAX_FRAMES 192
 
-/* plan 2026-08-09-01: how many (register, offset, width) readings one trigger's
- * collector descriptor can take. Four is what the first use needs — the waker
- * edge reads goid+startpc off the current g (R14) and off the target g (the
- * argument register) — and every extra slot is 8 bytes on EVERY record. */
-#define KVM_SF_COLLECT_MAX 4
+/* plan 2026-08-18-02: how many dereference chains one trigger can take. A chain
+ * may be based on an earlier chain's result, so the chains that share a prefix
+ * (the four readings off `g0 -> m -> curg`) collapse to one walk plus three
+ * leaf reads. Stacks name their (pc, fp) by chain index, so each stack spends
+ * two of these slots. */
+#define KVM_SF_COLLECT_MAX 8
+
+/* plan 2026-08-18-02: how many EXTRA stacks one trigger can ask for, on top of
+ * stack 0 (the sample point itself), which every record always carries. */
+#define KVM_SF_STACK_MAX 4
+
+/* kvm_sf_stack_sample.stack_why[i] — why that stack came out the length it did. */
+#define KVM_SF_STACK_OK		0	/* walked (a zero-length OK stack cannot happen:
+					 * stack 0 always has at least the sampled rip,
+					 * and an extra stack always gets its own pc) */
+#define KVM_SF_STACK_NO_PARK	1	/* the saved frame pointer read back as 0 —
+					 * nothing was parked there. A fact about the
+					 * guest, not a failure. */
+#define KVM_SF_STACK_UNREADABLE	2	/* the chain naming (pc, fp) failed; which one
+					 * and why is in collect_bad */
+#define KVM_SF_STACK_NO_ROOM	3	/* the frame pool ran out before this stack —
+					 * raise max_frames, or the record is deeper
+					 * than KVM_SF_STACK_MAX_FRAMES allows */
 
 /* plan 2026-07-26-02: time-weighting. Every sample now also carries the raw host
  * TSC it was taken at (tsc_wall) and this vCPU's running guest-execution-cycle
@@ -649,6 +667,13 @@ struct kvm_sf_arena_hdr {
  * that triggered this sample (see the kernel-side hrtimer callback comment for
  * why it can be stale-but-correct during a long host stall). */
 struct kvm_sf_stack_sample {
+	/* plan 2026-08-18-02: this record's total byte length, ALWAYS the first
+	 * field and always a multiple of 8. Records are variable-length, so a
+	 * reader steps by this instead of by sizeof() — and it is read before
+	 * anything else in the record, which is why it cannot live anywhere but
+	 * the front. Equals sizeof(struct kvm_sf_stack_sample) + 8 * nframes. */
+	__u32 len;
+	__u32 nframes;	/* total frames across every stack in this record */
 	__u64 ts_ns;	/* ktime_get_ns() (CLOCK_MONOTONIC) at sample time */
 	__u64 cr3;	/* address-space id — separates same-base guest binaries */
 	__u64 rip;
@@ -656,7 +681,7 @@ struct kvm_sf_stack_sample {
 	__u64 rbp;
 	__u64 r14;	/* Go 1.17+ amd64 internal ABI: current g (P3 uses it) */
 	__u32 vcpu_id;
-	__u32 nframes;	/* frames[0] = rip; the rest are return addresses */
+	__u32 pad0;
 	__u64 tsc_wall;	/* raw rdtsc() at sample time — NOT kvm_read_l1_tsc()
 			 * converted, so it stays comparable across samples without
 			 * unwinding any guest-visible tsc_offset/tsc-freeze state */
@@ -666,18 +691,8 @@ struct kvm_sf_stack_sample {
 	__u8  in_guest;	/* 1 if IN_GUEST_MODE at the tick that produced this
 			 * sample (latched on the first tick of a possibly-
 			 * coalesced host-stall run — see sf_stack_timer_fn) */
-	__u8  n_kframes; /* plan 2026-07-29-02 T2: how many frames at the HEAD of
-			 * frames[] are kernel-side (CPL 0). The walk goes from the
-			 * current frame towards older ones and the only privilege
-			 * crossing it can make is kernel->user (a nested interrupt's
-			 * register frame is kernel->kernel), so a chain is always
-			 * [kernel]*[user]* and one turning point describes it — a
-			 * per-frame bitmap would carry no extra information. 0 = a
-			 * pure user chain (CPL=3 sample); == nframes = never crossed
-			 * (kernel-only, boot, or real mode). The analyzer needs this
-			 * because "address in the lower canonical half" does NOT mean
-			 * "user frame": early boot runs the kernel at physical
-			 * addresses that collide with a guest binary's text. */
+	__u8  n_stacks;	/* plan 2026-08-18-02: stacks in this record, stack 0 (the
+			 * sample point) included. 0 only for an empty marker. */
 	__u16 ident;	/* plan 2026-07-29-02 T5: slot into the ident table this
 			 * harvest returns (0 = unknown: sampler disarmed for
 			 * idents, or the comm read failed its sanity check).
@@ -705,11 +720,20 @@ struct kvm_sf_stack_sample {
 	 * sample) x (what to read); these three bytes come out of the old
 	 * pad2[2] and say WHICH trigger produced this record and what its
 	 * collector read. */
-	/* 保留 id:调用方打的标记(KVM_SF_PERF_MARK),不是任何触发器产的事件。 */
+	/* 保留 id:调用方打的标记(KVM_SF_PERF_MARK),不是任何触发器产的事件。
+	 * 取最大值而不是往小的排,免得和 KVM_SF_TRIGGERS 分配的 id 撞上。 */
 #define KVM_SF_TRIG_MARK 255
-	/* 标记的 tag 一般由调用方定义(QEMU 的 SF_MARK_*,从 1 往上);**装置自己打的那些**
-	 * 从最大值往下分配,共用一个 __u32 也撞不上。GUEST_DR = sf 断点 armed 期间 guest 自己
-	 * 试图装硬件断点(它的 DR 写只落进影子 db[],断点不会响)。见内核侧 sf_guest_dr_grab()。 */
+	/* 标记的 tag(collect[0])一般由调用方定义、装置只原样记下(见 KVM_SF_PERF_MARK)。
+	 * **装置自己也会打的那一条**在这里定号:tag 空间共用一个 __u32,所以装置的从最大值往下
+	 * 分配、调用方的从 1 往上(QEMU 的 SF_MARK_*),撞不上。
+	 *
+	 * GUEST_DR:sf 断点 armed 期间,guest 自己往 DR7 写了带使能位(L/G)的值,或 arm 的那一刻
+	 * guest 的 DR7 已经带着使能位。stock 的 KVM_GUESTDBG_USE_HW_BP 机制会把 guest 的 DR
+	 * 读写落进影子 vcpu->arch.db[],不进硬件 —— 也就是说 armed 期间 guest 自己的硬件断点
+	 * **静默失效**。装置不改这个行为(注入 #GP 会真的改变 guest 行为,比静默吃掉更糟),而是
+	 * 让它可见:每一次这样的写在事件流里留一条标记。
+	 * 它同时是一条**读数**:一批跑完这个 tag 一条都没有,就实证了这批 guest 从没试过用硬件
+	 * 断点 ⇒「armed 剥夺 guest 调试能力」这条代价对该批不成立。 */
 #define KVM_SF_MARK_GUEST_DR 0xffffffffu
 	__u8  trig_id;	/* 0 = the hrtimer trigger (the frequency sampler that
 			 * KVM_SF_PERF_TIMER registers); otherwise the id
@@ -721,30 +745,40 @@ struct kvm_sf_stack_sample {
 	__u8  collect_bad; /* bitmask of collect[] entries whose guest read
 			 * faulted (value left 0). A zero here and a zero value
 			 * are different facts — a goid really can be 0. */
-	/* plan 2026-08-09-01 S7: index into frames[] of the first frame that came
-	 * from a RESUME (see kvm_sf_trigger.resume_max), i.e. where one stack ends
-	 * and the parked one picks up. 0 = this walk never resumed — frames[0] is
-	 * always the sampled rip, so it can never be a resume point and makes a
-	 * safe sentinel. Without it the two stacks are spliced into one frames[]
-	 * and read back as a single call chain, which is precisely the
-	 * plausible-looking-but-false chain this project refuses to produce.
+	__u8  pad1;
+	/* plan 2026-08-18-02: where each stack starts in frames[], and how long
+	 * its kernel head is. Stack i owns frames[stack_off[i] .. stack_off[i+1]),
+	 * with stack_off[n_stacks] == nframes as the closing bound — so a stack
+	 * that could not be walked at all (its pc/fp chain failed, or the saved
+	 * frame pointer was 0) is an empty range rather than a missing entry, and
+	 * "nothing was parked here" stays distinct from "one stack short".
 	 *
-	 * The file magic does NOT bump for this field (unlike `ident`, carved out
-	 * of the same pad): an older capture's zero here reads as "never resumed",
-	 * which is exactly what an older capture means.
+	 * stack_nkf[i] is that stack's own kernel-head length, the same turning
+	 * point the single n_kframes used to carry for the one stack there was.
+	 * It has to be per stack: each stack is walked separately and crosses
+	 * privilege on its own, so slicing stack i with stack 0's count would
+	 * hand back a kernel/user split that is legal-looking and wrong. 0 = a
+	 * pure user chain; == that stack's length = never crossed.
 	 *
-	 * ponytail: only the FIRST resume is located. resume_max > 1 is allowed
-	 * and each resume still happens, but the later boundaries are not in the
-	 * record; today's only user resumes once (Go's g0 -> curg). Upgrade path
-	 * if a second one ever matters: pad3 holds three more u8 slots. */
-	__u8  resume_at;
-	__u32 pad3;
-	__u64 frames[KVM_SF_STACK_MAX_FRAMES];
-	/* plan 2026-08-09-01: the rich collector's readings, in descriptor
-	 * order. Appended AFTER frames[] so the frames[] offset (88) that every
-	 * reader hardcodes stays put; the record grew, so the file magic bumped
-	 * (SFSTACK7 -> SFSTACK8). */
+	 * The analyzer needs the split because "address in the lower canonical
+	 * half" does NOT mean "user frame": early boot runs the kernel at
+	 * physical addresses that collide with a guest binary's text. */
+	__u8  stack_off[KVM_SF_STACK_MAX + 2];
+	__u8  stack_nkf[KVM_SF_STACK_MAX + 1];
+	/* plan 2026-08-18-02: why stack i has the length it has. An empty stack has
+	 * more than one cause and they do not mean the same thing — "the guest had
+	 * nothing parked there" is a fact about the guest, "we could not read it"
+	 * is a hole in the measurement — so the record answers it directly instead
+	 * of making a reader reconstruct it from the trigger descriptor, which is
+	 * not in the file at all. */
+	__u8  stack_why[KVM_SF_STACK_MAX + 1];
+	__u8  pad2[4];
+	/* plan 2026-08-09-01: the rich collector's readings, in descriptor order.
+	 * Fixed-size and ahead of frames[], so its offset is a constant even
+	 * though the record is not. */
 	__u64 collect[KVM_SF_COLLECT_MAX];
+	/* Variable-length tail: nframes entries, sliced by stack_off[]. */
+	__u64 frames[];
 };
 
 /* Process-identity resolution mode (kvm_sf_perf_arm.ident_mode, plan
@@ -853,47 +887,49 @@ struct kvm_sf_perf_arm {
  * is itself a signal (a waker with no user goroutine behind it), so it has to
  * be distinguishable from a real 0. */
 struct kvm_sf_collect {
-	__u8  reg;	/* base register, a VCPU_REGS_* index (0 = RAX .. 15 = R15) */
+	__u8  reg;	/* base register, a VCPU_REGS_* index (0 = RAX .. 15 = R15).
+			 * Read only when src == 0. */
 	__u8  width;	/* 1, 2, 4 or 8 bytes — the FINAL read's width */
 	__u8  n_off;	/* offsets used in off[]: 1..KVM_SF_DEREF_MAX */
-	__u8  pad;
+	__u8  src;	/* 0 = the base is `reg`. Otherwise the base is the value
+			 * chain[src - 1] resolved to, and src - 1 must be LESS than
+			 * this chain's own index — forward references only, so the
+			 * order they are written in is the order they resolve in and
+			 * a cycle cannot be expressed. A chain whose source failed is
+			 * itself failed: it marks its own collect_bad bit and never
+			 * reads off a zero base, because "could not follow it" must
+			 * not come back as a plausible-looking number. */
 	__s32 off[KVM_SF_DEREF_MAX];	/* signed byte offsets, applied in order */
 };
 
-/* Frame-pointer walks stop where the chain stops, and on a runtime that parks
- * one stack to run on another the interesting half is on the OTHER side of that
- * stop. Go is the case this exists for: runtime.ready routinely runs on the g0
- * stack, whose FP chain dead-ends at the systemstack switch, so the walk sees
- * runtime internals and never the goroutine that did the waking (measured
- * 2026-08-11: 96% of ready samples ended at runtime.systemstack_switch).
+/* plan 2026-08-18-02: one extra stack to walk, named by the chains that produced
+ * its starting (pc, fp). Frame-pointer walks stop where the chain stops, and on
+ * a runtime that parks one stack to run on another the interesting half is on
+ * the OTHER side of that stop — but the parked context is a pair of words the
+ * guest itself saved, so reading it is exactly what a chain does. Go is the case
+ * this exists for (`g.sched.pc/.bp`), and KVM knows none of that: it walks from
+ * two numbers the caller pointed it at.
  *
- * A resume descriptor says where to pick the walk back up: two chains (same
- * form as a collect item) naming the saved PC and the saved frame pointer of
- * the parked stack. When the walk runs dry, it reads those two, and if the
- * frame pointer is usable it keeps walking from there — the same FP machinery,
- * a different starting frame. resume_max bounds how many times.
- *
- * KVM knows nothing about Go: it reads two numbers from wherever the caller
- * points it and treats them as (pc, fp). What makes them "g0 -> m -> curg ->
- * sched" is entirely in the offsets the caller sends down (which it looks up in
- * DWARF, never hardcodes). Any runtime with a saved-context word pair works the
- * same way. */
+ * A stack whose pc or fp chain failed, or whose fp is 0, is recorded with zero
+ * frames — "nothing was parked here" and "could not read it" stay distinct,
+ * the latter through the source chain's collect_bad bit. */
+struct kvm_sf_stackreq {
+	__u8 pc;	/* chain index holding the saved instruction pointer */
+	__u8 fp;	/* chain index holding the saved frame pointer */
+	__u8 pad[2];
+};
+
 struct kvm_sf_trigger {
 	__u8  id;	/* 1..255, stamped into every event this trigger produces.
 			 * 0 is reserved for the hrtimer trigger. */
-	__u8  n_collect;
-	__u8  resume_max;	/* 0 = never resume (resume_pc/bp ignored);
-				 * >0 = at most this many resumes per walk */
+	__u8  n_collect;	/* chains in collect[], resolved in order */
+	__u8  n_stack;		/* EXTRA stacks in stack[]; stack 0 is the sample
+				 * point and is always walked */
 	__u8  pad;
 	__u32 flags;	/* 0 */
 	__u64 addr;	/* guest linear address of the instruction to break on */
 	struct kvm_sf_collect collect[KVM_SF_COLLECT_MAX];
-	/* Read only when resume_max > 0. Both are read with width 8; their
-	 * `width` field is ignored, since a resume point is a (pc, fp) pair by
-	 * construction and a narrower read would produce a truncated address
-	 * rather than an error. */
-	struct kvm_sf_collect resume_pc;
-	struct kvm_sf_collect resume_bp;
+	struct kvm_sf_stackreq stack[KVM_SF_STACK_MAX];
 };
 
 struct kvm_sf_triggers {
@@ -961,8 +997,8 @@ struct kvm_sf_ident {
 #define KVM_SF_IDENT_MISATTRIB	0xffffu
 
 struct kvm_sf_perf_harvest {
-	__u64 buf;	/* in: user struct kvm_sf_stack_sample[cap] */
-	__u32 cap;	/* in: capacity in samples */
+	__u64 buf;	/* in: user buffer of packed, variable-length records */
+	__u32 cap;	/* in: max records to return this call */
 	__u32 count;	/* out: samples written */
 	__u64 dropped;	/* out: cumulative ring-full drops */
 	__u64 taken;	/* out: cumulative samples taken */
@@ -988,7 +1024,11 @@ struct kvm_sf_perf_harvest {
 				 * cyc_guest are raw host rdtsc(), so this is the
 				 * frequency that converts them to time, saving
 				 * userspace from hardcoding a constant */
-	__u32 pad;
+	__u32 bytes;	/* plan 2026-08-18-02: in — bytes of room at @buf; out —
+			 * bytes actually written. Records are variable-length, so
+			 * @cap alone no longer bounds the copy. 0 in is refused
+			 * (-EINVAL): that is an old userspace that still thinks the
+			 * buffer is a fixed-size array. */
 	/* plan 2026-07-28-02, frame table (KVM_SF_FRAME_TABLE). Cumulative since
 	 * the table was installed. seam_bad is the one that matters: it counts
 	 * places where the table-recovered frame and the plain frame-pointer chain

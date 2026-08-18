@@ -63,7 +63,12 @@
  * carved out of the old pad at the same 600 bytes, so an SFSTACK6 file parsed
  * "successfully" with every sample reading as slot 0 — a readable wrong answer, which
  * is the failure the magic exists to prevent. */
-#define SF_STACK_FILE_MAGIC "SFSTACK8"
+/* SFSTACK9 (plan 2026-08-18-02): records became VARIABLE-length and carry several
+ * stacks — every record starts with its own `len`, `collect[]` moved ahead of
+ * `frames[]`, and the single `resume_at` became `stack_off[]`/`stack_nkf[]`. An
+ * SFSTACK8 file read as SFSTACK9 would slide from the very first record, which is
+ * exactly what the magic is for. */
+#define SF_STACK_FILE_MAGIC "SFSTACK9"
 #define SF_STACK_FILE_TRAILER_MAGIC "SFSTKEND"
 /* Identity section: written after the trailer, so a reader that only knows records +
  * trailer still stops in the right place. Absent when identity resolution was off.
@@ -73,7 +78,12 @@
 
 typedef struct {
     char     magic[8];      /* SF_STACK_FILE_MAGIC, no NUL */
-    uint32_t rec_bytes;     /* sizeof(struct kvm_sf_stack_sample) */
+    uint32_t rec_bytes;     /* plan 2026-08-18-02: records are VARIABLE-length now,
+                             * so this is the FIXED part only (sizeof(struct
+                             * kvm_sf_stack_sample), the header up to frames[]).
+                             * A reader steps by each record's own `len`; this
+                             * field is what tells it the header it is about to
+                             * read is the size it expects. */
     uint32_t max_frames;    /* frames the kernel was told to walk */
     uint64_t arm_tsc_wall;  /* raw rdtsc() at KVM_SF_PERF_ARM: every record's
                               * tsc_wall baseline (KVM_SF_PERF_HARVEST's

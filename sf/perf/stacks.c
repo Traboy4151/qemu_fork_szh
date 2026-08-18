@@ -15,7 +15,14 @@
 #include "sf/control/config.h"   /* the perf.* rows of the config table */
 #include "sf/perf/utab.h"
 
-#define SF_STACK_BATCH 4096    /* samples drained per ioctl (~2.4 MB at 600 B/record) */
+#define SF_STACK_BATCH 4096    /* max records drained per ioctl */
+/* plan 2026-08-18-02: records are variable-length, so the batch buffer is sized
+ * in BYTES — for the worst case, every record in the batch being a max-size one.
+ * The kernel fills it up to whichever bound it hits first (records or bytes) and
+ * leaves the rest in the ring for the next call. */
+#define SF_STACK_BATCH_BYTES ((size_t)SF_STACK_BATCH * SF_STACK_MAX_REC)
+#define SF_STACK_MAX_REC (sizeof(struct kvm_sf_stack_sample) + \
+                          8ul * KVM_SF_STACK_MAX_FRAMES)
 
 static int        g_fd = -1;
 /* dump-window empty markers seen on the way out to the file (nframes == 0 — the
@@ -253,6 +260,45 @@ void sf_stacks_triggers_apply(void)
             t.n, g_trig_dr7);
 }
 
+/* 帧表是**走查**的必需输入,不是可选增强(人类拍板 2026-08-18)。没有表时走查退成纯
+ * frame-pointer,而纯 FP 看不见序言还没 `push %rbp` 的那个函数的调用者 —— 断点打在函数入口
+ * 的那条栈恰好少一帧,而采回来的每一帧都还是正常函数名、看不出缺。实证:同一份 park 现场,
+ * 断点侧走出 `gopark ← chanrecv1 ← …`、从 gobuf 侧走出 `gopark ← chanrecv ← chanrecv1 ← …`
+ * (plan 2026-08-18-02 S5,现场 runs/0818-s5-smoke)。
+ *
+ * **射程 = 装触发器这一下,不是开 session**。会走查的只有触发器(定频的和断点的都从这儿装,
+ * `perf.trig` 与运行时 `sf_trig add` 同一条路),所以闸蹲在这里:一个触发器都不装的会话
+ * —— 典型是 maps 预跑,它只要 `perf.out` 当输出前缀 —— 压根不走查,闸不该碰它。
+ * `perf.kernel_offsets` 也在名单里:用户表按**进程身份**路由到具体二进制,而身份要靠它读
+ * guest 的 task_struct。少了它 `utab_idx` 恒 0xff,`sf_utab_lookup()` 第一行就返回 —— 表照样
+ * 上传成功、日志照样打「N tables M bytes」,却一次都查不到(实撞 plan 2026-08-18-02 S5)。
+ *
+ * **表的内容覆盖不全不在射程内**(人类:那个我们无能为力):`.eh_frame` 覆盖不到的地方
+ * 走查退回纯 FP,那是能力边界,这里不看。 */
+static void sf_ftab_required_or_die(void)
+{
+    const char *miss;
+
+    if (sf_config()->dangerously_skip_frame_table) {
+        return;
+    }
+    miss = !sf_config()->frame_table[0]    ? "perf.frame_table"
+         : !sf_config()->user_ftabs[0]     ? "perf.user_ftabs"
+         : !sf_config()->kernel_offsets[0] ? "perf.kernel_offsets" : NULL;
+    if (!miss) {
+        return;
+    }
+    error_report("sf-stacks: %s 没给,但这一趟要装触发器 —— 采样必须装帧表。没有表时走查退成"
+                 "纯 FP,断点打在函数入口的那条栈会静默少一帧(调用者的返回地址在 [rsp] 上、"
+                 "不在 BP 链上),而榜上每一帧都还是正常函数名。"
+                 "内核表由 tools/sf/analysis/gen_frame_table.py 出、"
+                 "用户表由 tools/sf/test/gen-usertabs.sh 出(它还要 <perf.out>.maps,"
+                 "由一趟只开 dump.maps 的预跑产出);"
+                 "确实要量无表走查就显式给 perf.dangerously_skip_frame_table=1", miss);
+    exit(1);
+}
+
+
 SfTrigMaskRc sf_stacks_trig_set_mask(uint32_t mask, uint32_t *effective)
 {
     bool take_bql;
@@ -318,37 +364,34 @@ static void sf_trig_list(Monitor *mon)
             }
             sf_trig_msg(mon, ":%u", c->width);
         }
-        /* Echo the resume pair too: `list` is how an operator confirms what is
-         * actually registered, and a walk that silently continues onto another
-         * stack is exactly the thing you want stated out loud. */
-        if (s->bp.resume_max) {
-            const struct kvm_sf_collect *r[2] = { &s->bp.resume_pc, &s->bp.resume_bp };
-
-            sf_trig_msg(mon, " resume=");
-            for (uint32_t j = 0; j < 2; j++) {
-                sf_trig_msg(mon, "%s%s:%d", j ? "/" : "", sf_trig_regs[r[j]->reg],
-                            (int)r[j]->off[0]);
-                for (uint32_t k = 1; k < r[j]->n_off; k++) {
-                    sf_trig_msg(mon, ".%d", (int)r[j]->off[k]);
-                }
-                sf_trig_msg(mon, ":8");
-            }
+        /* Echo the extra stacks too: `list` is how an operator confirms what is
+         * actually registered, and a second stack coming back on every event is
+         * exactly the thing you want stated out loud. */
+        for (uint32_t j = 0; j < s->bp.n_stack; j++) {
+            sf_trig_msg(mon, " stack=%u/%u", s->bp.stack[j].pc, s->bp.stack[j].fp);
         }
         sf_trig_msg(mon, "\n");
     }
 }
 
-/* `<reg>:<off>[.<off>...]:<width>` — one rich-collector reading. The offsets are
- * a dereference chain: all but the last are 8-byte pointer hops (see struct
- * kvm_sf_collect). A single offset is the flat case, so the old two-colon syntax
- * keeps working unchanged. Offsets are signed and accept 0x; width is 1/2/4/8
- * (KVM re-checks everything — this is only for a readable message). */
+/* `<reg>:<off>[.<off>...]:<width>` — one chain. The offsets are a dereference
+ * chain: all but the last are 8-byte pointer hops (see struct kvm_sf_collect).
+ * A single offset is the flat case, so the old two-colon syntax keeps working
+ * unchanged. Offsets are signed and accept 0x; width is 1/2/4/8 (KVM re-checks
+ * everything — this is only for a readable message).
+ *
+ * plan 2026-08-18-02: the base can also be `@<n>` — the value chain n already
+ * resolved to, n counted from 0 in the order the chains were written. Chains
+ * that share a prefix then walk it once: the four readings off `g0 -> m -> curg`
+ * become one chain plus three leaf reads, and they can no longer disagree about
+ * WHICH curg they read, which walking the prefix separately allowed.
+ */
 static bool sf_trig_parse_collect(Monitor *mon, char *spec, struct kvm_sf_collect *out)
 {
-    static const char *want = "want <reg>:<off>[.<off>...]:<width>";
+    static const char *want = "want <reg|@n>:<off>[.<off>...]:<width>";
     g_auto(GStrv) offs = NULL;
     char *off_s, *w_s, *end;
-    int reg;
+    int reg, src_idx = 0;
     guint64 w;
     guint n;
 
@@ -360,10 +403,22 @@ static bool sf_trig_parse_collect(Monitor *mon, char *spec, struct kvm_sf_collec
     }
     *off_s++ = '\0';
     *w_s++ = '\0';
-    reg = sf_trig_reg(spec);
-    if (reg < 0) {
-        sf_trig_msg(mon, "sf_trig: unknown register '%s'\n", spec);
-        return false;
+    if (spec[0] == '@') {
+        guint64 src = g_ascii_strtoull(spec + 1, &end, 0);
+
+        if (*end || spec[1] == '\0' || src >= KVM_SF_COLLECT_MAX) {
+            sf_trig_msg(mon, "sf_trig: bad chain reference '%s' — @0..@%d\n",
+                        spec, KVM_SF_COLLECT_MAX - 1);
+            return false;
+        }
+        reg = -1;                       /* base is a chain, not a register */
+        src_idx = (int)src + 1;         /* 0 means "use reg", so store 1-based */
+    } else {
+        reg = sf_trig_reg(spec);
+        if (reg < 0) {
+            sf_trig_msg(mon, "sf_trig: unknown register '%s'\n", spec);
+            return false;
+        }
     }
     offs = g_strsplit(off_s, ".", 0);
     n = g_strv_length(offs);
@@ -387,40 +442,54 @@ static bool sf_trig_parse_collect(Monitor *mon, char *spec, struct kvm_sf_collec
         sf_trig_msg(mon, "sf_trig: bad width '%s' — want 1|2|4|8\n", w_s);
         return false;
     }
-    out->reg = (uint8_t)reg;
+    out->reg = src_idx ? 0 : (uint8_t)reg;   /* KVM rejects a non-zero reg with src */
+    out->src = (uint8_t)src_idx;
     out->width = (uint8_t)w;
     out->n_off = (uint8_t)n;
     return true;
 }
 
-/* `resume=<pc chain>/<fp chain>` — where the walk picks up when the frame-pointer
- * chain runs dry (struct kvm_sf_trigger.resume_max). Both halves use the collect
- * syntax above; their width is ignored (KVM reads 8 — a resume point is a
- * (pc, fp) pair), so write `:8` and mean it.
+/* `stack=<pc>/<fp>` — one extra stack to walk, naming the chains that produced
+ * its starting (pc, fp) by their index (0-based, in the order the collect items
+ * were written). A frame-pointer walk stops where the chain stops, and on a
+ * runtime that parks one stack to run on another the interesting half is on the
+ * other side of that stop — but the parked context is a pair of words the guest
+ * itself saved, so a chain is exactly what reads it.
  *
- * The Go case reads `g0 -> m -> curg -> sched`, and the offsets are looked up in
+ * The Go case reads `g.sched.pc` / `g.sched.bp`, and the offsets are looked up in
  * DWARF by the caller (tools/sf/analysis/gen_wake_triggers.py), never written
  * here: nothing in QEMU or KVM knows this is Go.
- *
- * ponytail: resume_max is fixed at 1 — one parked stack is what a Go g0 switch
- * leaves behind. The field is already per-trigger in the ABI, so a nesting
- * runtime only needs a `@<n>` suffix here.
  */
-static bool sf_trig_parse_resume(Monitor *mon, char *spec, struct kvm_sf_trigger *out)
+static bool sf_trig_parse_stack(Monitor *mon, char *spec, struct kvm_sf_stackreq *out)
 {
     char *slash = strchr(spec, '/');
+    char *end;
+    guint64 pc, fp;
 
     if (!slash) {
-        sf_trig_msg(mon, "sf_trig: bad resume '%s' — want "
-                    "resume=<pc chain>/<fp chain>\n", spec);
+        sf_trig_msg(mon, "sf_trig: bad stack '%s' — want stack=<pc>/<fp> "
+                    "(collect-item indices)\n", spec);
         return false;
     }
     *slash++ = '\0';
-    if (!sf_trig_parse_collect(mon, spec, &out->resume_pc) ||
-        !sf_trig_parse_collect(mon, slash, &out->resume_bp)) {
+    pc = g_ascii_strtoull(spec, &end, 0);
+    if (*end || spec[0] == '\0') {
+        sf_trig_msg(mon, "sf_trig: bad stack pc index '%s'\n", spec);
         return false;
     }
-    out->resume_max = 1;
+    fp = g_ascii_strtoull(slash, &end, 0);
+    if (*end || slash[0] == '\0') {
+        sf_trig_msg(mon, "sf_trig: bad stack fp index '%s'\n", slash);
+        return false;
+    }
+    if (pc >= KVM_SF_COLLECT_MAX || fp >= KVM_SF_COLLECT_MAX) {
+        sf_trig_msg(mon, "sf_trig: stack index out of range — 0..%d\n",
+                    KVM_SF_COLLECT_MAX - 1);
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    out->pc = (uint8_t)pc;
+    out->fp = (uint8_t)fp;
     return true;
 }
 
@@ -453,6 +522,7 @@ bool sf_stacks_trig_cmd(Monitor *mon, const char *args)
     }
     verb = g_ptr_array_index(w, 0);
     if (!strcmp(verb, "add")) {
+        sf_ftab_required_or_die();
         SfTrigSlot *s = NULL;
         uint32_t slot = 0;
         char *end;
@@ -530,22 +600,26 @@ bool sf_stacks_trig_cmd(Monitor *mon, const char *args)
                            (char *)g_ptr_array_index(w, 1));
             return false;
         }
-        /* Trailing args are collect items, except `resume=…` which configures
-         * where the walk continues (it is not a reading, so it does not spend
-         * one of the collect slots). */
+        /* Trailing args are collect items, except `stack=…` which asks for one
+         * more stack (it is not a reading, so it does not spend a collect slot —
+         * it names two of them). Order matters for the chains: `@n` may only
+         * point at one written earlier, and KVM rejects anything else. */
         for (guint i = 2; i < w->len; i++) {
             char *a = g_ptr_array_index(w, i);
 
-            if (g_str_has_prefix(a, "resume=")) {
-                if (s->bp.resume_max) {
-                    sf_trig_msg(mon, "sf_trig: one resume= per trigger\n");
+            if (g_str_has_prefix(a, "stack=")) {
+                if (s->bp.n_stack >= KVM_SF_STACK_MAX) {
+                    sf_trig_msg(mon, "sf_trig: at most %d stack= per trigger\n",
+                                KVM_SF_STACK_MAX);
                     memset(s, 0, sizeof(*s));
                     return false;
                 }
-                if (!sf_trig_parse_resume(mon, a + strlen("resume="), &s->bp)) {
+                if (!sf_trig_parse_stack(mon, a + strlen("stack="),
+                                         &s->bp.stack[s->bp.n_stack])) {
                     memset(s, 0, sizeof(*s));
                     return false;
                 }
+                s->bp.n_stack++;
                 continue;
             }
             if (s->bp.n_collect >= KVM_SF_COLLECT_MAX) {
@@ -573,8 +647,10 @@ bool sf_stacks_trig_cmd(Monitor *mon, const char *args)
         g_trig_mask |= 1u << slot;
         g_trig_dirty = true;
         sf_trig_msg(mon, "sf_trig: added slot=%u id=%u addr=0x%" PRIx64
-                       " collect=%u (enabled) — takes effect at the next checkpoint\n",
-                       slot, s->bp.id, (uint64_t)s->bp.addr, s->bp.n_collect);
+                       " collect=%u stacks=%u (enabled) — takes effect at the "
+                       "next checkpoint\n",
+                       slot, s->bp.id, (uint64_t)s->bp.addr, s->bp.n_collect,
+                       s->bp.n_stack);
         return true;
     }
     /* del / enable / disable all address a trigger the same way — by id, or
@@ -649,7 +725,8 @@ bool sf_stacks_trig_cmd(Monitor *mon, const char *args)
         return true;
     }
     sf_trig_msg(mon, "sf_trig: [list] | add timer:<hz> "
-                   "| add <addr> [<reg>:<off>[.<off>...]:<width>]... "
+                   "| add <addr> [<reg|@n>:<off>[.<off>...]:<width>]... "
+                   "[stack=<pc>/<fp>]... "
                    "| del <id>|all | enable <id>|all | disable <id>|all\n");
     return false;
 }
@@ -660,6 +737,7 @@ static void sf_stacks_drain(void)
         struct kvm_sf_perf_harvest h = {
             .buf = (uint64_t)(uintptr_t)g_batch,
             .cap = SF_STACK_BATCH,
+            .bytes = SF_STACK_BATCH_BYTES,
             .ident_buf = (uint64_t)(uintptr_t)g_ident,
             .ident_cap = KVM_SF_IDENT_MAX,
         };
@@ -690,17 +768,28 @@ static void sf_stacks_drain(void)
         if (!h.count) {
             return;
         }
-        for (uint32_t i = 0; i < h.count; i++) {
+        /* 变长记录:按每条自己的 len 步进,不能再当定长数组索引。 */
+        for (uint32_t i = 0, off = 0; i < h.count; i++) {
             const struct kvm_sf_stack_sample *rec =
-                (const struct kvm_sf_stack_sample *)g_batch + i;
+                (const struct kvm_sf_stack_sample *)((char *)g_batch + off);
+
+            if (rec->len < sizeof(*rec) || off + rec->len > h.bytes) {
+                /* 内核那边已经把长度校验过一遍并会 -EIO;到这里还不合法只可能是
+                 * 两边结构体不同源。继续写下去会往文件里塞进一段从此错位的流。 */
+                error_report("sf-stacks: record len=%u at +%u (bytes=%u) — "
+                             "kvm module and QEMU disagree on the record layout",
+                             rec->len, off, h.bytes);
+                exit(1);
+            }
             /* 只数**dump-window** 的空 marker。装置打的标记(`KVM_SF_PERF_MARK`,
              * 2026-08-09 起每条 CHECKPOINT 边界一条)同样是 nframes=0,但它与"绕行期间
              * 抑制了走查"毫无关系 —— 混在一起数,这个读数就恒等于「边界数 + 抑制数」,
              * 而 e2e/race-loop.sh 的存档命中臂正是靠「一个都没有」判定绕行没跑
              * (2026-08-10 撞到:cache hit 那趟报 7 个 marker,7 = 那一趟的边界数)。 */
             g_markers += rec->nframes == 0 && rec->trig_id != KVM_SF_TRIG_MARK;
+            off += rec->len;
         }
-        want = (ssize_t)((size_t)h.count * sizeof(struct kvm_sf_stack_sample));
+        want = (ssize_t)h.bytes;
         if (write(g_fd, g_batch, want) != want) {
             /* Losing samples silently would make a thin stack look like a real
              * measurement. Stop the sampler for real — the kernel side too:
@@ -1039,7 +1128,7 @@ void sf_stacks_init(void)
 
     /* plan 2026-07-26-02: arm BEFORE the header write (was after) — the header
      * now carries the arm baseline/tsc_khz, which only exist once armed. */
-    g_batch = g_malloc(SF_STACK_BATCH * sizeof(struct kvm_sf_stack_sample));
+    g_batch = g_malloc(SF_STACK_BATCH_BYTES);
     r = kvm_vm_ioctl(kvm_state, KVM_SF_PERF_ARM, &arm);
     if (r < 0) {
         error_report("sf-stacks: KVM_SF_PERF_ARM failed: %s (sf-kvm patch with the "
