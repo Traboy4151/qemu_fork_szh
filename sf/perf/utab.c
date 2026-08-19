@@ -8,19 +8,21 @@
 #include "sf/perf/utab.h"
 #include "sf/control/config.h"   /* perf.user_ftabs / perf.out / perf.utab_selftest */
 
-/* SFWTAB2 header layout (tools/sf/analysis/gen_frame_table.py, sf-kvm.patch
- * SF_FT_HDR_BYTES): magic[8] + u32 n(entries) + u32 nblk(blocks) + u64 text_start +
- * u64 text_end, then nblk blocks (8 B each) then n entries (4 B each) verbatim —
- * this file copies that tail into the union blob unparsed, it only reads the
- * header to learn the sizes and the native coverage range. */
-#define SF_FT_HDR_BYTES 32
-#define SF_FT_MAGIC     "SFWTAB2\0"
+/* SFWTAB4 (tools/sf/analysis/frame_table_fmt.py's module docstring is the wire
+ * format's truth source). This file carries each per-binary image into the union
+ * blob WHOLE and unparsed — it only checks the magic and that the header's
+ * total_len (at +52) agrees with the file, because everything else about the
+ * image is re-derived and re-checked by the kernel's sf_ftab_validate(). */
+#define SF_FT_HDR_BYTES 64
+#define SF_FT_MAGIC     "SFWTAB4\0"
+#define SF_FT_TOTAL_OFF 52
 
-/* SFUTAB1 wire structs (research/archive/sf-arch/stack-sampler.md「用户态帧表与多表路由」—
- * the only spec; field order chosen so plain C struct layout already matches the
- * documented byte offsets with zero compiler padding, checked below). */
+/* SFUTAB2 wire structs. The consumer is sf-kvm.patch's struct sf_utab_{comm,route,table}
+ * and these declarations are the same bytes — field order is chosen so plain C struct
+ * layout already has zero compiler padding, checked below. Version discipline (old magic
+ * hard-refused, never a compatibility branch) → plan 2026-08-19-03 §2.8. */
 typedef struct {
-    char     magic[8];       /* "SFUTAB1\0" */
+    char     magic[8];       /* "SFUTAB2\0" */
     uint32_t n_comms;
     uint32_t n_routes;
     uint32_t n_tables;
@@ -42,19 +44,18 @@ typedef struct {
     uint32_t pad;
 } SfUtabRoute;
 
+/* Where this binary's SFWTAB4 image sits in the blob. Nothing about the image
+ * is restated here — the image carries its own text range, sizes and segment
+ * offsets, and a second copy would be a second thing that can be wrong. */
 typedef struct {
-    uint64_t text_start;     /* native coordinates */
-    uint64_t text_end;
-    uint32_t blocks_off;     /* bytes from blob start, 4-aligned */
-    uint32_t nblocks;
-    uint32_t ents_off;       /* bytes from blob start */
-    uint32_t nivals;
+    uint32_t tab_off;        /* bytes from blob start, 8-aligned */
+    uint32_t tab_len;
 } SfUtabTableDir;
 
 QEMU_BUILD_BUG_ON(sizeof(SfUtabHdr) != 32);
 QEMU_BUILD_BUG_ON(sizeof(SfUtabComm) != 24);
 QEMU_BUILD_BUG_ON(sizeof(SfUtabRoute) != 32);
-QEMU_BUILD_BUG_ON(sizeof(SfUtabTableDir) != 32);
+QEMU_BUILD_BUG_ON(sizeof(SfUtabTableDir) != 8);
 
 /* ---- maps parsing: "# sf-maps 2" -> comm -> [ranges] (sf/dump.c produces it) ---- */
 
@@ -162,9 +163,7 @@ static GPtrArray *parse_maps(char *text, const char *path)
 
 typedef struct {
     uint32_t   idx;               /* position in the table directory */
-    uint64_t   text_start, text_end;
-    uint32_t   nblocks, nivals;
-    GByteArray *body;              /* raw blocks+ents tail, copied verbatim */
+    GByteArray *body;              /* the whole SFWTAB4 image, copied verbatim */
     int64_t    bias_elf;
 } TableAsset;
 
@@ -194,9 +193,7 @@ static TableAsset *load_table_asset(const char *dir, const char *guest_path)
     GError *err = NULL;
     gsize blob_len = 0;
     int64_t bias_elf;
-    uint32_t n, nblk;
-    uint64_t text_start, text_end;
-    size_t need;
+    uint32_t total;
     TableAsset *a;
 
     if (!g_file_test(sfwtab_path, G_FILE_TEST_EXISTS)) {
@@ -218,30 +215,21 @@ static TableAsset *load_table_asset(const char *dir, const char *guest_path)
         exit(1);
     }
     if (blob_len < SF_FT_HDR_BYTES || memcmp(blob, SF_FT_MAGIC, 8)) {
-        error_report("sf-utab: %s is not a SFWTAB2 image (bad magic or short read, "
-                     "%zu bytes)", sfwtab_path, (size_t)blob_len);
+        error_report("sf-utab: %s is not a SFWTAB4 image (bad magic or short read, "
+                     "%zu bytes) — regenerate it with the current generator",
+                     sfwtab_path, (size_t)blob_len);
         exit(1);
     }
-    memcpy(&n, blob + 8, 4);
-    memcpy(&nblk, blob + 12, 4);
-    memcpy(&text_start, blob + 16, 8);
-    memcpy(&text_end, blob + 24, 8);
-    need = SF_FT_HDR_BYTES + 8 * (size_t)nblk + 4 * (size_t)n;
-    if (blob_len != need) {
-        error_report("sf-utab: %s: header claims %u blocks / %u entries (%zu bytes "
-                     "expected) but the file is %zu bytes — regenerate it",
-                     sfwtab_path, nblk, n, need, (size_t)blob_len);
+    memcpy(&total, blob + SF_FT_TOTAL_OFF, 4);
+    if (total != blob_len) {
+        error_report("sf-utab: %s: header says the image is %u bytes but the file is "
+                     "%zu — regenerate it", sfwtab_path, total, (size_t)blob_len);
         exit(1);
     }
     a = g_new0(TableAsset, 1);
-    a->text_start = text_start;
-    a->text_end = text_end;
-    a->nblocks = nblk;
-    a->nivals = n;
     a->bias_elf = bias_elf;
-    a->body = g_byte_array_sized_new(need - SF_FT_HDR_BYTES);
-    g_byte_array_append(a->body, (const guint8 *)blob + SF_FT_HDR_BYTES,
-                        need - SF_FT_HDR_BYTES);
+    a->body = g_byte_array_sized_new(blob_len);
+    g_byte_array_append(a->body, (const guint8 *)blob, blob_len);
     return a;
 }
 
@@ -274,7 +262,7 @@ static gint route_cmp(gconstpointer pa, gconstpointer pb)
     return (a->va_start > b->va_start) - (a->va_start < b->va_start);
 }
 
-/* Assemble the SFUTAB1 blob from the parsed comms + resolved table cache. Returns
+/* Assemble the SFUTAB2 blob from the parsed comms + resolved table cache. Returns
  * a GByteArray the caller owns, or NULL if not one route resolved to a table
  * (nothing to upload — same "legal off" outcome as an empty perf.user_ftabs). */
 static GByteArray *build_utab(const char *dir, GPtrArray *comms)
@@ -340,19 +328,20 @@ static GByteArray *build_utab(const char *dir, GPtrArray *comms)
                            table_list->len * sizeof(SfUtabTableDir));
     for (guint ti = 0; ti < table_list->len; ti++) {
         TableAsset *ta = g_ptr_array_index(table_list, ti);
-        SfUtabTableDir td = {
-            .text_start = ta->text_start,
-            .text_end = ta->text_end,
-            .blocks_off = body_base + body->len,
-            .nblocks = ta->nblocks,
-            .ents_off = body_base + body->len + ta->nblocks * 8,
-            .nivals = ta->nivals,
-        };
+        SfUtabTableDir td;
+
+        /* 8-align each image: its recipe records are 8-aligned inside it, and
+         * the kernel refuses an unaligned tab_off rather than fix it up. */
+        while ((body_base + body->len) & 7) {
+            g_byte_array_append(body, (const guint8 *)"\0", 1);
+        }
+        td.tab_off = body_base + body->len;
+        td.tab_len = ta->body->len;
         g_array_append_val(table_dir, td);
         g_byte_array_append(body, ta->body->data, ta->body->len);
     }
 
-    memcpy(hdr.magic, "SFUTAB1\0", 8);
+    memcpy(hdr.magic, "SFUTAB2\0", 8);
     hdr.n_comms = comm_dir->len;
     hdr.n_routes = routes->len;
     hdr.n_tables = table_list->len;

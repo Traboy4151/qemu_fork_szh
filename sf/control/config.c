@@ -243,7 +243,7 @@ static SfCfgItem sf_cfg_table[] = {
       .help = "kernel-side frame table blob; empty = FP-chain only, set-but-broken is fatal" },
     { .key = "perf.user_ftabs", .type = SF_T_STR, .def = "", .runtime = false,
       .dst = sf_cfg.user_ftabs, .cap = sizeof(sf_cfg.user_ftabs),
-      .help = "per-binary user frame-table dir, unioned into one SFUTAB1 upload. It needs <perf.out>.maps to already exist, and when that is missing it only warns and leaves user frames on FP-chain only" },
+      .help = "per-binary user frame-table dir, unioned into one SFUTAB2 upload. It needs <perf.out>.maps to already exist, and when that is missing it only warns and leaves user frames on FP-chain only" },
     { .key = "perf.dangerously_skip_frame_table", .type = SF_T_BOOL, .def = "0", .runtime = false,
       .dst = &sf_cfg.dangerously_skip_frame_table,
       .help = "run the sampler with NO frame table. Without a table the walk is pure frame-pointer, and pure FP cannot see the caller of a function whose prologue has not pushed %rbp yet — a breakpoint at a function entry silently loses exactly one frame, and the resulting stacks look completely normal. Set this only for arms that deliberately measure the tableless walk" },
