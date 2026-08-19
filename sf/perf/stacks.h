@@ -35,9 +35,9 @@
  *                      windows. Empty = walk without it; set-but-unreadable, or
  *                      rejected by KVM = hard error, never a silent downgrade.
  *
- * File format (SFSTACK6): a 32-byte header, then a plain array of
- * struct kvm_sf_stack_sample (hdr.rec_bytes each), then an optional 40-byte
- * trailer. The header carries the KVM_SF_PERF_ARM baseline (arm_tsc_wall) and the
+ * File format (SF_STACK_FILE_MAGIC): a 32-byte header, then the records — each
+ * one a struct kvm_sf_stack_sample of its own `len` bytes, hdr.rec_bytes being
+ * the fixed part they all share — then an optional 40-byte trailer. The header carries the KVM_SF_PERF_ARM baseline (arm_tsc_wall) and the
  * host TSC frequency (tsc_khz) — both needed to turn every record's
  * tsc_wall/cyc_guest into a time-weighted profile, and both otherwise only
  * readable live via KVM_SF_PERF_HARVEST, which an offline analyzer reading
@@ -68,7 +68,16 @@
  * `frames[]`, and the single `resume_at` became `stack_off[]`/`stack_nkf[]`. An
  * SFSTACK8 file read as SFSTACK9 would slide from the very first record, which is
  * exactly what the magic is for. */
-#define SF_STACK_FILE_MAGIC "SFSTACK9"
+/* 版本 10(plan 2026-08-19-02 T6b):记录的 `pad1` 变成 `bp_site`(本次取样时 vCPU 停在哪个
+ * 断点站点),记录长度不变。**正因为长度不变才必须升版本**:上一代这个字节恒 0,新读端按新
+ * 口径读一份旧文件,每一条都得到 bp_site = 0,于是「泄漏样本」(trig_id 0 且 bp_site 非 0)
+ * 一条都数不出来 —— 一个读得通的错答案「这批没泄漏」,而那正是 magic 存在的目的。旧文件在
+ * 读端 parse_header 硬拒。
+ *
+ * 字面量写成 `SFSTACKA`:magic 是**不带 NUL 的 8 字节**,前缀 `SFSTACK` 已占 7,版本只剩
+ * 一个字符,所以 10 起按十六进制写(9 → A)。写端 memcpy 恒取 sizeof(magic),两位数字面量
+ * 会被静默截成 `SFSTACK1`,与将来的版本 1x 全部撞车。 */
+#define SF_STACK_FILE_MAGIC "SFSTACKA"
 #define SF_STACK_FILE_TRAILER_MAGIC "SFSTKEND"
 /* Identity section: written after the trailer, so a reader that only knows records +
  * trailer still stops in the right place. Absent when identity resolution was off.

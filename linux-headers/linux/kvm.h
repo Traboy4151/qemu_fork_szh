@@ -745,7 +745,16 @@ struct kvm_sf_stack_sample {
 	__u8  collect_bad; /* bitmask of collect[] entries whose guest read
 			 * faulted (value left 0). A zero here and a zero value
 			 * are different facts — a goid really can be 0. */
-	__u8  pad1;
+	/* plan 2026-08-19-03「第四件」:本次取样时 vCPU **停在哪个断点站点**(rip 等于某个
+	 * 已装触发器的 addr 就填它的 id,否则 0)。它和 trig_id 问的是两件事 —— trig_id 是
+	 * 「谁置的 pending」,bp_site 是「停在哪儿」—— 一个 __u8 扛两个语义时,断点命中与
+	 * 定频 tick 合并的那一条只能二选一,泄漏样本(站点上停着、pending 却是 tick 置的)
+	 * 两个语义都丢。分开之后三类样本各自可辨:
+	 *   断点命中   trig_id == bp_site != 0
+	 *   泄漏       trig_id == 0 且 bp_site != 0
+	 *   干净定频   两者皆 0
+	 */
+	__u8  bp_site;
 	/* plan 2026-08-18-02: where each stack starts in frames[], and how long
 	 * its kernel head is. Stack i owns frames[stack_off[i] .. stack_off[i+1]),
 	 * with stack_off[n_stacks] == nframes as the closing bound — so a stack
@@ -916,7 +925,16 @@ struct kvm_sf_collect {
 struct kvm_sf_stackreq {
 	__u8 pc;	/* chain index holding the saved instruction pointer */
 	__u8 fp;	/* chain index holding the saved frame pointer */
-	__u8 pad[2];
+	/* plan 2026-08-19-02 T6b: OPTIONAL third reading — the chain index holding
+	 * the parked context's saved stack pointer, stored 1-BASED so that 0 keeps
+	 * meaning "not given" (same encoding trick as kvm_sf_collect.src, and the
+	 * reason a descriptor written before this field existed still means what it
+	 * meant). Without an sp the walk is a plain frame-pointer chain and consults
+	 * no table at all (every table kind states its CFA relative to sp); with one
+	 * it gets window correction and CFA-class table steps, exactly like the
+	 * sample point's own stack. */
+	__u8 sp;
+	__u8 pad;
 };
 
 struct kvm_sf_trigger {

@@ -368,7 +368,12 @@ static void sf_trig_list(Monitor *mon)
          * actually registered, and a second stack coming back on every event is
          * exactly the thing you want stated out loud. */
         for (uint32_t j = 0; j < s->bp.n_stack; j++) {
-            sf_trig_msg(mon, " stack=%u/%u", s->bp.stack[j].pc, s->bp.stack[j].fp);
+            const struct kvm_sf_stackreq *rq = &s->bp.stack[j];
+
+            sf_trig_msg(mon, " stack=%u/%u", rq->pc, rq->fp);
+            if (rq->sp) {                       /* 1-based; 0 = 没给 sp */
+                sf_trig_msg(mon, "/%u", rq->sp - 1);
+            }
         }
         sf_trig_msg(mon, "\n");
     }
@@ -449,47 +454,55 @@ static bool sf_trig_parse_collect(Monitor *mon, char *spec, struct kvm_sf_collec
     return true;
 }
 
-/* `stack=<pc>/<fp>` — one extra stack to walk, naming the chains that produced
- * its starting (pc, fp) by their index (0-based, in the order the collect items
- * were written). A frame-pointer walk stops where the chain stops, and on a
- * runtime that parks one stack to run on another the interesting half is on the
- * other side of that stop — but the parked context is a pair of words the guest
- * itself saved, so a chain is exactly what reads it.
+/* `stack=<pc>/<fp>[/<sp>]` — one extra stack to walk, naming the chains that
+ * produced its starting (pc, fp) — and OPTIONALLY its sp — by their index
+ * (0-based, in the order the collect items were written). A frame-pointer walk
+ * stops where the chain stops, and on a runtime that parks one stack to run on
+ * another the interesting half is on the other side of that stop — but the parked
+ * context is a couple of words the guest itself saved, so a chain is exactly what
+ * reads it.
  *
- * The Go case reads `g.sched.pc` / `g.sched.bp`, and the offsets are looked up in
+ * The third item is optional because a parked context does not always have a
+ * saved sp to read. Given one, the walk of that stack gets window correction and
+ * CFA-class table steps (same treatment as the sample point's own stack); without
+ * one it stays a plain FP chain, consulting no table at all — every table kind
+ * states its CFA relative to sp, so a made-up sp turns every frame's CFA into
+ * fiction. `sp` goes to KVM 1-based, so "not given" stays distinct from "chain 0".
+ *
+ * The Go case reads `g.sched.pc` / `.bp` / `.sp`, and the offsets are looked up in
  * DWARF by the caller (tools/sf/analysis/gen_wake_triggers.py), never written
  * here: nothing in QEMU or KVM knows this is Go.
  */
 static bool sf_trig_parse_stack(Monitor *mon, char *spec, struct kvm_sf_stackreq *out)
 {
-    char *slash = strchr(spec, '/');
-    char *end;
-    guint64 pc, fp;
+    g_auto(GStrv) idx = g_strsplit(spec, "/", 0);
+    guint n = g_strv_length(idx);
+    guint64 v[3];
 
-    if (!slash) {
-        sf_trig_msg(mon, "sf_trig: bad stack '%s' — want stack=<pc>/<fp> "
+    if (n < 2 || n > 3) {
+        sf_trig_msg(mon, "sf_trig: bad stack '%s' — want stack=<pc>/<fp>[/<sp>] "
                     "(collect-item indices)\n", spec);
         return false;
     }
-    *slash++ = '\0';
-    pc = g_ascii_strtoull(spec, &end, 0);
-    if (*end || spec[0] == '\0') {
-        sf_trig_msg(mon, "sf_trig: bad stack pc index '%s'\n", spec);
-        return false;
-    }
-    fp = g_ascii_strtoull(slash, &end, 0);
-    if (*end || slash[0] == '\0') {
-        sf_trig_msg(mon, "sf_trig: bad stack fp index '%s'\n", slash);
-        return false;
-    }
-    if (pc >= KVM_SF_COLLECT_MAX || fp >= KVM_SF_COLLECT_MAX) {
-        sf_trig_msg(mon, "sf_trig: stack index out of range — 0..%d\n",
-                    KVM_SF_COLLECT_MAX - 1);
-        return false;
+    for (guint i = 0; i < n; i++) {
+        static const char *const what[3] = { "pc", "fp", "sp" };
+        char *end;
+
+        v[i] = g_ascii_strtoull(idx[i], &end, 0);
+        if (*end || idx[i][0] == '\0') {
+            sf_trig_msg(mon, "sf_trig: bad stack %s index '%s'\n", what[i], idx[i]);
+            return false;
+        }
+        if (v[i] >= KVM_SF_COLLECT_MAX) {
+            sf_trig_msg(mon, "sf_trig: stack index out of range — 0..%d\n",
+                        KVM_SF_COLLECT_MAX - 1);
+            return false;
+        }
     }
     memset(out, 0, sizeof(*out));
-    out->pc = (uint8_t)pc;
-    out->fp = (uint8_t)fp;
+    out->pc = (uint8_t)v[0];
+    out->fp = (uint8_t)v[1];
+    out->sp = n > 2 ? (uint8_t)v[2] + 1 : 0;    /* 1-based; 0 = 没给 */
     return true;
 }
 
@@ -726,7 +739,7 @@ bool sf_stacks_trig_cmd(Monitor *mon, const char *args)
     }
     sf_trig_msg(mon, "sf_trig: [list] | add timer:<hz> "
                    "| add <addr> [<reg|@n>:<off>[.<off>...]:<width>]... "
-                   "[stack=<pc>/<fp>]... "
+                   "[stack=<pc>/<fp>[/<sp>]]... "
                    "| del <id>|all | enable <id>|all | disable <id>|all\n");
     return false;
 }
@@ -1194,12 +1207,11 @@ void sf_stacks_init(void)
     }
 
     /* plan 2026-08-09-01: probe the triggers ioctl once, with an empty set. It is
-     * also the record-layout handshake — this QEMU writes SFSTACK8 records
-     * (trig_id + collect[], a BIGGER record than SFSTACK7), and a kvm module
-     * without KVM_SF_TRIGGERS is a module that still writes the old ones. Nothing
-     * downstream would notice: the harvest ioctl number did not change, so the
-     * module would happily fill each 632-byte slot with 600 bytes of sample and
-     * 32 bytes of the next one. -ENOTTY here is the only place that is visible. */
+     * also the record-layout handshake — this QEMU writes SF_STACK_FILE_MAGIC
+     * records, and a kvm module without KVM_SF_TRIGGERS is a module that still
+     * writes an older layout. Nothing downstream would notice: the harvest ioctl
+     * number did not change, so the module would happily fill each slot with a
+     * sample of the wrong shape. -ENOTTY here is the only place that is visible. */
     {
         /* The one place this is issued off the vCPU's own thread. Safe only here:
          * sf_stacks_init runs at machine_init_done, before vm_start, so no vCPU is
@@ -1211,8 +1223,8 @@ void sf_stacks_init(void)
         if (r < 0) {
             error_report("sf-stacks: KVM_SF_TRIGGERS probe failed: %s — rebuild and "
                          "hot-swap the kvm modules (vendor/linux/sf-kvm-npt-dbit/"
-                         "build-and-load.sh); this QEMU writes SFSTACK8 records that "
-                         "an older module does not produce", strerror(-r));
+                         "build-and-load.sh); this QEMU writes " SF_STACK_FILE_MAGIC
+                         " records that an older module does not produce", strerror(-r));
             exit(1);
         }
     }
