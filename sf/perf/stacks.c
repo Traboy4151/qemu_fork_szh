@@ -903,6 +903,43 @@ bool sf_stacks_flush(void)
                     (uint64_t)h.ftab_regs_partial[cpl],
                     (uint64_t)h.ftab_seam_bad[cpl]);
         }
+        /* plan 2026-08-19-02 T6a: why the chains ended. A profile whose chains
+         * quietly got shorter and one whose chains are genuinely complete look
+         * the same in the sample stream, so the walker keeps a bucket per
+         * mechanism and they are printed together — a histogram is readable,
+         * eleven scattered numbers are not. Printed whenever anything was
+         * walked; zero buckets are dropped so the line stays short. */
+        {
+            static const char *const wstop[KVM_SF_WSTOP_MAX] = {
+                [KVM_SF_WSTOP_FP_ALIGN]  = "fp_align",
+                [KVM_SF_WSTOP_FP_DELTA]  = "fp_delta",
+                [KVM_SF_WSTOP_NO_RET]    = "no_ret",
+                [KVM_SF_WSTOP_FP_BACK]   = "fp_back",
+                [KVM_SF_WSTOP_READ]      = "read_fail",
+                [KVM_SF_WSTOP_CFA_SPAN]  = "cfa_span",
+                [KVM_SF_WSTOP_NO_CFA]    = "no_cfa",
+                [KVM_SF_WSTOP_TOP]       = "stop_top",
+                [KVM_SF_WSTOP_OPAQUE]    = "stop_opaque",
+                [KVM_SF_WSTOP_REC_SRC]   = "recipe_src",
+                [KVM_SF_WSTOP_REC_LAND]  = "recipe_land",
+                [KVM_SF_WSTEP_NO_TABLE]  = "no_table_fp",
+                [KVM_SF_WSTEP_NO_SP]     = "no_sp_fp",
+            };
+            GString *line = g_string_new("sf-stacks: walk outcomes:");
+            int i, any = 0;
+
+            for (i = 0; i < KVM_SF_WSTOP_MAX; i++) {
+                if (h.walk_stop[i]) {
+                    g_string_append_printf(line, " %s=%" PRIu64,
+                                           wstop[i], (uint64_t)h.walk_stop[i]);
+                    any = 1;
+                }
+            }
+            if (any) {
+                fprintf(stderr, "%s\n", line->str);
+            }
+            g_string_free(line, TRUE);
+        }
         /* plan 2026-07-28-02 ①: how often the user context was recovered from the
          * top of the thread stack, and why it was not. Reported unconditionally
          * once anything was sampled — "no user context" that quietly grew from 2%

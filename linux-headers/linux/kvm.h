@@ -996,6 +996,30 @@ struct kvm_sf_ident {
  * separately via kvm_sf_perf_harvest.ident_no_anchor. */
 #define KVM_SF_IDENT_MISATTRIB	0xffffu
 
+/*
+ * plan 2026-08-19-02 T6a: the walk's terminal (and near-terminal) outcomes, one
+ * bucket each, reported in kvm_sf_perf_harvest.walk_stop[]. The last two are
+ * NOT terminations: they are the two ways a frame silently downgrades to a
+ * plain frame-pointer step, which is how a chain gets shorter without any guard
+ * ever firing — the failure mode a stop-reason histogram alone would hide.
+ */
+enum {
+	KVM_SF_WSTOP_FP_ALIGN = 0,	/* rbp not 8-aligned */
+	KVM_SF_WSTOP_FP_DELTA,		/* rbp - rsp outside [-8, max span] */
+	KVM_SF_WSTOP_NO_RET,		/* the return-address slot read as zero */
+	KVM_SF_WSTOP_FP_BACK,		/* the saved rbp did not strictly climb */
+	KVM_SF_WSTOP_READ,		/* a guest read failed (unmapped/swapped) */
+	KVM_SF_WSTOP_CFA_SPAN,		/* a table CFA landed outside the plausible span */
+	KVM_SF_WSTOP_NO_CFA,		/* REALIGN off the leaf: no r10 to recover the CFA */
+	KVM_SF_WSTOP_TOP,		/* STOP_TOP — the chain is COMPLETE, not lost */
+	KVM_SF_WSTOP_OPAQUE,		/* STOP_OPAQUE — the table cannot express this pc */
+	KVM_SF_WSTOP_REC_SRC,		/* a switch recipe's base register was unavailable */
+	KVM_SF_WSTOP_REC_LAND,		/* a switch recipe's landing failed its self-check */
+	KVM_SF_WSTEP_NO_TABLE,		/* no table covers this pc: plain FP fallback */
+	KVM_SF_WSTEP_NO_SP,		/* no sp: a CFA entry was stepped as FP instead */
+	KVM_SF_WSTOP_MAX,
+};
+
 struct kvm_sf_perf_harvest {
 	__u64 buf;	/* in: user buffer of packed, variable-length records */
 	__u32 cap;	/* in: max records to return this call */
@@ -1088,6 +1112,15 @@ struct kvm_sf_perf_harvest {
 				 * see the walker's third-crossing comment); resolved
 				 * normally (not counted in ident_misattrib), counted
 				 * here so the check's blind spot stays visible */
+	/* plan 2026-08-19-02 T6a: WHY each chain ended, bucketed. A short chain
+	 * and a complete one look identical in the sample stream — the frames
+	 * just stop — so without this the only readable outcome is "the profile
+	 * got thinner", with no way to tell a table that says STOP_TOP (the chain
+	 * is genuinely complete) from a guard that fired on memory the walk could
+	 * not follow. Indexed by KVM_SF_WSTOP_*; aggregated per VM, cumulative
+	 * since arm, not split per CPL (the bucket already names the mechanism,
+	 * and seam_bad is the counter that has to name a table). */
+	__u64 walk_stop[KVM_SF_WSTOP_MAX];
 };
 
 /* for KVM_SET_SIGNAL_MASK */
