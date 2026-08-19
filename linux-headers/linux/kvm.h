@@ -1958,7 +1958,7 @@ struct kvm_enc_region {
  * tools/sf/analysis/gen_frame_table.py. Must match the running guest kernel — a
  * stale table silently attributes wrong callers. */
 struct kvm_sf_frame_table {
-	__u64 blob;	/* in: user pointer to the SFWTAB4 image; 0 = drop the table */
+	__u64 blob;	/* in: user pointer to the SFWTAB5 image; 0 = drop the table */
 	__u32 len;	/* in: image bytes */
 	__u32 pad;
 };
@@ -1991,13 +1991,13 @@ struct kvm_sf_frame_table {
  * No-op under KVM_SF_IDENT_EXACT, which never consults the cache. */
 #define KVM_SF_IDENT_FLUSH           _IO(KVMIO, 0xf2)
 
-/* sf user-space frame tables (plan 2026-07-29-02 T8.2): one SFUTAB2 union blob
+/* sf user-space frame tables (plan 2026-07-29-02 T8.2): one SFUTAB3 union blob
  * (per-comm directory + routes + per-binary interval tables) uploaded once by
  * QEMU before arming. Route key is comm (resolved online via the ident
  * mechanism); cr3 is only the entry point. See
  * research/archive/sf-arch/stack-sampler.md「用户态帧表与多表路由」. */
 struct kvm_sf_user_frame_table {
-	__u64 blob;	/* in: user pointer to the SFUTAB2 image; 0 = drop */
+	__u64 blob;	/* in: user pointer to the SFUTAB3 image; 0 = drop */
 	__u32 len;	/* in: image bytes (0 with blob=0 to drop) */
 	__u32 pad;
 };

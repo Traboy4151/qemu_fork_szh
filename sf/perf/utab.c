@@ -8,21 +8,22 @@
 #include "sf/perf/utab.h"
 #include "sf/control/config.h"   /* perf.user_ftabs / perf.out / perf.utab_selftest */
 
-/* SFWTAB4 (tools/sf/analysis/frame_table_fmt.py's module docstring is the wire
- * format's truth source). This file carries each per-binary image into the union
- * blob WHOLE and unparsed — it only checks the magic and that the header's
- * total_len (at +52) agrees with the file, because everything else about the
- * image is re-derived and re-checked by the kernel's sf_ftab_validate(). */
-#define SF_FT_HDR_BYTES 64
-#define SF_FT_MAGIC     "SFWTAB4\0"
-#define SF_FT_TOTAL_OFF 52
+/* SFWTAB5 (tools/sf/analysis/frame_table_fmt.py's module docstring is the wire
+ * format's truth source, and these three constants are read straight off its
+ * 「段布局」table). This file carries each per-binary image into the union blob
+ * WHOLE and unparsed — it only checks the magic and that the header's total_len
+ * agrees with the file, because everything else about the image is re-derived
+ * and re-checked by the kernel's sf_ftab_validate(). */
+#define SF_FT_HDR_BYTES 76
+#define SF_FT_MAGIC     "SFWTAB5\0"
+#define SF_FT_TOTAL_OFF 72   /* magic 8 + 64 header bytes; last field of the header */
 
-/* SFUTAB2 wire structs. The consumer is sf-kvm.patch's struct sf_utab_{comm,route,table}
+/* SFUTAB3 wire structs. The consumer is sf-kvm.patch's struct sf_utab_{comm,route,table}
  * and these declarations are the same bytes — field order is chosen so plain C struct
  * layout already has zero compiler padding, checked below. Version discipline (old magic
  * hard-refused, never a compatibility branch) → plan 2026-08-19-03 §2.8. */
 typedef struct {
-    char     magic[8];       /* "SFUTAB2\0" */
+    char     magic[8];       /* "SFUTAB3\0" */
     uint32_t n_comms;
     uint32_t n_routes;
     uint32_t n_tables;
@@ -44,7 +45,7 @@ typedef struct {
     uint32_t pad;
 } SfUtabRoute;
 
-/* Where this binary's SFWTAB4 image sits in the blob. Nothing about the image
+/* Where this binary's SFWTAB5 image sits in the blob. Nothing about the image
  * is restated here — the image carries its own text range, sizes and segment
  * offsets, and a second copy would be a second thing that can be wrong. */
 typedef struct {
@@ -163,7 +164,7 @@ static GPtrArray *parse_maps(char *text, const char *path)
 
 typedef struct {
     uint32_t   idx;               /* position in the table directory */
-    GByteArray *body;              /* the whole SFWTAB4 image, copied verbatim */
+    GByteArray *body;              /* the whole SFWTAB5 image, copied verbatim */
     int64_t    bias_elf;
 } TableAsset;
 
@@ -215,7 +216,7 @@ static TableAsset *load_table_asset(const char *dir, const char *guest_path)
         exit(1);
     }
     if (blob_len < SF_FT_HDR_BYTES || memcmp(blob, SF_FT_MAGIC, 8)) {
-        error_report("sf-utab: %s is not a SFWTAB4 image (bad magic or short read, "
+        error_report("sf-utab: %s is not a SFWTAB5 image (bad magic or short read, "
                      "%zu bytes) — regenerate it with the current generator",
                      sfwtab_path, (size_t)blob_len);
         exit(1);
@@ -262,7 +263,7 @@ static gint route_cmp(gconstpointer pa, gconstpointer pb)
     return (a->va_start > b->va_start) - (a->va_start < b->va_start);
 }
 
-/* Assemble the SFUTAB2 blob from the parsed comms + resolved table cache. Returns
+/* Assemble the SFUTAB3 blob from the parsed comms + resolved table cache. Returns
  * a GByteArray the caller owns, or NULL if not one route resolved to a table
  * (nothing to upload — same "legal off" outcome as an empty perf.user_ftabs). */
 static GByteArray *build_utab(const char *dir, GPtrArray *comms)
@@ -341,7 +342,7 @@ static GByteArray *build_utab(const char *dir, GPtrArray *comms)
         g_byte_array_append(body, ta->body->data, ta->body->len);
     }
 
-    memcpy(hdr.magic, "SFUTAB2\0", 8);
+    memcpy(hdr.magic, "SFUTAB3\0", 8);
     hdr.n_comms = comm_dir->len;
     hdr.n_routes = routes->len;
     hdr.n_tables = table_list->len;

@@ -1119,7 +1119,7 @@ void sf_stacks_init(void)
                 ftab_path, (size_t)blob_len);
     }
 
-    /* plan 2026-07-29-02 T8.2: the user-space frame table union (SFUTAB2), one
+    /* plan 2026-07-29-02 T8.2: the user-space frame table union (SFUTAB3), one
      * upload covering every binary the maps artifact knows about. Same "unset is
      * legal, set-but-broken is fatal" convention as perf.frame_table above; see
      * sf/perf/utab.h. Must land before KVM_SF_PERF_ARM for the same reason the
