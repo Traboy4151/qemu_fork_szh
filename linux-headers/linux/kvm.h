@@ -1112,7 +1112,7 @@ struct kvm_sf_perf_harvest {
 			 * @cap alone no longer bounds the copy. 0 in is refused
 			 * (-EINVAL): that is an old userspace that still thinks the
 			 * buffer is a fixed-size array. */
-	/* plan 2026-07-28-02, frame table (KVM_SF_FRAME_TABLE). Cumulative since
+	/* plan 2026-07-28-02, frame table (KVM_SF_WTAB). Cumulative since
 	 * the table was installed. seam_bad is the one that matters: it counts
 	 * places where the table-recovered frame and the plain frame-pointer chain
 	 * disagree about the frame ABOVE the recovered one, i.e. where the table
@@ -1129,7 +1129,7 @@ struct kvm_sf_perf_harvest {
 	 * _IOWR's size field, i.e. the ioctl number — userspace built against
 	 * the old header gets -ENOTTY from the post-arm harvest and dies there
 	 * instead of reading five garbage counters. */
-	__u64 ftab_seam_bad[2];	/* out: seam self-check failures — MUST be 0 */
+	__u64 wtab_seam_bad[2];	/* out: seam self-check failures — MUST be 0 */
 	/* ① top-of-stack pt_regs, the two ways it FAILS (the success is a frame,
 	 * counted in walk_src[KVM_SF_WSRC_TOP_REGS]). Split from each other because
 	 * one merged "no user context" number hides which way it is failing. */
@@ -2052,12 +2052,12 @@ struct kvm_enc_region {
  * table, generated offline from the guest vmlinux ORC tables by
  * tools/sf/analysis/gen_frame_table.py. Must match the running guest kernel — a
  * stale table silently attributes wrong callers. */
-struct kvm_sf_frame_table {
+struct kvm_sf_wtab {
 	__u64 blob;	/* in: user pointer to the SFWTAB5 image; 0 = drop the table */
 	__u32 len;	/* in: image bytes */
 	__u32 pad;
 };
-#define KVM_SF_FRAME_TABLE           _IOW(KVMIO, 0xf0, struct kvm_sf_frame_table)
+#define KVM_SF_WTAB           _IOW(KVMIO, 0xf0, struct kvm_sf_wtab)
 /* ARM took a NEW ioctl number in S2c: its first word changed meaning (hz -> on)
  * while the struct size — all _IOW encodes — did not, so an old QEMU would have
  * armed a session and then sampled nothing, which is a thin profile that looks

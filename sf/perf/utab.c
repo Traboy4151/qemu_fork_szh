@@ -6,19 +6,19 @@
 #include "qemu/error-report.h"
 #include "system/kvm.h"
 #include "sf/perf/utab.h"
-#include "sf/control/config.h"   /* perf.user_ftabs / perf.out / perf.utab_selftest */
+#include "sf/control/config.h"   /* perf.user_wtabs / perf.out / perf.utab_selftest */
 
-/* SFWTAB5 (tools/sf/analysis/frame_table_fmt.py's module docstring is the wire
+/* SFWTAB5 (tools/sf/analysis/window_table_fmt.py's module docstring is the wire
  * format's truth source, and these three constants are read straight off its
  * 「段布局」table). This file carries each per-binary image into the union blob
  * WHOLE and unparsed — it only checks the magic and that the header's total_len
  * agrees with the file, because everything else about the image is re-derived
- * and re-checked by the kernel's sf_ftab_validate(). */
-#define SF_FT_HDR_BYTES 76
-#define SF_FT_MAGIC     "SFWTAB5\0"
-#define SF_FT_TOTAL_OFF 72   /* magic 8 + 64 header bytes; last field of the header */
+ * and re-checked by the kernel's sf_wtab_validate(). */
+#define SF_WT_HDR_BYTES 76
+#define SF_WT_MAGIC     "SFWTAB5\0"
+#define SF_WT_TOTAL_OFF 72   /* magic 8 + 64 header bytes; last field of the header */
 
-/* SFUTAB3 wire structs. The consumer is sf-kvm.patch's struct sf_utab_{comm,route,table}
+/* SFUTAB3 wire structs. The consumer is sf-kvm.patch's struct sf_uwtab_{comm,route,table}
  * and these declarations are the same bytes — field order is chosen so plain C struct
  * layout already has zero compiler padding, checked below. Version discipline (old magic
  * hard-refused, never a compatibility branch) → plan 2026-08-19-03 §2.8. */
@@ -160,7 +160,7 @@ static GPtrArray *parse_maps(char *text, const char *path)
     return comms;
 }
 
-/* ---- per-binary table assets: <perf.user_ftabs><guest-path>.sfwtab + .meta ---- */
+/* ---- per-binary table assets: <perf.user_wtabs><guest-path>.sfwtab + .meta ---- */
 
 typedef struct {
     uint32_t   idx;               /* position in the table directory */
@@ -203,7 +203,7 @@ static TableAsset *load_table_asset(const char *dir, const char *guest_path)
     }
     if (!g_file_get_contents(meta_path, &meta_text, NULL, &err)) {
         error_report("sf-utab: %s exists but %s: %s (the pair is generated together "
-                     "by tools/sf/analysis/gen_frame_table_eh.py; regenerate both)",
+                     "by tools/sf/analysis/gen_window_table_eh.py; regenerate both)",
                      sfwtab_path, meta_path, err->message);
         exit(1);
     }
@@ -215,13 +215,13 @@ static TableAsset *load_table_asset(const char *dir, const char *guest_path)
         error_report("sf-utab: read %s: %s", sfwtab_path, err->message);
         exit(1);
     }
-    if (blob_len < SF_FT_HDR_BYTES || memcmp(blob, SF_FT_MAGIC, 8)) {
+    if (blob_len < SF_WT_HDR_BYTES || memcmp(blob, SF_WT_MAGIC, 8)) {
         error_report("sf-utab: %s is not a SFWTAB5 image (bad magic or short read, "
                      "%zu bytes) — regenerate it with the current generator",
                      sfwtab_path, (size_t)blob_len);
         exit(1);
     }
-    memcpy(&total, blob + SF_FT_TOTAL_OFF, 4);
+    memcpy(&total, blob + SF_WT_TOTAL_OFF, 4);
     if (total != blob_len) {
         error_report("sf-utab: %s: header says the image is %u bytes but the file is "
                      "%zu — regenerate it", sfwtab_path, total, (size_t)blob_len);
@@ -265,7 +265,7 @@ static gint route_cmp(gconstpointer pa, gconstpointer pb)
 
 /* Assemble the SFUTAB3 blob from the parsed comms + resolved table cache. Returns
  * a GByteArray the caller owns, or NULL if not one route resolved to a table
- * (nothing to upload — same "legal off" outcome as an empty perf.user_ftabs). */
+ * (nothing to upload — same "legal off" outcome as an empty perf.user_wtabs). */
 static GByteArray *build_utab(const char *dir, GPtrArray *comms)
 {
     GHashTable *table_cache = g_hash_table_new_full(g_str_hash, g_str_equal,
@@ -383,9 +383,9 @@ static void utab_selftest_dump(GByteArray *blob)
     fflush(stdout);
 }
 
-void sf_utab_init(void)
+void sf_uwtab_init(void)
 {
-    const char *dir = sf_config()->user_ftabs;
+    const char *dir = sf_config()->user_wtabs;
     const char *out = sf_config()->perf_out;
     g_autofree char *maps_path = NULL;
     g_autofree char *maps_text = NULL;
@@ -404,11 +404,11 @@ void sf_utab_init(void)
 
     if (!dir[0]) {
         if (selftest) {
-            error_report("sf-utab: perf.utab_selftest needs perf.user_ftabs — "
+            error_report("sf-utab: perf.utab_selftest needs perf.user_wtabs — "
                          "there is no table directory to build a blob from");
             exit(1);
         }
-        return;   /* legal: no per-binary tables this run, same as perf.frame_table unset */
+        return;   /* legal: no per-binary tables this run, same as perf.kernel_wtab unset */
     }
     maps_path = g_strdup_printf("%s.maps", out);
     if (!g_file_test(maps_path, G_FILE_TEST_EXISTS)) {
@@ -417,13 +417,13 @@ void sf_utab_init(void)
                          "and %s does not exist", maps_path);
             exit(1);
         }
-        if (!sf_config()->dangerously_skip_frame_table) {
+        if (!sf_config()->dangerously_skip_wtab) {
             /* 人类拍板 2026-08-18:装了表却没有 maps = 用户帧照样退回纯 FP,和压根没装表
              * 一样坏,而且更隐蔽(配置上看着装了)。所以这里也 fail-stop,同一个开关放行。 */
-            error_report("sf-utab: perf.user_ftabs 给了,但 %s 不存在 —— 用户表要按 maps "
+            error_report("sf-utab: perf.user_wtabs 给了,但 %s 不存在 —— 用户表要按 maps "
                          "路由到每个二进制,没有它用户帧就退回纯 FP(断点打在函数入口的栈会"
                          "静默少一帧)。打开 dump.maps=1 并给 dump.maps_fp,或显式给 "
-                         "perf.dangerously_skip_frame_table=1", maps_path);
+                         "perf.dangerously_skip_wtab=1", maps_path);
             exit(1);
         }
         fprintf(stderr, "sf-utab: no maps at %s, user frames FP only this run\n",

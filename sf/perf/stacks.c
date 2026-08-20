@@ -270,20 +270,20 @@ void sf_stacks_triggers_apply(void)
  * `perf.trig` 与运行时 `sf_trig add` 同一条路),所以闸蹲在这里:一个触发器都不装的会话
  * —— 典型是 maps 预跑,它只要 `perf.out` 当输出前缀 —— 压根不走查,闸不该碰它。
  * `perf.kernel_offsets` 也在名单里:用户表按**进程身份**路由到具体二进制,而身份要靠它读
- * guest 的 task_struct。少了它 `utab_idx` 恒 0xff,`sf_utab_lookup()` 第一行就返回 —— 表照样
+ * guest 的 task_struct。少了它 `utab_idx` 恒 0xff,`sf_uwtab_lookup()` 第一行就返回 —— 表照样
  * 上传成功、日志照样打「N tables M bytes」,却一次都查不到(实撞 plan 2026-08-18-02 S5)。
  *
  * **表的内容覆盖不全不在射程内**(人类:那个我们无能为力):`.eh_frame` 覆盖不到的地方
  * 走查退回纯 FP,那是能力边界,这里不看。 */
-static void sf_ftab_required_or_die(void)
+static void sf_wtab_required_or_die(void)
 {
     const char *miss;
 
-    if (sf_config()->dangerously_skip_frame_table) {
+    if (sf_config()->dangerously_skip_wtab) {
         return;
     }
-    miss = !sf_config()->frame_table[0]    ? "perf.frame_table"
-         : !sf_config()->user_ftabs[0]     ? "perf.user_ftabs"
+    miss = !sf_config()->kernel_wtab[0]    ? "perf.kernel_wtab"
+         : !sf_config()->user_wtabs[0]     ? "perf.user_wtabs"
          : !sf_config()->kernel_offsets[0] ? "perf.kernel_offsets" : NULL;
     if (!miss) {
         return;
@@ -291,10 +291,10 @@ static void sf_ftab_required_or_die(void)
     error_report("sf-stacks: %s 没给,但这一趟要装触发器 —— 采样必须装帧表。没有表时走查退成"
                  "纯 FP,断点打在函数入口的那条栈会静默少一帧(调用者的返回地址在 [rsp] 上、"
                  "不在 BP 链上),而榜上每一帧都还是正常函数名。"
-                 "内核表由 tools/sf/analysis/gen_frame_table.py 出、"
+                 "内核表由 tools/sf/analysis/gen_window_table.py 出、"
                  "用户表由 tools/sf/test/gen-usertabs.sh 出(它还要 <perf.out>.maps,"
                  "由一趟只开 dump.maps 的预跑产出);"
-                 "确实要量无表走查就显式给 perf.dangerously_skip_frame_table=1", miss);
+                 "确实要量无表走查就显式给 perf.dangerously_skip_wtab=1", miss);
     exit(1);
 }
 
@@ -535,7 +535,7 @@ bool sf_stacks_trig_cmd(Monitor *mon, const char *args)
     }
     verb = g_ptr_array_index(w, 0);
     if (!strcmp(verb, "add")) {
-        sf_ftab_required_or_die();
+        sf_wtab_required_or_die();
         SfTrigSlot *s = NULL;
         uint32_t slot = 0;
         char *end;
@@ -931,7 +931,7 @@ bool sf_stacks_flush(void)
                 for (i = 0; i < KVM_SF_WSRC_MAX; i++) {
                     total += h.walk_src[i][cpl];
                 }
-                if (!total && !h.ftab_seam_bad[cpl]) {
+                if (!total && !h.wtab_seam_bad[cpl]) {
                     continue;
                 }
                 line = g_string_new(NULL);
@@ -944,7 +944,7 @@ bool sf_stacks_flush(void)
                     }
                 }
                 g_string_append_printf(line, ", seam_bad=%" PRIu64,
-                                       (uint64_t)h.ftab_seam_bad[cpl]);
+                                       (uint64_t)h.wtab_seam_bad[cpl]);
                 fprintf(stderr, "%s\n", line->str);
                 g_string_free(line, TRUE);
             }
@@ -1011,13 +1011,13 @@ bool sf_stacks_flush(void)
                     h.tsc_khz ? (double)h.walk_cyc / h.walk_n * 1e6 / h.tsc_khz
                               : 0.0);
         }
-        if (h.ftab_seam_bad[0] || h.ftab_seam_bad[1]) {
+        if (h.wtab_seam_bad[0] || h.wtab_seam_bad[1]) {
             error_report("sf-stacks: WARNING seam self-check failed %" PRIu64 " times on "
                          "kernel frames, %" PRIu64 " on user frames — that table does not "
                          "match the binary it describes. Regenerate it from THIS guest's "
                          "vmlinux (kernel) / THIS binary (user); the recovered frames in "
                          "this profile are not trustworthy.",
-                         (uint64_t)h.ftab_seam_bad[0], (uint64_t)h.ftab_seam_bad[1]);
+                         (uint64_t)h.wtab_seam_bad[0], (uint64_t)h.wtab_seam_bad[1]);
         }
         /* plan 2026-07-26-02: the trailer carries the end-of-run counters so an
          * offline self-consistency check needs no live QEMU/ioctl to read them. */
@@ -1106,7 +1106,7 @@ void sf_stacks_init(void)
     arm.max_frames = sf_config()->perf_frames;
     /* plan 2026-07-29-02 T5: process identity. Needs this guest kernel's struct
      * offsets ($(KDIR)/vmlinux.sfkoff, build.mk `koff`), so an unset
-     * perf.kernel_offsets means identity off — same shape as perf.frame_table: the
+     * perf.kernel_offsets means identity off — same shape as perf.kernel_wtab: the
      * profile is still valid, user frames just carry no process. A path that IS
      * set but unusable is a hard error. perf.ident picks the mode
      * (exact|cached, default exact); costs are in plan 07-29-02 T5. */
@@ -1187,27 +1187,27 @@ void sf_stacks_init(void)
     /* plan 2026-07-28-02: upload the frame table before arming (KVM refuses it
      * while armed — the sampler reads it lockless). Without a table the walk
      * still runs, just without putting back the frames a frame-pointer chain
-     * skips, so an unset perf.frame_table is a legal configuration. A path that IS
+     * skips, so an unset perf.kernel_wtab is a legal configuration. A path that IS
      * set but unusable is a hard error: silently profiling with no table is
      * exactly the "looks armed, isn't" failure mode this rig keeps hitting. */
-    ftab_path = sf_config()->frame_table;
+    ftab_path = sf_config()->kernel_wtab;
     if (ftab_path[0]) {
-        struct kvm_sf_frame_table ft = { 0 };
+        struct kvm_sf_wtab ft = { 0 };
         GError *err = NULL;
         gsize blob_len = 0;
         char *blob = NULL;
 
         if (!g_file_get_contents(ftab_path, &blob, &blob_len, &err)) {
-            error_report("sf-stacks: perf.frame_table=%s: %s", ftab_path, err->message);
+            error_report("sf-stacks: perf.kernel_wtab=%s: %s", ftab_path, err->message);
             exit(1);
         }
         ft.blob = (uint64_t)(uintptr_t)blob;
         ft.len = (uint32_t)blob_len;
-        r = kvm_vm_ioctl(kvm_state, KVM_SF_FRAME_TABLE, &ft);
+        r = kvm_vm_ioctl(kvm_state, KVM_SF_WTAB, &ft);
         if (r < 0) {
-            error_report("sf-stacks: KVM_SF_FRAME_TABLE(%s, %zu bytes) failed: %s "
+            error_report("sf-stacks: KVM_SF_WTAB(%s, %zu bytes) failed: %s "
                          "(regenerate it from THIS guest's vmlinux with "
-                         "tools/sf/analysis/gen_frame_table.py)",
+                         "tools/sf/analysis/gen_window_table.py)",
                          ftab_path, (size_t)blob_len, strerror(-r));
             exit(1);
         }
@@ -1218,10 +1218,10 @@ void sf_stacks_init(void)
 
     /* plan 2026-07-29-02 T8.2: the user-space frame table union (SFUTAB3), one
      * upload covering every binary the maps artifact knows about. Same "unset is
-     * legal, set-but-broken is fatal" convention as perf.frame_table above; see
+     * legal, set-but-broken is fatal" convention as perf.kernel_wtab above; see
      * sf/perf/utab.h. Must land before KVM_SF_PERF_ARM for the same reason the
      * kernel table does — KVM only accepts a table upload while disarmed. */
-    sf_utab_init();
+    sf_uwtab_init();
 
     /* plan 2026-07-26-02: arm BEFORE the header write (was after) — the header
      * now carries the arm baseline/tsc_khz, which only exist once armed. */
