@@ -1015,11 +1015,54 @@ struct kvm_sf_ident {
 #define KVM_SF_IDENT_MISATTRIB	0xffffu
 
 /*
- * plan 2026-08-19-02 T6a: the walk's terminal (and near-terminal) outcomes, one
- * bucket each, reported in kvm_sf_perf_harvest.walk_stop[]. The last two are
- * NOT terminations: they are the two ways a frame silently downgrades to a
- * plain frame-pointer step, which is how a chain gets shorter without any guard
- * ever firing — the failure mode a stop-reason histogram alone would hide.
+ * plan 2026-08-19-02 T6a/T7: the walk keeps two histograms, and they answer two
+ * different questions. Mixing them is how a walk hides its own decay — a chain
+ * that quietly got shorter and one that genuinely ended look identical in the
+ * sample stream.
+ *
+ * walk_src[]: WHERE EACH FRAME CAME FROM. Every frame the walk emits lands in
+ * exactly one bucket, so the sum is the total frame count and no path can hide
+ * inside another's number. In particular the bare-`ret` shortcut consults NO
+ * table (one opcode settles it), so folding it into a table count would let an
+ * arm that installed no table at all report frames "put back by the table" —
+ * which it did, and which is why these are separate buckets rather than one
+ * total with a subtrahend everybody has to remember.
+ *
+ * The FP buckets split by WHY that frame did not come from the table, because
+ * those four say very different things: FP_CLEAR is the fast path working as
+ * designed (the bitmap positively states the rbp chain applies here), while
+ * FP_GRANULE is a lookup that was paid for and came back empty — the price of
+ * a coarse bitmap, and the number to read when choosing the granule.
+ */
+enum {
+	KVM_SF_WSRC_LEAF = 0,		/* the sample point itself (rip0) */
+	KVM_SF_WSRC_TABLE,		/* a table entry's CFA step */
+	KVM_SF_WSRC_TABLE_REGS,		/* full pt_regs the table pointed at */
+	KVM_SF_WSRC_TABLE_IRET,		/* iret block the table pointed at (no GPRs) */
+	KVM_SF_WSRC_TAG_REGS,		/* full pt_regs found via ENCODE_FRAME_POINTER */
+	KVM_SF_WSRC_TAG_IRET,		/* iret block found the same way (no GPRs) */
+	KVM_SF_WSRC_RECIPE,		/* a switch recipe's landing context */
+	KVM_SF_WSRC_BARE_RET,		/* rip stood on a bare `ret`: [rsp] IS the
+					 * return address, no table consulted */
+	KVM_SF_WSRC_TOP_REGS,		/* user context spliced in from the thread
+					 * stack top after a clean kernel bottom */
+	KVM_SF_WSRC_FP_CLEAR,		/* bitmap says no entry here: rbp chain applies */
+	KVM_SF_WSRC_FP_NO_TABLE,	/* no table covers this pc at all */
+	KVM_SF_WSRC_FP_NO_SP,		/* an entry existed but there is no sp to
+					 * anchor its CFA, so it was stepped as FP */
+	KVM_SF_WSRC_FP_GRANULE,		/* the bitmap said yes and the lookup found
+					 * no entry at this exact pc — the bitmap
+					 * is granule-grained, so a set bit means
+					 * "some pc in this granule has an entry".
+					 * This bucket IS the false-positive rate
+					 * that granule choice buys or costs. */
+	KVM_SF_WSRC_MAX,
+};
+
+/*
+ * walk_stop[]: WHY THE CHAIN ENDED, at most one per walk. Every bucket here is
+ * a real termination; a frame that merely downgraded to an FP step is a
+ * walk_src[] fact, not a stop.
  */
 enum {
 	KVM_SF_WSTOP_FP_ALIGN = 0,	/* rbp not 8-aligned */
@@ -1033,8 +1076,6 @@ enum {
 	KVM_SF_WSTOP_OPAQUE,		/* STOP_OPAQUE — the table cannot express this pc */
 	KVM_SF_WSTOP_REC_SRC,		/* a switch recipe's base register was unavailable */
 	KVM_SF_WSTOP_REC_LAND,		/* a switch recipe's landing failed its self-check */
-	KVM_SF_WSTEP_NO_TABLE,		/* no table covers this pc: plain FP fallback */
-	KVM_SF_WSTEP_NO_SP,		/* no sp: a CFA entry was stepped as FP instead */
 	KVM_SF_WSTOP_MAX,
 };
 
@@ -1088,19 +1129,10 @@ struct kvm_sf_perf_harvest {
 	 * _IOWR's size field, i.e. the ioctl number — userspace built against
 	 * the old header gets -ENOTTY from the post-arm harvest and dies there
 	 * instead of reading five garbage counters. */
-	__u64 ftab_hits[2];	/* out: frames put back via the table */
-	__u64 ftab_ret_hits[2];	/* out: epilogue frames recovered via the ret opcode */
 	__u64 ftab_seam_bad[2];	/* out: seam self-check failures — MUST be 0 */
-	/* T4a: the entry/exit assembly (ORC_TYPE_REGS / REGS_PARTIAL) where the
-	 * chain used to terminate — i.e. exactly where "who took this fault" lives. */
-	__u64 ftab_regs_hits[2];/* out: register frames decoded via the table */
-	__u64 ftab_regs_partial[2];
-				/* out: of those, iret-only ones continued on an
-				 * assumed-still-valid rbp (an assumption T4's
-				 * ground-truth pass has to judge) */
-	/* ① top-of-stack pt_regs, split by failure mode: one merged "no user
-	 * context" number hides which way it is failing. */
-	__u64 top_regs_ok;
+	/* ① top-of-stack pt_regs, the two ways it FAILS (the success is a frame,
+	 * counted in walk_src[KVM_SF_WSRC_TOP_REGS]). Split from each other because
+	 * one merged "no user context" number hides which way it is failing. */
 	__u64 top_regs_no_read;	/* out: rsp not on a mapped thread stack (IRQ/IST) */
 	__u64 top_regs_not_user;/* out: readable but not a user frame (kernel thread) */
 	/* plan 2026-07-29-02 T5: the ident table (slot -> cr3 + comm). Slots are
@@ -1139,6 +1171,18 @@ struct kvm_sf_perf_harvest {
 	 * since arm, not split per CPL (the bucket already names the mechanism,
 	 * and seam_bad is the counter that has to name a table). */
 	__u64 walk_stop[KVM_SF_WSTOP_MAX];
+	/* plan 2026-08-19-02 T7: WHERE each frame came from, indexed by
+	 * KVM_SF_WSRC_*. Per CPL ([0] kernel frame, [1] user frame) because the
+	 * two are walked against two different tables, so "did the table do
+	 * anything" has to be answerable per table. Σ over the buckets is the
+	 * total frames emitted. */
+	__u64 walk_src[KVM_SF_WSRC_MAX][2];
+	/* plan 2026-08-19-02 T7: what the walking itself cost, in raw host TSC
+	 * cycles (tsc_khz above converts), over walk_n walked samples. Host clock
+	 * is the only one that can see it: the walk runs at an exit boundary,
+	 * outside every entry→exit interval cyc_guest is made of. */
+	__u64 walk_cyc;
+	__u64 walk_n;
 };
 
 /* for KVM_SET_SIGNAL_MASK */

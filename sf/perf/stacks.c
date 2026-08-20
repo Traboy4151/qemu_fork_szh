@@ -893,35 +893,70 @@ bool sf_stacks_flush(void)
             error_report("sf-stacks: WARNING %" PRIu64 " samples dropped (ring too small "
                          "or perf.flush_ms too long)", (uint64_t)h.dropped);
         }
-        /* plan 2026-07-28-02: frame-table verdict. seam_bad is not a quality
-         * metric to eyeball later — nonzero means the table and the running
-         * guest kernel are different builds, so every frame it put back is
-         * suspect. Shout, do not whisper.
+        /* plan 2026-08-19-02 T7: where every frame came from, one line per CPL
+         * (i.e. per table). Each frame the walk emitted is in exactly one
+         * bucket, so this line accounts for the whole chain rather than
+         * highlighting a couple of paths — and in particular `bare_ret` stands
+         * apart from `table` because that shortcut reads one opcode and
+         * consults no table at all. A tableless arm prints bare_ret and
+         * fp_no_table and a table= of zero, which is the honest answer.
          *
-         * plan 2026-07-29-02 T1: reported per CPL, because the counters are now
-         * kept per CPL — one line names ONE table. Today only [0] can be
-         * nonzero (the kernel table is the only one installed), and a nonzero
-         * [1] before T8 lands would itself be the news. */
-        for (cpl = 0; cpl < 2; cpl++) {
-            if (!h.ftab_hits[cpl] && !h.ftab_ret_hits[cpl] &&
-                !h.ftab_seam_bad[cpl] && !h.ftab_regs_hits[cpl]) {
-                continue;
+         * plan 2026-07-28-02: seam_bad rides on the same line and is not a
+         * quality metric to eyeball later — nonzero means the table and the
+         * binary it describes are different builds, so every frame that table
+         * put back is suspect. Shout, do not whisper. Per CPL is what lets it
+         * name WHICH table ([0] kernel, [1] the routed per-binary user ones). */
+        {
+            static const char *const wsrc[KVM_SF_WSRC_MAX] = {
+                [KVM_SF_WSRC_LEAF]        = "leaf",
+                [KVM_SF_WSRC_TABLE]       = "table",
+                [KVM_SF_WSRC_TABLE_REGS]  = "table_regs",
+                [KVM_SF_WSRC_TABLE_IRET]  = "table_iret",
+                [KVM_SF_WSRC_TAG_REGS]    = "tag_regs",
+                [KVM_SF_WSRC_TAG_IRET]    = "tag_iret",
+                [KVM_SF_WSRC_RECIPE]      = "recipe",
+                [KVM_SF_WSRC_BARE_RET]    = "bare_ret",
+                [KVM_SF_WSRC_TOP_REGS]    = "top_regs",
+                [KVM_SF_WSRC_FP_CLEAR]    = "fp_clear",
+                [KVM_SF_WSRC_FP_NO_TABLE] = "fp_no_table",
+                [KVM_SF_WSRC_FP_NO_SP]    = "fp_no_sp",
+                [KVM_SF_WSRC_FP_GRANULE]  = "fp_granule",
+            };
+            int i;
+
+            for (cpl = 0; cpl < 2; cpl++) {
+                GString *line;
+                uint64_t total = 0;
+
+                for (i = 0; i < KVM_SF_WSRC_MAX; i++) {
+                    total += h.walk_src[i][cpl];
+                }
+                if (!total && !h.ftab_seam_bad[cpl]) {
+                    continue;
+                }
+                line = g_string_new(NULL);
+                g_string_append_printf(line, "sf-stacks: %s frames %" PRIu64 " from:",
+                                       cpl ? "user" : "kernel", total);
+                for (i = 0; i < KVM_SF_WSRC_MAX; i++) {
+                    if (h.walk_src[i][cpl]) {
+                        g_string_append_printf(line, " %s=%" PRIu64,
+                                               wsrc[i], (uint64_t)h.walk_src[i][cpl]);
+                    }
+                }
+                g_string_append_printf(line, ", seam_bad=%" PRIu64,
+                                       (uint64_t)h.ftab_seam_bad[cpl]);
+                fprintf(stderr, "%s\n", line->str);
+                g_string_free(line, TRUE);
             }
-            fprintf(stderr, "sf-stacks: frame table put back %" PRIu64 " %s frames "
-                    "(%" PRIu64 " via ret, %" PRIu64 " register frames of which "
-                    "%" PRIu64 " iret-only), seam_bad=%" PRIu64 "\n",
-                    (uint64_t)h.ftab_hits[cpl], cpl ? "user" : "kernel",
-                    (uint64_t)h.ftab_ret_hits[cpl],
-                    (uint64_t)h.ftab_regs_hits[cpl],
-                    (uint64_t)h.ftab_regs_partial[cpl],
-                    (uint64_t)h.ftab_seam_bad[cpl]);
         }
         /* plan 2026-08-19-02 T6a: why the chains ended. A profile whose chains
          * quietly got shorter and one whose chains are genuinely complete look
          * the same in the sample stream, so the walker keeps a bucket per
          * mechanism and they are printed together — a histogram is readable,
          * eleven scattered numbers are not. Printed whenever anything was
-         * walked; zero buckets are dropped so the line stays short. */
+         * walked; zero buckets are dropped so the line stays short. Every
+         * bucket here is a real termination — a frame that merely fell back to
+         * the rbp chain is a provenance fact and prints on the frames line. */
         {
             static const char *const wstop[KVM_SF_WSTOP_MAX] = {
                 [KVM_SF_WSTOP_FP_ALIGN]  = "fp_align",
@@ -935,10 +970,8 @@ bool sf_stacks_flush(void)
                 [KVM_SF_WSTOP_OPAQUE]    = "stop_opaque",
                 [KVM_SF_WSTOP_REC_SRC]   = "recipe_src",
                 [KVM_SF_WSTOP_REC_LAND]  = "recipe_land",
-                [KVM_SF_WSTEP_NO_TABLE]  = "no_table_fp",
-                [KVM_SF_WSTEP_NO_SP]     = "no_sp_fp",
             };
-            GString *line = g_string_new("sf-stacks: walk outcomes:");
+            GString *line = g_string_new("sf-stacks: walk stops:");
             int i, any = 0;
 
             for (i = 0; i < KVM_SF_WSTOP_MAX; i++) {
@@ -953,16 +986,30 @@ bool sf_stacks_flush(void)
             }
             g_string_free(line, TRUE);
         }
-        /* plan 2026-07-28-02 ①: how often the user context was recovered from the
-         * top of the thread stack, and why it was not. Reported unconditionally
-         * once anything was sampled — "no user context" that quietly grew from 2%
-         * to 40% is exactly what a silent counter would hide. */
-        if (h.top_regs_ok || h.top_regs_no_read || h.top_regs_not_user) {
-            fprintf(stderr, "sf-stacks: top-of-stack pt_regs: %" PRIu64 " recovered, "
-                    "%" PRIu64 " unreadable (IRQ/IST stack), %" PRIu64 " not a user "
-                    "frame (kernel thread)\n",
-                    (uint64_t)h.top_regs_ok, (uint64_t)h.top_regs_no_read,
-                    (uint64_t)h.top_regs_not_user);
+        /* plan 2026-07-28-02 ①: the two ways recovering the user context from the
+         * top of the thread stack FAILS. "No user context" that quietly grew
+         * from 2% to 40% is exactly what a silent counter would hide, and one
+         * merged number could not say which way it was failing. The successes
+         * are frames like any other and are counted as top_regs on the frames
+         * line above. */
+        if (h.top_regs_no_read || h.top_regs_not_user) {
+            fprintf(stderr, "sf-stacks: top-of-stack pt_regs not recovered: %" PRIu64
+                    " unreadable (IRQ/IST stack), %" PRIu64 " not a user frame "
+                    "(kernel thread)\n",
+                    (uint64_t)h.top_regs_no_read, (uint64_t)h.top_regs_not_user);
+        }
+        /* plan 2026-08-19-02 T7: what the walking cost, host clock. cyc_guest
+         * cannot answer this — the walk runs at an exit boundary, outside every
+         * interval that accumulator is made of, which is also why guest time
+         * freeze leaves it untouched. The number includes its own two rdtsc()s
+         * (~40-60 cycles); at this scale that is worth knowing, not hiding. */
+        if (h.walk_n) {
+            fprintf(stderr, "sf-stacks: walk cost: %" PRIu64 " walks, %" PRIu64
+                    " host cycles total, %.0f cycles (%.0f ns) per walk\n",
+                    (uint64_t)h.walk_n, (uint64_t)h.walk_cyc,
+                    (double)h.walk_cyc / h.walk_n,
+                    h.tsc_khz ? (double)h.walk_cyc / h.walk_n * 1e6 / h.tsc_khz
+                              : 0.0);
         }
         if (h.ftab_seam_bad[0] || h.ftab_seam_bad[1]) {
             error_report("sf-stacks: WARNING seam self-check failed %" PRIu64 " times on "
