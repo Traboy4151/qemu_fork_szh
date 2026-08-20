@@ -3,9 +3,9 @@
  *
  * The KVM online walker needs one table per binary to put back frames a
  * frame-pointer chain skips in libc/ld.so (same problem the kernel side already
- * solves with SFWTAB6, see sf/perf/stacks.c's perf.kernel_wtab upload). This file
+ * solves with SFWTAB5, see sf/perf/stacks.c's perf.kernel_wtab upload). This file
  * builds and uploads the union of those tables: one SFUTAB3 blob (comm directory
- * + routes + per-binary SFWTAB6 images) constructed from
+ * + routes + per-binary SFWTAB5 images) constructed from
  *   - the maps artifact the perf sampler already produces
  *     (<perf.out>.maps, "# sf-maps 2" — sf/dump.c), which says which address
  *     ranges belong to which (comm, file); and
