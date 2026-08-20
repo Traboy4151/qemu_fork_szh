@@ -8,12 +8,13 @@
 #include "sf/perf/utab.h"
 #include "sf/control/config.h"   /* perf.user_wtabs / perf.out / perf.utab_selftest */
 
-/* SFWTAB5 (tools/sf/analysis/window_table_fmt.py's module docstring is the wire
- * format's truth source, and these three constants are read straight off its
- * 「段布局」table). This file carries each per-binary image into the union blob
- * WHOLE and unparsed — it only checks the magic and that the header's total_len
- * agrees with the file, because everything else about the image is re-derived
- * and re-checked by the kernel's sf_wtab_validate(). */
+/* SFWTAB5 (tools/sf/binscan/src/wtab/fmt.rs is the wire format's truth source for
+ * magic and header size; the header's field order — hence TOTAL_OFF — is the
+ * 「段布局」section of tools/sf/binscan/src/wtab/table.rs). This file carries each
+ * per-binary image into the union blob WHOLE and unparsed — it only checks the
+ * magic and that the header's total_len agrees with the file, because everything
+ * else about the image is re-derived and re-checked by the kernel's
+ * sf_wtab_validate(). */
 #define SF_WT_HDR_BYTES 76
 #define SF_WT_MAGIC     "SFWTAB5\0"
 #define SF_WT_TOTAL_OFF 72   /* magic 8 + 64 header bytes; last field of the header */
@@ -203,7 +204,7 @@ static TableAsset *load_table_asset(const char *dir, const char *guest_path)
     }
     if (!g_file_get_contents(meta_path, &meta_text, NULL, &err)) {
         error_report("sf-utab: %s exists but %s: %s (the pair is generated together "
-                     "by tools/sf/analysis/gen_window_table_eh.py; regenerate both)",
+                     "by tools/sf/binscan sf-wtab; regenerate both)",
                      sfwtab_path, meta_path, err->message);
         exit(1);
     }

@@ -291,8 +291,8 @@ static void sf_wtab_required_or_die(void)
     error_report("sf-stacks: %s 没给,但这一趟要装触发器 —— 采样必须装帧表。没有表时走查退成"
                  "纯 FP,断点打在函数入口的那条栈会静默少一帧(调用者的返回地址在 [rsp] 上、"
                  "不在 BP 链上),而榜上每一帧都还是正常函数名。"
-                 "内核表由 tools/sf/analysis/gen_window_table.py 出、"
-                 "用户表由 tools/sf/test/gen-usertabs.sh 出(它还要 <perf.out>.maps,"
+                 "内核表与用户表都由 tools/sf/binscan 的 sf-wtab 出(用户表走 `--batch`,"
+                 "它还要 <perf.out>.maps,"
                  "由一趟只开 dump.maps 的预跑产出);"
                  "确实要量无表走查就显式给 perf.dangerously_skip_wtab=1", miss);
     exit(1);
@@ -1129,7 +1129,7 @@ void sf_stacks_init(void)
          * see: `current_task` missing reads the same as a legitimate offset 0. */
         if (!g_str_has_prefix(blob, "# sf-koffsets 1\n")) {
             error_report("sf-stacks: %s does not start with \"# sf-koffsets 1\" — "
-                         "regenerate it (tools/sf/analysis/gen_kernel_offsets.py, "
+                         "regenerate it (tools/sf/binscan sf-koff, "
                          "build.mk `koff`)", koff_path);
             exit(1);
         }
@@ -1167,7 +1167,7 @@ void sf_stacks_init(void)
         if (!arm.koff_pcpu_hot || !arm.koff_group_leader || !arm.koff_task_comm ||
             !arm.koff_comm_len || !arm.koff_task_stack || !arm.koff_task_tgid) {
             error_report("sf-stacks: %s is missing offsets (regenerate with "
-                         "tools/sf/analysis/gen_kernel_offsets.py)", koff_path);
+                         "tools/sf/binscan sf-koff)", koff_path);
             exit(1);
         }
         g_ident_mode = arm.ident_mode;
@@ -1207,7 +1207,7 @@ void sf_stacks_init(void)
         if (r < 0) {
             error_report("sf-stacks: KVM_SF_WTAB(%s, %zu bytes) failed: %s "
                          "(regenerate it from THIS guest's vmlinux with "
-                         "tools/sf/analysis/gen_window_table.py)",
+                         "tools/sf/binscan sf-wtab)",
                          ftab_path, (size_t)blob_len, strerror(-r));
             exit(1);
         }

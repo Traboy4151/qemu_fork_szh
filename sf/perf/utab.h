@@ -11,7 +11,7 @@
  *     ranges belong to which (comm, file); and
  *   - a directory of pre-built per-binary tables (perf.user_wtabs, one
  *     <guest-path>.sfwtab + .meta pair per binary — research/archive/sf-arch/
- *     stack-sampler.md「[未落地] per-binary 表资产化」, built by gen-usertabs.sh).
+ *     stack-sampler.md「[未落地] per-binary 表资产化」, built by sf-wtab --batch).
  *
  * Byte layout is frozen in research/archive/sf-arch/stack-sampler.md
  * 「用户态帧表与多表路由」— do not improvise fields here.
