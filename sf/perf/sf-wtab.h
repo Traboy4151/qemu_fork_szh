@@ -129,6 +129,8 @@
 
 #define SF_WT_REG_RSP 7
 
+#define SF_WT_REG_R10 10
+
 #define SF_WT_REG_R14 14
 
 #define SF_WT_REG_MAX 16
