@@ -28,7 +28,7 @@
  *   perf.flush_ms      drain period (default 100)
  *   perf.ident         process-identity mode, exact|cached (default exact);
  *                      needs perf.kernel_offsets to do anything
- *   perf.kernel_wtab   path to the SFWTAB5 frame table built from THIS guest
+ *   perf.kernel_wtab   path to the SFWTAB6 frame table built from THIS guest
  *                      kernel's vmlinux (tools/sf/analysis/gen_window_table.py).
  *                      Lets the online walk put back the caller that a frame-
  *                      pointer chain skips in frameless code and in prologue

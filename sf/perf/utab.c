@@ -8,14 +8,14 @@
 #include "sf/perf/utab.h"
 #include "sf/control/config.h"   /* perf.user_wtabs / perf.out / perf.utab_selftest */
 
-/* SFWTAB5 (tools/sf/analysis/window_table_fmt.py's module docstring is the wire
+/* SFWTAB6 (tools/sf/analysis/window_table_fmt.py's module docstring is the wire
  * format's truth source, and these three constants are read straight off its
  * 「段布局」table). This file carries each per-binary image into the union blob
  * WHOLE and unparsed — it only checks the magic and that the header's total_len
  * agrees with the file, because everything else about the image is re-derived
  * and re-checked by the kernel's sf_wtab_validate(). */
 #define SF_WT_HDR_BYTES 76
-#define SF_WT_MAGIC     "SFWTAB5\0"
+#define SF_WT_MAGIC     "SFWTAB6\0"
 #define SF_WT_TOTAL_OFF 72   /* magic 8 + 64 header bytes; last field of the header */
 
 /* SFUTAB3 wire structs. The consumer is sf-kvm.patch's struct sf_uwtab_{comm,route,table}
@@ -45,7 +45,7 @@ typedef struct {
     uint32_t pad;
 } SfUtabRoute;
 
-/* Where this binary's SFWTAB5 image sits in the blob. Nothing about the image
+/* Where this binary's SFWTAB6 image sits in the blob. Nothing about the image
  * is restated here — the image carries its own text range, sizes and segment
  * offsets, and a second copy would be a second thing that can be wrong. */
 typedef struct {
@@ -164,7 +164,7 @@ static GPtrArray *parse_maps(char *text, const char *path)
 
 typedef struct {
     uint32_t   idx;               /* position in the table directory */
-    GByteArray *body;              /* the whole SFWTAB5 image, copied verbatim */
+    GByteArray *body;              /* the whole SFWTAB6 image, copied verbatim */
     int64_t    bias_elf;
 } TableAsset;
 
@@ -216,7 +216,7 @@ static TableAsset *load_table_asset(const char *dir, const char *guest_path)
         exit(1);
     }
     if (blob_len < SF_WT_HDR_BYTES || memcmp(blob, SF_WT_MAGIC, 8)) {
-        error_report("sf-utab: %s is not a SFWTAB5 image (bad magic or short read, "
+        error_report("sf-utab: %s is not a SFWTAB6 image (bad magic or short read, "
                      "%zu bytes) — regenerate it with the current generator",
                      sfwtab_path, (size_t)blob_len);
         exit(1);
