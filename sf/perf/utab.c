@@ -8,16 +8,13 @@
 #include "sf/perf/utab.h"
 #include "sf/control/config.h"   /* perf.user_wtabs / perf.out / perf.utab_selftest */
 
-/* SFWTAB5 (tools/sf/binscan/src/wtab/fmt.rs is the wire format's truth source for
- * magic and header size; the header's field order — hence TOTAL_OFF — is the
- * 「段布局」section of tools/sf/binscan/src/wtab/table.rs). This file carries each
- * per-binary image into the union blob WHOLE and unparsed — it only checks the
- * magic and that the header's total_len agrees with the file, because everything
- * else about the image is re-derived and re-checked by the kernel's
- * sf_wtab_validate(). */
-#define SF_WT_HDR_BYTES 76
-#define SF_WT_MAGIC     "SFWTAB5\0"
-#define SF_WT_TOTAL_OFF 72   /* magic 8 + 64 header bytes; last field of the header */
+/* SFWTAB5 wire numbers come from sf-wtab.h, which is generated from the one Rust
+ * definition (tools/sf/binscan/wire) and copied here — never hand-edit it; smoke's
+ * binscan-test gate regenerates and cmps. This file carries each per-binary image
+ * into the union blob WHOLE and unparsed — it only checks the magic and that the
+ * header's total_len agrees with the file, because everything else about the image
+ * is re-derived and re-checked by the kernel's sf_wtab_validate(). */
+#include "sf/perf/sf-wtab.h"
 
 /* SFUTAB3 wire structs. The consumer is sf-kvm.patch's struct sf_uwtab_{comm,route,table}
  * and these declarations are the same bytes — field order is chosen so plain C struct
@@ -222,7 +219,7 @@ static TableAsset *load_table_asset(const char *dir, const char *guest_path)
                      sfwtab_path, (size_t)blob_len);
         exit(1);
     }
-    memcpy(&total, blob + SF_WT_TOTAL_OFF, 4);
+    memcpy(&total, blob + SF_WT_HDR_TOTAL_OFF, 4);
     if (total != blob_len) {
         error_report("sf-utab: %s: header says the image is %u bytes but the file is "
                      "%zu — regenerate it", sfwtab_path, total, (size_t)blob_len);

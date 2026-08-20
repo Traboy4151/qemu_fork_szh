@@ -1,0 +1,257 @@
+/* 窗口表(SFWTAB5)的 wire 定义 —— 生成器、KVM、QEMU 三方共用。
+ *
+ * !! 生成的文件,别手改 !!  真相源是 tools/sf/binscan/wire/src/lib.rs;
+ * 重新生成:tools/sf/binscan/wire/gen-header.sh。smoke 的 binscan-test 门重生成再 cmp。
+ *
+ * 这里只有数字(常量、枚举、结构体布局)。SF_WT_OFF(e) 那类提取宏 cbindgen 出不了,
+ * 消费侧各写各的,但一律用下面导出的位移与掩码常量写。 */
+
+
+#ifndef SF_WTAB_H
+#define SF_WTAB_H
+
+/* cbindgen 导不出字节串常量,magic 这一行手写在 cbindgen.toml 的 after_includes 里;
+ * wire crate 的 `cbindgen_trailer_magic_matches` 单测把它钉在 Rust 侧的 MAGIC 上。 */
+#define SF_WT_MAGIC "SFWTAB5\0"
+
+
+/**
+ * 表头字节数(magic 8 + 68)。
+ */
+#define SF_WT_HDR_BYTES 76
+
+/**
+ * 表头里 `total_len` 字段的偏移 —— 九个段偏移的最后一个。QEMU 只解这一个字段(它把整张
+ * 表原样搬进联合体,别的全交给 `sf_wtab_validate()` 复算)。
+ */
+#define SF_WT_HDR_TOTAL_OFF 72
+
+/**
+ * 条目 `off` 字段的坐标系:页 = `text_start + p * 4096`。
+ */
+#define SF_WT_PAGE_SHIFT 12
+
+#define SF_WT_PAGE (1 << SF_WT_PAGE_SHIFT)
+
+/**
+ * 一条 L1 位覆盖的 L2 字节数 = 一条 cache line。
+ */
+#define SF_WT_L2_LINE 64
+
+/**
+ * 一条 L2 线 = 64 B × 8 位 = 512 granule ⇒ L1 位号 = granule >> 9。
+ */
+#define SF_WT_L1_SHIFT 9
+
+/**
+ * 两个平面各自的 granule 档位 = `1 << shift` 字节,取值域两侧都封死。
+ */
+#define SF_WT_GRAN_SHIFT_MIN 4
+
+#define SF_WT_GRAN_SHIFT_MAX 12
+
+/**
+ * `off` 占低 12 位 —— 于是「同一页内条目按 off 升序」= 「掩码后的 u32 升序」,页内扫描直接
+ * 比 `ent & SF_WT_OFF_MASK`。
+ */
+#define SF_WT_OFF_MASK 4095
+
+#define SF_WT_LEN_SHIFT 12
+
+#define SF_WT_LEN_MASK 127
+
+/**
+ * 窗口宽度 1..127;超了拆成多条连续区间。
+ */
+#define SF_WT_MAX_LEN 127
+
+#define SF_WT_SPLIT_SHIFT 19
+
+#define SF_WT_SPLIT_MASK 63
+
+/**
+ * split 占 6 位;`REGS` 两档按补码解释,其余无符号。
+ */
+#define SF_WT_MAX_SPLIT 63
+
+#define SF_WT_KIND_SHIFT 25
+
+#define SF_WT_KIND_MASK 7
+
+#define SF_WT_MID_SHIFT 28
+
+/**
+ * ESC 副表下标 = split 六位(低)+ 条目 bit 29..31(高),共 9 位。
+ */
+#define SF_WT_ESC_HI_SHIFT 29
+
+#define SF_WT_MAX_ESC_ID 511
+
+#define SF_WT_STOP_SUB_MASK 3
+
+#define SF_WT_STOP_RECIPE_SHIFT 2
+
+#define SF_WT_MAX_RECIPE_ID 15
+
+/**
+ * 该 module 保证 r14 恒 = 当前 g 指针。**配方 base 取 r14 只许带章的表发** —— 无章时 r14
+ * 是普通通用寄存器,照它取数链读出来的是合法地址上的垃圾。带章即蕴含至少一段 Go 域。
+ */
+#define SF_WT_FLAG_R14_G (1 << 0)
+
+#define SF_WT_FLAG_ALL SF_WT_FLAG_R14_G
+
+/**
+ * 一条配方记录的字节数。
+ */
+#define SF_WT_REC_BYTES 16
+
+/**
+ * 取数链最多跳几次。
+ */
+#define SF_WT_MAX_HOPS 2
+
+/**
+ * 配方表条数上限 —— `STOP` 条目里的配方 id 只有 4 位。
+ */
+#define SF_WT_MAX_RECIPES 16
+
+/**
+ * ESC 副表条数上限 —— 下标 9 位。
+ */
+#define SF_WT_MAX_ESC 512
+
+/**
+ * x86-64 DWARF 寄存器号。`base` 取值域整 16 个都合法,所以「mode 0 不读这个字段」只能靠
+ * 「mode 0 恒存 0」这条规范化约定表达,装载期照它执法。
+ */
+#define SF_WT_REG_RBP 6
+
+#define SF_WT_REG_RSP 7
+
+#define SF_WT_REG_R14 14
+
+#define SF_WT_REG_MAX 16
+
+/**
+ * `term` 的三个位:置位 = 该字段取「值 = 链尾 + 偏移」,清位 = deref「[链尾 + 偏移]」。
+ */
+#define SF_WT_TERM_SP 1
+
+#define SF_WT_TERM_PC 2
+
+#define SF_WT_TERM_BP 4
+
+#define SF_WT_TERM_MAX ((SF_WT_TERM_SP | SF_WT_TERM_PC) | SF_WT_TERM_BP)
+
+/**
+ * `bp'` = 走查时的**当前 bp**(这一帧没碰过 rbp,调用者的 bp 还在寄存器里)。两种终端取法
+ * 都是「从链尾算出一个地址再读」,表达不了「原样保持」,所以要这一位;置位时 `off_bp` 与
+ * `term` 的 bp 位必须都为 0。
+ */
+#define SF_WT_REC_KEEP_BP (1 << 0)
+
+#define SF_WT_REC_FLAG_ALL SF_WT_REC_KEEP_BP
+
+/**
+ * 条目的 kind。
+ */
+enum SF_WT {
+  /**
+   * 序言窗口:`off < split` → CFA = rsp+8,否则 rsp+16;split 无符号。
+   */
+  SF_WT_PROLOGUE = 0,
+  /**
+   * 无帧区间,CFA = rsp + split*8;split 无符号 0..63。
+   */
+  SF_WT_FRAMELESS = 1,
+  /**
+   * GCC 栈重对齐的序言窗口:`off < split` → CFA = rsp+8(`lea 8(%rsp),%r10` 还没跑),
+   * 否则 CFA = r10(只有叶子有 r10)。
+   */
+  SF_WT_REALIGN = 2,
+  /**
+   * CFA 处是完整 `pt_regs`;split = sp_offset/8,6 位有符号补码。
+   */
+  SF_WT_REGS = 3,
+  /**
+   * CFA 处是 iret 帧(ip@+0 cs@+8 sp@+24);split 同上,有符号。
+   */
+  SF_WT_REGS_PARTIAL = 4,
+  /**
+   * 语义同 `Frameless`,但 delta 不在条目里:载荷是 ESC 副表下标(9 位)。
+   */
+  SF_WT_FRAMELESS_ESC = 5,
+  /**
+   * 无名预留:生成器发不出、装载期拒装。
+   */
+  SF_WT_KIND_RSVD6 = 6,
+  /**
+   * 走查到此显式截断,split 装三档子码。
+   */
+  SF_WT_STOP = 7,
+};
+typedef uint32_t SF_WT;
+
+/**
+ * 配方取数模式。
+ */
+enum SF_WT_REC {
+  /**
+   * 上下文全在活寄存器里:`sp' = sp + delta + 8`、`pc' = [sp + delta]`、`bp' = bp`。
+   */
+  SF_WT_REC_CURRENT_STACK = 0,
+  /**
+   * 走 `base` 起的取数链。
+   */
+  SF_WT_REC_CHAIN = 1,
+};
+typedef uint8_t SF_WT_REC;
+
+/**
+ * 标停三档。`STOP` 条目的 split 花在「2 位子码 + 4 位配方 id」上。
+ */
+enum SF_WT_STOPSUB {
+  /**
+   * 链**完整**结束(pclntab `funcFlag_TOPFRAME`:goexit / mstart / rt0_go / sigtramp)。
+   */
+  SF_WT_STOPSUB_TOP = 0,
+  /**
+   * 换栈边界,带配方 id,走查器可按配方接续。
+   */
+  SF_WT_STOPSUB_SWITCH = 1,
+  /**
+   * 表达不了,**真损失** —— 完整性账本只把它记为损失。
+   */
+  SF_WT_STOPSUB_OPAQUE = 2,
+};
+typedef uint32_t SF_WT_STOPSUB;
+
+/**
+ * 一条 16 B 配方记录 —— 从一个寄存器起,跳 `n_hops` 次指针,再按三个偏移读出 `{sp, pc, bp}`。
+ * 走查器撞上 `STOP_SWITCH` 就按条目里的配方 id 取这三个值,当**新叶子**接着走。
+ *
+ * 字段顺序选成 C 结构体天然零 padding(4×u8 + 5×i16 + u16 = 16 B),三方按同一份布局读写。
+ */
+struct sf_wtab_recipe {
+  SF_WT_REC mode;
+  /**
+   * 取数链起点寄存器。
+   */
+  uint8_t base;
+  uint8_t n_hops;
+  uint8_t term;
+  /**
+   * 跳偏移,**有符号**,超出 `n_hops` 的恒 0。
+   */
+  int16_t hop[SF_WT_MAX_HOPS];
+  /**
+   * 链尾 `sp'` 的偏移;**mode 0 借这个字段装 `delta`**(≥0、8 的倍数)。
+   */
+  int16_t off_sp;
+  int16_t off_pc;
+  int16_t off_bp;
+  uint16_t flags;
+};
+
+#endif  /* SF_WTAB_H */
