@@ -1,4 +1,4 @@
-/* 窗口表(SFWTAB6)的 wire 定义 —— 生成器、KVM、QEMU 三方共用。
+/* 窗口表(SFWTAB7)的 wire 定义 —— 生成器、KVM、QEMU 三方共用。
  *
  * !! 生成的文件,别手改 !!  真相源是 tools/sf/binscan/wire/src/lib.rs;
  * 重新生成:tools/sf/binscan/wire/gen-header.sh。smoke 的 binscan-test 门重生成再 cmp。
@@ -12,7 +12,7 @@
 
 /* cbindgen 导不出字节串常量,magic 这一行手写在 cbindgen.toml 的 after_includes 里;
  * wire crate 的 `cbindgen_trailer_magic_matches` 单测把它钉在 Rust 侧的 MAGIC 上。 */
-#define SF_WT_MAGIC "SFWTAB6\0"
+#define SF_WT_MAGIC "SFWTAB7\0"
 
 
 /**
@@ -153,12 +153,27 @@
 
 /**
  * `bp'` = 走查时的**当前 bp**(这一帧没碰过 rbp,调用者的 bp 还在寄存器里)。两种终端取法
- * 都是「从链尾算出一个地址再读」,表达不了「原样保持」,所以要这一位;置位时 `off_bp` 与
+ * 都是「从链尾算出一个地址再读」,表达不了「原样保持」,所以要这一位;置位时 `off_bp8` 与
  * `term` 的 bp 位必须都为 0。
  */
 #define SF_WT_REC_KEEP_BP (1 << 0)
 
 #define SF_WT_REC_FLAG_ALL SF_WT_REC_KEEP_BP
+
+/**
+ * 三个终端偏移的单位:**8 字节**。它们指的是栈槽或指针字段,x86-64 上两者恒 8 对齐,
+ * 所以低三位本来就是零、白占位宽。按 8 存把射程从 ±32 KB 拉到 ±262 KB,而 `-fstack-clash-protection`
+ * 的探针循环恰好把 CFA 钉在「整个帧那么大」的偏移上(实测 32816~262200)。
+ * **跳偏移不缩** —— 它指的是任意结构体字段,对齐没有这条保证。
+ */
+#define SF_WT_REC_OFF_SCALE 8
+
+/**
+ * 终端偏移按 8 缩放之后的字节射程。
+ */
+#define SF_WT_REC_OFF_MAX (32767 * SF_WT_REC_OFF_SCALE)
+
+#define SF_WT_REC_OFF_MIN (-32768 * SF_WT_REC_OFF_SCALE)
 
 /**
  * 条目的 kind。
@@ -239,6 +254,10 @@ typedef uint32_t SF_WT_STOPSUB;
  * 走查器撞上 `STOP_SWITCH` 就按条目里的配方 id 取这三个值,当**新叶子**接着走。
  *
  * 字段顺序选成 C 结构体天然零 padding(4×u8 + 5×i16 + u16 = 16 B),三方按同一份布局读写。
+ *
+ * **三个 `off_*8` 的单位是 8 字节**(名字里的 `8` 就是这个意思),不是字节 —— 三方读写都要
+ * 乘回去。名字带单位是故意的:同样的位宽换个单位而字段名不变,是「装得进、补出假帧」那一类
+ * 静默失效,编译器与 cbindgen 的闸都看不见。
  */
 struct sf_wtab_recipe {
   SF_WT_REC mode;
@@ -249,15 +268,15 @@ struct sf_wtab_recipe {
   uint8_t n_hops;
   uint8_t term;
   /**
-   * 跳偏移,**有符号**,超出 `n_hops` 的恒 0。
+   * 跳偏移,**有符号、单位是字节**,超出 `n_hops` 的恒 0。
    */
   int16_t hop[SF_WT_MAX_HOPS];
   /**
-   * 链尾 `sp'` 的偏移;**mode 0 借这个字段装 `delta`**(≥0、8 的倍数)。
+   * 链尾 `sp'` 的偏移 / 8;**mode 0 借这个字段装 `delta`/8**(≥0)。
    */
-  int16_t off_sp;
-  int16_t off_pc;
-  int16_t off_bp;
+  int16_t off_sp8;
+  int16_t off_pc8;
+  int16_t off_bp8;
   uint16_t flags;
 };
 
