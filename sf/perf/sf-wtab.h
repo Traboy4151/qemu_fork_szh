@@ -1,4 +1,4 @@
-/* 窗口表(SFWTAB5)的 wire 定义 —— 生成器、KVM、QEMU 三方共用。
+/* 窗口表(SFWTAB6)的 wire 定义 —— 生成器、KVM、QEMU 三方共用。
  *
  * !! 生成的文件,别手改 !!  真相源是 tools/sf/binscan/wire/src/lib.rs;
  * 重新生成:tools/sf/binscan/wire/gen-header.sh。smoke 的 binscan-test 门重生成再 cmp。
@@ -12,7 +12,7 @@
 
 /* cbindgen 导不出字节串常量,magic 这一行手写在 cbindgen.toml 的 after_includes 里;
  * wire crate 的 `cbindgen_trailer_magic_matches` 单测把它钉在 Rust 侧的 MAGIC 上。 */
-#define SF_WT_MAGIC "SFWTAB5\0"
+#define SF_WT_MAGIC "SFWTAB6\0"
 
 
 /**
@@ -65,25 +65,25 @@
  */
 #define SF_WT_MAX_LEN 127
 
-#define SF_WT_SPLIT_SHIFT 19
-
-#define SF_WT_SPLIT_MASK 63
-
-/**
- * split 占 6 位;`REGS` 两档按补码解释,其余无符号。
- */
-#define SF_WT_MAX_SPLIT 63
-
-#define SF_WT_KIND_SHIFT 25
+#define SF_WT_KIND_SHIFT 19
 
 #define SF_WT_KIND_MASK 7
 
-#define SF_WT_MID_SHIFT 28
+#define SF_WT_MID_SHIFT 22
 
 /**
- * ESC 副表下标 = split 六位(低)+ 条目 bit 29..31(高),共 9 位。
+ * **载荷 9 位,连成一段,含义按 kind 定**:序言的切点、无帧的 delta/8、`REGS` 的补码偏移、
+ * `STOP` 的(子码 + 配方 id)、`FRAMELESS_ESC` 的副表下标。
+ *
+ * 之所以是 9 位而不是 6:这 9 位本来就在(旧布局里 `FRAMELESS_ESC` 的下标 = split 六位 +
+ * bit 29..31),只是劈成两段、别的 kind 够不着。连成一段之后 `STOP` 的配方 id 有 7 位
+ * (128 条),无帧 delta 到 4088 B —— 两条限制一起没了。
  */
-#define SF_WT_ESC_HI_SHIFT 29
+#define SF_WT_SPLIT_SHIFT 23
+
+#define SF_WT_SPLIT_MASK 511
+
+#define SF_WT_MAX_SPLIT 511
 
 #define SF_WT_MAX_ESC_ID 511
 
@@ -91,7 +91,7 @@
 
 #define SF_WT_STOP_RECIPE_SHIFT 2
 
-#define SF_WT_MAX_RECIPE_ID 15
+#define SF_WT_MAX_RECIPE_ID 127
 
 /**
  * 该 module 保证 r14 恒 = 当前 g 指针。**配方 base 取 r14 只许带章的表发** —— 无章时 r14
@@ -112,9 +112,14 @@
 #define SF_WT_MAX_HOPS 2
 
 /**
- * 配方表条数上限 —— `STOP` 条目里的配方 id 只有 4 位。
+ * 配方表条数上限 —— `STOP` 条目里的配方 id 占 7 位。
+ *
+ * ponytail: eh 前端出的配方有三十几种,而它们全是同一族(`CFA = p + Δ`、`pc' = [CFA−8]`、
+ * `bp'` 三选一),用这条能表达两跳任意偏移的 16 B 记录装它是表达力过剩。给这一族单独一个
+ * kind + 更小的副表能省几百字节,**现在不做**:容量已经够(现宇宙最大 42 条),两族也没互相
+ * 挤(Go 表只用 11 条)。等 eh 族真挤到 Go 头上再拆。
  */
-#define SF_WT_MAX_RECIPES 16
+#define SF_WT_MAX_RECIPES 128
 
 /**
  * ESC 副表条数上限 —— 下标 9 位。
@@ -164,7 +169,7 @@ enum SF_WT {
    */
   SF_WT_PROLOGUE = 0,
   /**
-   * 无帧区间,CFA = rsp + split*8;split 无符号 0..63。
+   * 无帧区间,CFA = rsp + split*8;split 无符号 0..511。
    */
   SF_WT_FRAMELESS = 1,
   /**
@@ -173,7 +178,7 @@ enum SF_WT {
    */
   SF_WT_REALIGN = 2,
   /**
-   * CFA 处是完整 `pt_regs`;split = sp_offset/8,6 位有符号补码。
+   * CFA 处是完整 `pt_regs`;split = sp_offset/8,9 位有符号补码。
    */
   SF_WT_REGS = 3,
   /**
@@ -211,7 +216,7 @@ enum SF_WT_REC {
 typedef uint8_t SF_WT_REC;
 
 /**
- * 标停三档。`STOP` 条目的 split 花在「2 位子码 + 4 位配方 id」上。
+ * 标停三档。`STOP` 条目的载荷花在「2 位子码 + 7 位配方 id」上。
  */
 enum SF_WT_STOPSUB {
   /**
