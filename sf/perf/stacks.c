@@ -1310,6 +1310,11 @@ void sf_stacks_init(void)
                 exit(1);
             }
         }
+        /* perf.trig_mask: 注册与启用是两件事。`add` 是「注册即启用」,所以先全注册完再按
+         * 掩码收一次 —— 这一趟晚些才要的触发器就此定义好、关着,等窗口到了用控制 pipe 的
+         * `m` 打开。没有它就只能运行时再 `add`,而 HMP 的增删要等下一个 checkpoint 才装进
+         * 硬件,一趟只在开头有一条边界的会话根本等不到。 */
+        g_trig_mask &= sf_config()->perf_trig_mask;
         /* Pushes the timer trigger now (VM-scope). A breakpoint in the env stays
          * pending until the first CHECKPOINT parks a vCPU — see the apply path. */
         sf_stacks_triggers_apply();

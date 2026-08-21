@@ -117,6 +117,7 @@ typedef struct {
     /* perf.* — sampling / symbol tables / PMC */
     char          perf_out[1024];      /* path PREFIX: <out>.<pid>.sfstk, <out>.maps */
     char          perf_trig[1024];
+    uint32_t      perf_trig_mask;
     uint32_t      perf_frames;
     uint32_t      perf_ring;
     int64_t       perf_flush_ms;
