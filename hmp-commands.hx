@@ -397,8 +397,8 @@ ERST
     {
         .name       = "sf_perf",
         .args_type  = "args:S?",
-        .params     = "arm out=<prefix> [frames=N] [ring=N] [flush_ms=N] [ident=exact|cached] [koff=<path>] | wtab kernel <path> | wtab user <dir> | utab_selftest <dir>",
-        .help       = "sf (tracer): arm the perf session and upload its frame tables — the same settings an init.script line uses, at run time",
+        .params     = "arm out=<prefix> [frames=N] [ring=N] [flush_ms=N] [ident=exact|cached] [koff=<path>] | wtab kernel <path> | wtab user <dir> | utab_selftest <dir> | flush",
+        .help       = "sf (tracer): arm the perf session, upload its frame tables, harvest the ring on demand — the same settings an init.script line uses, at run time",
         .cmd        = hmp_sf_perf,
     },
 

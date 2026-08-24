@@ -182,15 +182,23 @@ void hmp_sf_trig(Monitor *mon, const QDict *qdict)
  * verbs an init script uses, so "configure at boot" and "configure at run time"
  * are one code path at two moments. The verbs and their state live with the
  * sampler (sf/perf/stacks.c) and the detour (sf/dump.c); these are only the HMP
- * seats. */
+ * seats.
+ *
+ * The verdict line matters as much as the work: these verbs report their
+ * diagnostics to stderr (that is where an init script's record belongs, and the
+ * script path has no monitor at all), so a controller driving them over -monitor
+ * would otherwise read an empty reply for both "done" and "refused". One line
+ * per command, said out loud on this side of the socket. */
 void hmp_sf_perf(Monitor *mon, const QDict *qdict)
 {
-    sf_stacks_perf_cmd(qdict_get_try_str(qdict, "args"));
+    monitor_printf(mon, "%s\n", sf_stacks_perf_cmd(qdict_get_try_str(qdict, "args"))
+                   ? "sf_perf: ok" : "sf_perf: failed — reason on qemu stderr");
 }
 
 void hmp_sf_dump(Monitor *mon, const QDict *qdict)
 {
-    sf_dump_cmd(qdict_get_try_str(qdict, "args"));
+    monitor_printf(mon, "%s\n", sf_dump_cmd(qdict_get_try_str(qdict, "args"))
+                   ? "sf_dump: ok" : "sf_dump: failed — reason on qemu stderr");
 }
 
 /* The exit point of both EXIT paths (guest sf_cp EXIT / HMP sf_exit). See sf.h

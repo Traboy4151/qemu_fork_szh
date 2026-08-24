@@ -56,7 +56,17 @@ typedef enum {
      * ioctl can run in, so unlike an HMP edit this one is in effect by the time
      * the reply comes back. Stays parked; reply 'o' with the mask that actually
      * took effect (bits with no registered trigger are dropped). */
-    SF_CTL_TRIG_MASK = 'm',
+    SF_CTL_TRIG_MASK = 'm',       /* mask  = arg          (replace outright)  */
+    /* The same edit as `m`, restricted to the bits the sender names. A run has
+     * several parties holding triggers — the experiment's own and a tracer's —
+     * and `m` makes each of them state the WHOLE mask, i.e. state the other
+     * parties' bits too. Nobody knows those, so the value actually sent is
+     * either a guess or a shadow copy of QEMU's state; both silently switch
+     * someone else's triggers (the tracer used to send 0xffffffff and get away
+     * with it only because "wide enough to include mine" happened to hold).
+     * With these two, a party touches its own bits and no others. */
+    SF_CTL_TRIG_MASK_OR  = '|',   /* mask |= arg          (enable these)      */
+    SF_CTL_TRIG_MASK_AND = '&',   /* mask &= arg          (disable = &= ~bits)*/
     /* Exec detour (sf/exec.h): run the command the host already staged in the
      * sf-shm control segment, at THIS parked snapshot node, and put the guest back
      * here afterwards. Only valid at SF_CS_PARKED_SNAPSHOT, same reason as `D`.

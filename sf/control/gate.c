@@ -637,16 +637,25 @@ static bool sf_gate_boundary_cmd(const SfCtlCmd *cmd)
         sf_gate_do_promote(cmd);
         return false;
 
-    case SF_CTL_TRIG_MASK: {
+    case SF_CTL_TRIG_MASK:
+    case SF_CTL_TRIG_MASK_OR:
+    case SF_CTL_TRIG_MASK_AND: {
         /* Switch pre-registered perf triggers on/off. This runs on the parked
          * vCPU's own thread with the vCPU out of KVM_RUN, which is exactly what
          * the per-vCPU debug-register ioctl needs — so the apply happens HERE,
          * and the mask is in hardware by the time the host reads the reply. (An
          * HMP edit has no such vCPU under it and has to wait for the next
-         * boundary; it says so rather than pretending.) */
+         * boundary; it says so rather than pretending.)
+         *
+         * The three verbs are one read-modify-write with different operands
+         * (see sf_stacks_trig_set_mask): `m` replaces, `|` enables the named
+         * bits, `&` keeps only them. */
         uint32_t effective = 0;
+        uint32_t and_mask = cmd->kind == SF_CTL_TRIG_MASK_OR  ? ~0u
+                          : cmd->kind == SF_CTL_TRIG_MASK_AND ? cmd->id : 0u;
+        uint32_t or_mask  = cmd->kind == SF_CTL_TRIG_MASK_AND ? 0u : cmd->id;
 
-        switch (sf_stacks_trig_set_mask(cmd->id, &effective)) {
+        switch (sf_stacks_trig_set_mask(and_mask, or_mask, &effective)) {
         case SF_TRIG_MASK_NO_SESSION:
             sf_control_reply(SF_ST_ERROR, SF_ERR_INVALID_STATE);
             return false;
@@ -835,6 +844,8 @@ void sf_gate_stopped_cmd(const SfCtlCmd *cmd)
         break;
 
     case SF_CTL_TRIG_MASK:
+    case SF_CTL_TRIG_MASK_OR:
+    case SF_CTL_TRIG_MASK_AND:
         /* No parked vCPU here: the vCPU sits in stock QEMU's run loop, and the
          * debug-register ioctl this ends in must run on that vCPU's own thread
          * out of KVM_RUN. Taking the mask and applying it later would answer 'o'

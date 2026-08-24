@@ -323,7 +323,8 @@ static void sf_wtab_required_or_die(void)
 }
 
 
-SfTrigMaskRc sf_stacks_trig_set_mask(uint32_t mask, uint32_t *effective)
+SfTrigMaskRc sf_stacks_trig_set_mask(uint32_t and_mask, uint32_t or_mask,
+                                     uint32_t *effective)
 {
     bool take_bql;
     uint32_t eff;
@@ -335,10 +336,14 @@ SfTrigMaskRc sf_stacks_trig_set_mask(uint32_t mask, uint32_t *effective)
     if (take_bql) {
         bql_lock();
     }
-    /* Bits with no registered trigger are dropped rather than refused, so
+    /* Read-modify-write inside the lock: g_trig_mask is the one live copy, and
+     * the whole point of the |= / &= verbs is that a party edits its own bits
+     * without ever holding (and therefore without ever staling) the others'.
+     *
+     * Bits with no registered trigger are dropped rather than refused, so
      * "0xffffffff = everything I registered" is a usable idiom; the caller is
      * told what actually took effect instead of having to assume. */
-    eff = mask & sf_trig_registered_mask();
+    eff = ((g_trig_mask & and_mask) | or_mask) & sf_trig_registered_mask();
     if (sf_trig_enabled_bp(eff) > KVM_SF_TRIG_MAX) {
         if (take_bql) {
             bql_unlock();
@@ -1361,6 +1366,7 @@ static const char *sf_kv(const char *a, const char *key)
  * so both come through here:
  *   arm out=<prefix> [frames=N] [ring=N] [flush_ms=N] [ident=exact|cached] [koff=<path>]
  *   wtab kernel <path> | wtab user <dir>
+ *   flush
  *   utab_selftest <dir>
  * Order is the caller's to get right and the frame-table gate is what checks it:
  * `sf_trig add` refuses to register a trigger until the tables are in KVM. */
@@ -1379,7 +1385,7 @@ bool sf_stacks_perf_cmd(const char *args)
     if (w->len == 0) {
         error_report("sf_perf: arm out=<prefix> [frames=N] [ring=N] [flush_ms=N] "
                      "[ident=exact|cached] [koff=<path>] | wtab kernel <path> "
-                     "| wtab user <dir> | utab_selftest <dir>");
+                     "| wtab user <dir> | utab_selftest <dir> | flush");
         return false;
     }
     verb = g_ptr_array_index(w, 0);
@@ -1447,6 +1453,30 @@ bool sf_stacks_perf_cmd(const char *args)
         }
         return sf_uwtab_load(path, g_out, false);
     }
+    if (!strcmp(verb, "flush")) {
+        if (w->len != 1) {
+            error_report("sf_perf: flush takes no arguments");
+            return false;
+        }
+        if (g_fd < 0) {
+            error_report("sf_perf: flush: no perf session is open (arm first)");
+            return false;
+        }
+        /* Harvest the kernel ring and write everything it holds to the file,
+         * NOW. `flush_ms` is a polling period, not a guarantee: whatever the
+         * ring took since the last tick is still in the ring, so a reader that
+         * stops the guest and opens the file sees a profile missing its tail.
+         *
+         * Deliberately orthogonal to the triggers: closing a sampling window is
+         * `&=` on the mask, and it is a separate act from making the samples
+         * readable. Folding the flush into a disable would mean a party that
+         * turns off ITS triggers also flushes everybody's — and a party that
+         * only wants to read cannot, without first switching something off. */
+        sf_stacks_drain();
+        fprintf(stderr, "sf-stacks: flushed, %" PRIu64 " sample(s) written so far\n",
+                (uint64_t)g_written);
+        return true;
+    }
     if (!strcmp(verb, "utab_selftest")) {
         if (w->len != 2) {
             error_report("sf_perf: utab_selftest <dir>");
@@ -1460,7 +1490,8 @@ bool sf_stacks_perf_cmd(const char *args)
         /* Builds the blob, hexdumps it and exit(0)s; it never returns on success. */
         return sf_uwtab_load(g_ptr_array_index(w, 1), g_out, true);
     }
-    error_report("sf_perf: unknown verb '%s' (arm | wtab | utab_selftest)", verb);
+    error_report("sf_perf: unknown verb '%s' (arm | wtab | utab_selftest | flush)",
+                 verb);
     return false;
 }
 

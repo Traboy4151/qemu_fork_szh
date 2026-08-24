@@ -170,10 +170,21 @@ typedef struct {
 bool sf_stacks_trig_cmd(Monitor *mon, const char *args);
 void sf_stacks_triggers_apply(void);
 
-/* Set the enable mask: bit i enables registered slot i (`sf_trig list` prints
- * the slot numbers). This is the control pipe's SF_CTL_TRIG_MASK — the cheap,
- * frequent half of trigger control, with the expensive half (what the triggers
- * ARE) pre-registered from perf.trig or HMP.
+/* Edit the enable mask: bit i enables registered slot i (`sf_trig list` prints
+ * the slot numbers). This is what the control pipe's mask verbs land on — the
+ * cheap, frequent half of trigger control, with the expensive half (what the
+ * triggers ARE) pre-registered from perf.trig or HMP.
+ *
+ * The edit is a read-modify-write under the BQL: new = (current & @and_mask) |
+ * @or_mask. One primitive covers the three verbs, and it is a primitive rather
+ * than a plain setter because a run has SEVERAL parties holding triggers (the
+ * experiment's own, a tracer's) and each may only move its own bits. A party
+ * that had to send a whole mask would have to know the others' bits, i.e. keep a
+ * shadow copy of state that lives here — and a shadow that drifts silently
+ * switches someone else's trigger.
+ *   set  <m>: and=0,  or=m     replace outright
+ *   |=   <m>: and=~0, or=m     enable these
+ *   &=   <m>: and=m,  or=0     keep only these (disable = &= ~bits)
  *
  * Bits with no registered trigger are dropped, so 0xffffffff means "everything I
  * registered"; @effective gets what actually took effect and is what the host is
@@ -184,7 +195,8 @@ typedef enum {
     SF_TRIG_MASK_NO_SESSION,   /* no perf.out session: nothing to enable into */
     SF_TRIG_MASK_TOO_MANY,     /* > KVM_SF_TRIG_MAX breakpoints; mask unchanged */
 } SfTrigMaskRc;
-SfTrigMaskRc sf_stacks_trig_set_mask(uint32_t mask, uint32_t *effective);
+SfTrigMaskRc sf_stacks_trig_set_mask(uint32_t and_mask, uint32_t or_mask,
+                                     uint32_t *effective);
 
 /* 往事件流里打一条标记(记录 trig_id = KVM_SF_TRIG_MARK、collect[0] = tag)。装置只记 tag,
  * 不解释它 —— 谁在什么边界上打、把两条标记之间读成什么,都是调用方与读侧的事。走同一个
