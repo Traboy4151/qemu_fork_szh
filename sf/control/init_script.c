@@ -7,6 +7,7 @@
 #include "sf/control/config.h"
 #include "sf/perf/stacks.h"
 #include "sf/dump.h"
+#include "sf/snap/persist.h"
 
 /* The commands a script line may use. Each takes the rest of the line and
  * returns false when it refused (having already reported why), which is what
@@ -27,6 +28,7 @@ static const struct {
     { "sf_perf", sf_stacks_perf_cmd },
     { "sf_trig", sf_init_trig },
     { "sf_dump", sf_dump_cmd },
+    { "sf_tag", sf_snap_tag_cmd },
 };
 
 void sf_init_script_run(void)
@@ -79,7 +81,7 @@ void sf_init_script_run(void)
         if (i == ARRAY_SIZE(sf_init_cmds)) {
             error_report("sf-init: %s:%u: unknown command '%s' — an init script "
                          "takes %s", path, lno, line,
-                         "sf_perf / sf_trig / sf_dump");
+                         "sf_perf / sf_trig / sf_dump / sf_tag");
             exit(1);
         }
         if (!sf_init_cmds[i].fn(args)) {

@@ -201,6 +201,14 @@ void hmp_sf_dump(Monitor *mon, const QDict *qdict)
                    ? "sf_dump: ok" : "sf_dump: failed — reason on qemu stderr");
 }
 
+/* The tag registration seat (sf/snap/persist.h). The value it claims goes to the next
+ * snapshot this process takes and reaches disk in that node's tree manifest. */
+void hmp_sf_tag(Monitor *mon, const QDict *qdict)
+{
+    monitor_printf(mon, "%s\n", sf_snap_tag_cmd(qdict_get_try_str(qdict, "args"))
+                   ? "sf_tag: ok" : "sf_tag: failed — reason on qemu stderr");
+}
+
 /* The exit point of both EXIT paths (guest sf_cp EXIT / HMP sf_exit). See sf.h
  * for why this is a bare exit() and not a shutdown request. */
 G_NORETURN void sf_exit_now(int code)

@@ -7,11 +7,17 @@
 #include "qemu/crc32c.h"
 #include "qobject/qdict.h"
 #include "qobject/qlist.h"
-#include "qobject/qjson.h"
+#include "qobject/qnum.h"
+#include "qobject/qstring.h"
+#include "qemu/error-report.h"
 #include "sf/snap/node.h"
 #include "sf/snap/tripwire.h"
 #include "sf/snap/persist.h"
 #include "sf/shm.h"              /* sf_shm_read_exec_cap: recorded in the manifest */
+#include "sf/control/config.h"   /* vm.tsc_khz / vm.tsc_scale / vm.tsc_freq_allow_mismatch */
+#include "hw/core/boards.h"      /* current_machine: the machine shape is QEMU's own */
+#include "migration/vmstate.h"   /* sf_savevm_for_each_vmsd: the live section list */
+#include "qobject/qjson.h"
 
 #define SF_MANIFEST_VERSION 1
 
@@ -98,6 +104,202 @@ static void sf_manifest_put_blocks(QDict *man)
         qlist_append_obj(blocks, QOBJECT(b));
     }
     qdict_put(man, "blocks", blocks);
+}
+
+/* ---- tree self-description: what a cold-start of this tree needs to be given,
+ * recorded by the only party that knows it. Three groups, all under the manifest
+ * header (design: plan 2026-08-24-02 §2/§4).
+ *
+ * "machine" — the machine shape a cold-start must match. The set is exactly what
+ * loading this tree depends on:
+ *   type / cpu / sections  the device tree the .dev streams replay against. A
+ *                          section the stream carries but the live machine lacks
+ *                          is caught by sf_preparse_stream ("no VMSD for section");
+ *                          the OPPOSITE direction — a live device the stream never
+ *                          mentions — loads nothing into it and leaves the worker
+ *                          running on stale device state, which is why the list is
+ *                          recorded and compared here instead.
+ *   tsc_khz / tsc_scale    the rate the launcher multiplies into -cpu
+ *                          tsc-frequency. The x86 CPU vmstate carries tsc_khz and
+ *                          refuses a load that disagrees with the cmdline rate,
+ *                          which is what vm.tsc_freq_allow_mismatch declares away —
+ *                          so that same key governs this pair's check too (the
+ *                          vm.tsc_scale matrix cold-starts one tree at several
+ *                          scales on purpose).
+ * RAM block layout and host page size are the other half of the shape and are
+ * checked by their own fields (blocks / page_size / root_ram_len).
+ *
+ * "image" — which kernel and rootfs this tree was built from, as path + size +
+ * mtime. Identity only: a content hash is a Tracer-side derivative computed from
+ * the path when it wants one, not something the engine carries.
+ *
+ * "tags" — an opaque (tag → node id) table. The engine records what was claimed
+ * and hands it back; it interprets no value.
+ */
+
+/* Live save-state sections, in registration order, as "<idstr>/<instance>". This is
+ * the order the .dev stream is written and read in, so the list is compared in order. */
+static void sf_manifest_collect_section(const char *idstr, uint32_t instance_id,
+                                        const VMStateDescription *vmsd, void *opaque,
+                                        void *user)
+{
+    QList *out = user;
+
+    qlist_append_str(out, g_strdup_printf("%s/%u", idstr, instance_id));
+}
+
+static QList *sf_machine_sections(void)
+{
+    QList *l = qlist_new();
+
+    sf_savevm_for_each_vmsd(sf_manifest_collect_section, l);
+    return l;
+}
+
+static QDict *sf_manifest_machine(void)
+{
+    QDict *m = qdict_new();
+
+    qdict_put_str(m, "type", MACHINE_GET_CLASS(current_machine)->name);
+    qdict_put_str(m, "cpu", current_machine->cpu_type);
+    qdict_put_int(m, "tsc_khz", (int64_t)sf_config()->tsc_khz);
+    qdict_put_str(m, "tsc_scale", sf_config()->scale_str);
+    qdict_put(m, "sections", sf_machine_sections());
+    return m;
+}
+
+/* path + size + mtime of one image file, or NULL when the machine has no such file
+ * (a run given neither -kernel nor -initrd records nothing rather than a lie). */
+static QDict *sf_manifest_file(const char *path)
+{
+    struct stat st;
+    QDict *f;
+
+    if (!path || !*path || stat(path, &st) != 0) {
+        return NULL;
+    }
+    f = qdict_new();
+    qdict_put_str(f, "path", path);
+    qdict_put_int(f, "size", (int64_t)st.st_size);
+    qdict_put_int(f, "mtime", (int64_t)st.st_mtime);
+    return f;
+}
+
+static QDict *sf_manifest_image(void)
+{
+    QDict *img = qdict_new();
+    QDict *f;
+
+    if ((f = sf_manifest_file(current_machine->kernel_filename))) {
+        qdict_put(img, "kernel", f);
+    }
+    if ((f = sf_manifest_file(current_machine->initrd_filename))) {
+        qdict_put(img, "initrd", f);
+    }
+    return img;
+}
+
+/* ---- the opaque tag table ---- */
+
+/* node id -> tag, for every node this process minted while a tag stood claimed. */
+static GHashTable *sf_tags;      /* uint id -> char* (owned) */
+static char *sf_tag_pending;
+
+void sf_snap_tag_claim(const char *tag)
+{
+    g_free(sf_tag_pending);
+    sf_tag_pending = (tag && *tag) ? g_strdup(tag) : NULL;
+}
+
+const char *sf_snap_tag_claimed(void)
+{
+    return sf_tag_pending;
+}
+
+void sf_snap_tag_bind(uint32_t id)
+{
+    if (!sf_tag_pending) {
+        return;
+    }
+    if (!sf_tags) {
+        sf_tags = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
+    }
+    g_hash_table_insert(sf_tags, GUINT_TO_POINTER(id), sf_tag_pending);
+    sf_tag_pending = NULL;   /* the claim was for the NEXT snapshot; it is spent */
+}
+
+const char *sf_snap_tag_of(uint32_t id)
+{
+    return sf_tags ? g_hash_table_lookup(sf_tags, GUINT_TO_POINTER(id)) : NULL;
+}
+
+/* `sf_tag [<value>]` — the registration seat, shared by HMP and init.script. With a
+ * value it claims it for the next node minted; with none it reports what stands.
+ * It never refuses: a tag is an opaque byte string, so there is no bad one to reject. */
+bool sf_snap_tag_cmd(const char *args)
+{
+    g_autofree char *dup = g_strdup(args ? args : "");
+    const char *v = g_strstrip(dup);
+
+    if (!*v) {
+        fprintf(stderr, "sf-tag: standing claim = %s\n",
+                sf_tag_pending ? sf_tag_pending : "(none)");
+        return true;
+    }
+    sf_snap_tag_claim(v);
+    fprintf(stderr, "sf-tag: '%s' claimed for the next snapshot\n", v);
+    return true;
+}
+
+/* Read <dir>/manifest.json, or NULL if there is none / it is not an object.
+ * Never errors: every peek below treats an unreadable manifest as "records nothing".
+ * *hold receives the owning QObject; the caller unrefs it. */
+static QDict *sf_manifest_peek(const char *dir, QObject **hold)
+{
+    char *mpath = g_build_filename(dir, "manifest.json", NULL);
+    gchar *jstr = NULL;
+    gsize jlen = 0;
+    QObject *o = NULL;
+
+    if (g_file_get_contents(mpath, &jstr, &jlen, NULL)) {
+        o = qobject_from_json(jstr, NULL);
+        g_free(jstr);
+    }
+    g_free(mpath);
+    *hold = o;
+    return o ? qobject_to(QDict, o) : NULL;
+}
+
+/* The tag table to write into @dir: what is already recorded there, with this
+ * process's bindings on top. The merge is what keeps a worker that promotes into a
+ * dir it did not build from erasing that dir's tags when it rewrites the header. */
+static QDict *sf_manifest_tags(const char *dir)
+{
+    QDict *tags = qdict_new();
+    QObject *hold = NULL;
+    QDict *man = sf_manifest_peek(dir, &hold);
+    QDict *prev = man ? qobject_to(QDict, qdict_get(man, "tags")) : NULL;
+    GHashTableIter it;
+    gpointer k, v;
+
+    if (prev) {
+        const QDictEntry *e;
+        for (e = qdict_first(prev); e; e = qdict_next(prev, e)) {
+            QNum *n = qobject_to(QNum, qdict_entry_value(e));
+            int64_t id;
+            if (n && qnum_get_try_int(n, &id)) {
+                qdict_put_int(tags, qdict_entry_key(e), id);
+            }
+        }
+    }
+    qobject_unref(hold);
+    if (sf_tags) {
+        g_hash_table_iter_init(&it, sf_tags);
+        while (g_hash_table_iter_next(&it, &k, &v)) {
+            qdict_put_int(tags, (const char *)v, (int64_t)GPOINTER_TO_UINT(k));
+        }
+    }
+    return tags;
 }
 
 /*
@@ -218,6 +420,12 @@ static int sf_manifest_write_header(const char *dir, uint64_t root_ram_len,
      * tree from before this field reads back 0 — which is exactly the truth about it.
      * See arch/control-channel.md「exec 绕行」. */
     qdict_put_int(man, "exec_cap", sf_shm_read_exec_cap());
+    /* The tree's self-description (see the builders above). No version bump: an
+     * older reader ignores the keys, and a tree without them describes nothing —
+     * which is exactly what the load side is told by their absence. */
+    qdict_put(man, "machine", sf_manifest_machine());
+    qdict_put(man, "image", sf_manifest_image());
+    qdict_put(man, "tags", sf_manifest_tags(dir));
     if (common_ref) {
         qdict_put_str(man, "common", common_ref);
     } else {
@@ -486,7 +694,18 @@ int sf_snap_promote(SfSnapNode *node, const char *dir, const char *common_ref,
      * sibling branches promoted before/after are preserved (snapshot-tree.md
      * §5.1 — the bug where a later promote rewrote manifest.json to a single
      * lineage and erased the sibling). fsync makes the append durable. */
-    return sf_node_log_append(dir, node, errp);
+    if (sf_node_log_append(dir, node, errp) < 0) {
+        return -1;
+    }
+    /* A tagged node has to reach the tag table, and the table lives in the header —
+     * which the root promote wrote before this node existed. Rewrite it (atomic
+     * tmp+rename, merging whatever the dir already records). Only tagged nodes pay:
+     * the header is otherwise stable and identical to what is already there. */
+    if (node->parent && sf_snap_tag_of(node->id) &&
+        sf_manifest_write_header(dir, sf_blocks_root_len(), common_ref, errp) < 0) {
+        return -1;
+    }
+    return 0;
 }
 
 /* ---- load side ---- */
@@ -653,6 +872,106 @@ static int sf_load_node_dev_rec(const char *dir, SfSnapNode *n,
         snprintf(dname, sizeof(dname), "root.dev");
     }
     return sf_load_dev(dir, dname, rec->dev_len, rec->dev_crc, &n->dev, errp);
+}
+
+/* One string field of the machine shape, compared against @live. */
+static int sf_machine_check_str(QDict *m, const char *key, const char *live,
+                                Error **errp)
+{
+    const char *rec = qdict_get_try_str(m, key);
+
+    if (!rec || !live || strcmp(rec, live) != 0) {
+        error_setg(errp, "sf_snap_load: machine.%s '%s' != this process's '%s'",
+                   key, rec ? rec : "(missing)", live ? live : "(none)");
+        return -1;
+    }
+    return 0;
+}
+
+/* The recorded save-state section list against the live one, in order. A stream
+ * section the live machine lacks is caught later by sf_preparse_stream; this catches
+ * the silent direction (a live device the stream never mentions, left holding boot
+ * state after the restore). */
+static void sf_machine_collect_live(const char *idstr, uint32_t instance_id,
+                                    const VMStateDescription *vmsd, void *opaque,
+                                    void *user)
+{
+    g_ptr_array_add(user, g_strdup_printf("%s/%u", idstr, instance_id));
+}
+
+static int sf_machine_check_sections(QDict *m, Error **errp)
+{
+    QList *rec = qobject_to(QList, qdict_get(m, "sections"));
+    g_autoptr(GPtrArray) live = g_ptr_array_new_with_free_func(g_free);
+    const QListEntry *e;
+    guint i = 0;
+    int ret = -1;
+
+    sf_savevm_for_each_vmsd(sf_machine_collect_live, live);
+    if (!rec) {
+        error_setg(errp, "sf_snap_load: machine.sections missing");
+        return -1;
+    }
+    QLIST_FOREACH_ENTRY(rec, e) {
+        QString *qs = qobject_to(QString, qlist_entry_obj(e));
+        const char *want = qs ? qstring_get_str(qs) : NULL;
+
+        if (i >= live->len || !want ||
+            strcmp(want, g_ptr_array_index(live, i)) != 0) {
+            error_setg(errp, "sf_snap_load: machine.sections[%u] '%s' != live '%s'",
+                       i, want ? want : "(bad)",
+                       i < live->len ? (char *)g_ptr_array_index(live, i) : "(none)");
+            goto out;
+        }
+        i++;
+    }
+    if (i != live->len) {
+        error_setg(errp, "sf_snap_load: machine.sections has %u entries, live has %u"
+                   " (first extra live: '%s')", i, live->len,
+                   (char *)g_ptr_array_index(live, i));
+        goto out;
+    }
+    ret = 0;
+out:
+    return ret;
+}
+
+/* Validate the recorded machine shape against this process. A tree without the
+ * object records no shape, so there is nothing to compare and the load goes on —
+ * the caller that needs the shape (a Tracer launching its own QEMU) is told to pass
+ * the parameters explicitly instead of guessing them.
+ * The tsc pair is the one part vm.tsc_freq_allow_mismatch governs: that key is the
+ * caller declaring a deliberate rate mismatch (the vm.tsc_scale matrix runs one tree
+ * at several scales), the same declaration the stock CPU vmstate load asks for. */
+static int sf_load_validate_machine(QDict *man, Error **errp)
+{
+    QDict *m = qobject_to(QDict, qdict_get(man, "machine"));
+    const SfConfig *c = sf_config();
+
+    if (!m) {
+        warn_report("sf_snap_load: this tree records no machine shape; "
+                    "nothing to check the live machine against");
+        return 0;
+    }
+    if (sf_machine_check_str(m, "type", MACHINE_GET_CLASS(current_machine)->name,
+                             errp) < 0 ||
+        sf_machine_check_str(m, "cpu", current_machine->cpu_type, errp) < 0 ||
+        sf_machine_check_sections(m, errp) < 0) {
+        return -1;
+    }
+    if (c->tsc_freq_allow_mismatch) {
+        return 0;
+    }
+    if ((uint64_t)qdict_get_try_int(m, "tsc_khz", -1) != c->tsc_khz) {
+        error_setg(errp, "sf_snap_load: machine.tsc_khz %" PRId64 " != vm.tsc_khz %"
+                   PRIu64 " (vm.tsc_freq_allow_mismatch=1 declares it deliberate)",
+                   qdict_get_try_int(m, "tsc_khz", -1), c->tsc_khz);
+        return -1;
+    }
+    if (sf_machine_check_str(m, "tsc_scale", c->scale_str, errp) < 0) {
+        return -1;
+    }
+    return 0;
 }
 
 static int sf_load_validate_blocks(QDict *man, Error **errp)
@@ -862,6 +1181,7 @@ int sf_snap_load(const char *dir, SfSnapNode **root_out, Error **errp)
         goto out;
     }
     if (sf_load_validate_blocks(man, errp) < 0 ||
+        sf_load_validate_machine(man, errp) < 0 ||
         sf_load_check_root_ram(dir, man, errp) < 0) {
         goto out;
     }

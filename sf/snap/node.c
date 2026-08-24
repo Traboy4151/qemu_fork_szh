@@ -17,6 +17,7 @@
 #include "system/ramlist.h"
 #include "sf/snap/node.h"
 #include "sf/snap/tripwire.h"   /* disarm on root teardown */
+#include "sf/snap/persist.h"    /* sf_snap_tag_bind: a mint spends the standing tag claim */
 #include "sf/control/config.h"   /* vm.worker_id / snap.store_verify */
 #include "sf/control/channel.h"  /* SF_CTL_NO_ID: the reserved all-ones id */
 #if defined(__x86_64__)
@@ -178,6 +179,10 @@ SfSnapNode *sf_node_new(SfSnapNode *parent)
     if (parent) {
         QLIST_INSERT_HEAD(&parent->children, n, sibling);
     }
+    /* THE mint point, so it is where a standing tag claim is spent (sf/snap/persist.h
+     * 「the opaque (tag -> node) table」). Loading a persisted tree does not come
+     * through here — those nodes already carry whatever the manifest recorded. */
+    sf_snap_tag_bind(n->id);
     return n;
 }
 

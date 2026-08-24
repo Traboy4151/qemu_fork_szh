@@ -1,7 +1,9 @@
 /*
  * sf/snap/persist — snapshot-tree persistence (T6, plan 07 §1/§2, 方案 B).
  * Serialize a tree to a directory and load it back:
- *   <dir>/manifest.json     version/page_size/blocks/root_ram_len. Header only —
+ *   <dir>/manifest.json     version/page_size/blocks/root_ram_len + the tree's
+ *                           self-description (machine shape / kernel+rootfs identity /
+ *                           the opaque tag table; see persist.c). Header only —
  *                           NO nodes here. The NO_RESTORE region is NOT recorded:
  *                           its GPA is a compile-time constant and its size falls
  *                           out of shm.buf's length (sf_cold_rebuild_shm).
@@ -68,6 +70,28 @@ int  sf_snap_load(const char *dir, SfSnapNode **root_out, Error **errp);
  * that tree). Reads only nodes.log + nodes/<id>.{ram,dev}; the common tree must
  * be loaded first. plan 04 §2.2. */
 int  sf_snap_load_overlay(const char *dir, SfSnapNode *base_root, Error **errp);
+
+/* ---- the opaque (tag -> node) table (plan 2026-08-24-02 §2「不透明 (tag → 节点) 表」) ----
+ * A tag is a byte string the engine records and hands back; it interprets no value and
+ * reserves no range.
+ *
+ * Claim a tag for the NEXT node this process mints (HMP `sf_tag`, or an init.script
+ * line). NULL/"" clears a standing claim. The claim is spent by the node that takes it. */
+void sf_snap_tag_claim(const char *tag);
+
+/* The claim currently standing, or NULL. */
+const char *sf_snap_tag_claimed(void);
+
+/* Bind the standing claim to a freshly minted node (sf_node_new); no-op when none
+ * stands. The binding reaches disk when that node is promoted. */
+void sf_snap_tag_bind(uint32_t id);
+
+/* The tag bound to @id by THIS process, or NULL. */
+const char *sf_snap_tag_of(uint32_t id);
+
+/* `sf_tag [<value>]`: the registration seat behind the HMP command and the
+ * init.script line of the same name. Always true (there is no invalid tag). */
+bool sf_snap_tag_cmd(const char *args);
 
 /* Peek a private manifest's 'common' base-dir back-reference, or NULL if none
  * (self-contained single-dir tree). Newly-allocated; caller g_free()s. */

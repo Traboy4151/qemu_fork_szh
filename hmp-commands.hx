@@ -411,6 +411,14 @@ ERST
     },
 
     {
+        .name       = "sf_tag",
+        .args_type  = "args:S?",
+        .params     = "[<value>]",
+        .help       = "sf (tracer): claim an opaque tag for the next snapshot this process takes; it lands in the tree manifest's (tag -> node) table. No value = show the standing claim",
+        .cmd        = hmp_sf_tag,
+    },
+
+    {
         .name       = "sf_exit",
         .args_type  = "code:s?",
         .params     = "[code]",
