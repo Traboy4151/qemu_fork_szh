@@ -16,45 +16,15 @@
  * is re-derived and re-checked by the kernel's sf_wtab_validate(). */
 #include "sf/perf/sf-wtab.h"
 
-/* SFUTAB3 wire structs. The consumer is sf-kvm.patch's struct sf_uwtab_{comm,route,table}
- * and these declarations are the same bytes — field order is chosen so plain C struct
- * layout already has zero compiler padding, checked below. Version discipline (old magic
- * hard-refused, never a compatibility branch) → plan 2026-08-19-03 §2.8. */
-typedef struct {
-    char     magic[8];       /* "SFUTAB3\0" */
-    uint32_t n_comms;
-    uint32_t n_routes;
-    uint32_t n_tables;
-    uint32_t total_len;      /* == blob length == ioctl len */
-    uint32_t reserved[2];    /* 0 */
-} SfUtabHdr;
-
-typedef struct {
-    char     comm[16];       /* NUL-padded, truncated to 15 + NUL — same as the SFIDENT section */
-    uint32_t route_off;      /* index of this comm's first route in routes[] */
-    uint32_t route_cnt;
-} SfUtabComm;
-
-typedef struct {
-    uint64_t va_start;
-    uint64_t va_end;
-    int64_t  bias;           /* native_rip = rip + bias */
-    uint32_t table_idx;
-    uint32_t pad;
-} SfUtabRoute;
-
-/* Where this binary's SFWTAB5 image sits in the blob. Nothing about the image
- * is restated here — the image carries its own text range, sizes and segment
- * offsets, and a second copy would be a second thing that can be wrong. */
-typedef struct {
-    uint32_t tab_off;        /* bytes from blob start, 8-aligned */
-    uint32_t tab_len;
-} SfUtabTableDir;
-
-QEMU_BUILD_BUG_ON(sizeof(SfUtabHdr) != 32);
-QEMU_BUILD_BUG_ON(sizeof(SfUtabComm) != 24);
-QEMU_BUILD_BUG_ON(sizeof(SfUtabRoute) != 32);
-QEMU_BUILD_BUG_ON(sizeof(SfUtabTableDir) != 8);
+/* SFUTAB3 wire structs come from sf-wtab.h, generated from the one Rust definition
+ * (tools/sf/wire) — the kernel's sf_user_wtab_set() reads the very same declarations.
+ * Version discipline (old magic hard-refused, never a compatibility branch) → plan
+ * 2026-08-19-03 §2.8. The size assertions stay as a second line of defence: the Rust
+ * side asserts the same three numbers, and the kernel a third time. */
+QEMU_BUILD_BUG_ON(sizeof(struct sf_uwtab_hdr) != SF_UTAB_HDR_BYTES);
+QEMU_BUILD_BUG_ON(sizeof(struct sf_uwtab_comm) != 24);
+QEMU_BUILD_BUG_ON(sizeof(struct sf_uwtab_route) != 32);
+QEMU_BUILD_BUG_ON(sizeof(struct sf_uwtab_table) != 8);
 
 /* ---- maps parsing: "# sf-maps 2" -> comm -> [ranges] (sf/dump.c produces it) ---- */
 
@@ -256,7 +226,7 @@ static TableAsset *table_for_path(const char *dir, const char *guest_path,
 
 static gint route_cmp(gconstpointer pa, gconstpointer pb)
 {
-    const SfUtabRoute *a = pa, *b = pb;
+    const struct sf_uwtab_route *a = pa, *b = pb;
 
     return (a->va_start > b->va_start) - (a->va_start < b->va_start);
 }
@@ -269,23 +239,23 @@ static GByteArray *build_utab(const char *dir, GPtrArray *comms)
     GHashTable *table_cache = g_hash_table_new_full(g_str_hash, g_str_equal,
                                                      g_free, table_asset_free);
     GPtrArray *table_list = g_ptr_array_new();   /* borrowed from table_cache */
-    GArray *comm_dir = g_array_new(FALSE, TRUE, sizeof(SfUtabComm));
-    GArray *routes = g_array_new(FALSE, TRUE, sizeof(SfUtabRoute));
-    GArray *table_dir = g_array_new(FALSE, TRUE, sizeof(SfUtabTableDir));
+    GArray *comm_dir = g_array_new(FALSE, TRUE, sizeof(struct sf_uwtab_comm));
+    GArray *routes = g_array_new(FALSE, TRUE, sizeof(struct sf_uwtab_route));
+    GArray *table_dir = g_array_new(FALSE, TRUE, sizeof(struct sf_uwtab_table));
     GByteArray *body = g_byte_array_new();
     GByteArray *blob;
-    SfUtabHdr hdr = { 0 };
+    struct sf_uwtab_hdr hdr = { 0 };
     uint32_t body_base;
 
     for (guint ci = 0; ci < comms->len; ci++) {
         CommBlock *cb = g_ptr_array_index(comms, ci);
-        GArray *my_routes = g_array_new(FALSE, TRUE, sizeof(SfUtabRoute));
-        SfUtabComm ce = { 0 };
+        GArray *my_routes = g_array_new(FALSE, TRUE, sizeof(struct sf_uwtab_route));
+        struct sf_uwtab_comm ce = { 0 };
 
         for (guint li = 0; li < cb->lines->len; li++) {
             MapsLine *m = g_ptr_array_index(cb->lines, li);
             TableAsset *ta = table_for_path(dir, m->path, table_cache, table_list);
-            SfUtabRoute r;
+            struct sf_uwtab_route r;
 
             if (!ta) {
                 continue;
@@ -322,12 +292,13 @@ static GByteArray *build_utab(const char *dir, GPtrArray *comms)
         return NULL;
     }
 
-    body_base = (uint32_t)(sizeof(SfUtabHdr) + comm_dir->len * sizeof(SfUtabComm) +
-                           routes->len * sizeof(SfUtabRoute) +
-                           table_list->len * sizeof(SfUtabTableDir));
+    body_base = (uint32_t)(sizeof(struct sf_uwtab_hdr) +
+                           comm_dir->len * sizeof(struct sf_uwtab_comm) +
+                           routes->len * sizeof(struct sf_uwtab_route) +
+                           table_list->len * sizeof(struct sf_uwtab_table));
     for (guint ti = 0; ti < table_list->len; ti++) {
         TableAsset *ta = g_ptr_array_index(table_list, ti);
-        SfUtabTableDir td;
+        struct sf_uwtab_table td;
 
         /* 8-align each image: its recipe records are 8-aligned inside it, and
          * the kernel refuses an unaligned tab_off rather than fix it up. */
@@ -340,7 +311,7 @@ static GByteArray *build_utab(const char *dir, GPtrArray *comms)
         g_byte_array_append(body, ta->body->data, ta->body->len);
     }
 
-    memcpy(hdr.magic, "SFUTAB3\0", 8);
+    memcpy(hdr.magic, SF_UTAB_MAGIC, sizeof(hdr.magic));
     hdr.n_comms = comm_dir->len;
     hdr.n_routes = routes->len;
     hdr.n_tables = table_list->len;
@@ -349,11 +320,11 @@ static GByteArray *build_utab(const char *dir, GPtrArray *comms)
     blob = g_byte_array_sized_new(hdr.total_len);
     g_byte_array_append(blob, (const guint8 *)&hdr, sizeof(hdr));
     g_byte_array_append(blob, (const guint8 *)comm_dir->data,
-                        comm_dir->len * sizeof(SfUtabComm));
+                        comm_dir->len * sizeof(struct sf_uwtab_comm));
     g_byte_array_append(blob, (const guint8 *)routes->data,
-                        routes->len * sizeof(SfUtabRoute));
+                        routes->len * sizeof(struct sf_uwtab_route));
     g_byte_array_append(blob, (const guint8 *)table_dir->data,
-                        table_dir->len * sizeof(SfUtabTableDir));
+                        table_dir->len * sizeof(struct sf_uwtab_table));
     g_byte_array_append(blob, body->data, body->len);
 
     fprintf(stderr, "sf-utab: %u comms %u routes %u tables %u bytes\n",

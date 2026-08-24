@@ -1,4 +1,4 @@
-/* 窗口表(SFWTAB7)的 wire 定义 —— 生成器、KVM、QEMU 三方共用。
+/* 窗口表(SFWTAB7)与联合表(SFUTAB3)的 wire 定义 —— 生成器、KVM、QEMU 三方共用。
  *
  * !! 生成的文件,别手改 !!  真相源是 tools/sf/wire/src/lib.rs;
  * 重新生成:tools/sf/wire/gen-header.sh。smoke 的 trace-test 门重生成再 cmp。
@@ -10,9 +10,10 @@
 #ifndef SF_WTAB_H
 #define SF_WTAB_H
 
-/* cbindgen 导不出字节串常量,magic 这一行手写在 cbindgen.toml 的 after_includes 里;
- * wire crate 的 `cbindgen_trailer_magic_matches` 单测把它钉在 Rust 侧的 MAGIC 上。 */
+/* cbindgen 导不出字节串常量,两个 magic 手写在 cbindgen.toml 的 after_includes 里;
+ * wire crate 各有一条单测把它钉在 Rust 侧的 MAGIC / UTAB_MAGIC 上。 */
 #define SF_WT_MAGIC "SFWTAB7\0"
+#define SF_UTAB_MAGIC "SFUTAB3\0"
 
 
 /**
@@ -176,6 +177,17 @@
 #define SF_WT_REC_OFF_MIN (-32768 * SF_WT_REC_OFF_SCALE)
 
 /**
+ * `comm` 字段的字节数 —— 与 uapi 的 `KVM_SF_COMM_LEN` 同值(内核那边的
+ * `BUILD_BUG_ON(sizeof(struct sf_uwtab_comm) != 24)` 把两者钉在一起)。
+ */
+#define SF_UTAB_COMM_LEN 16
+
+/**
+ * blob 头字节数。
+ */
+#define SF_UTAB_HDR_BYTES 32
+
+/**
  * 条目的 kind。
  */
 enum SF_WT {
@@ -278,6 +290,71 @@ struct sf_wtab_recipe {
   int16_t off_pc8;
   int16_t off_bp8;
   uint16_t flags;
+};
+
+/**
+ * blob 头:magic + 三个计数 + 总长 + 两个保留字。
+ */
+struct sf_uwtab_hdr {
+  /**
+   * [`UTAB_MAGIC`],不带 NUL 结尾语义(8 字节全是内容)。
+   */
+  uint8_t magic[8];
+  uint32_t n_comms;
+  uint32_t n_routes;
+  uint32_t n_tables;
+  /**
+   * blob 总字节数 == ioctl 的 `len`。
+   */
+  uint32_t total_len;
+  /**
+   * 恒 0。
+   */
+  uint32_t reserved[2];
+};
+
+/**
+ * comm 目录的一条:一个进程名,以及它在路由数组里占的那一段。
+ */
+struct sf_uwtab_comm {
+  /**
+   * NUL 补齐,与 SFIDENT 段同一套语义(截到 15 + NUL)。
+   */
+  char comm[SF_UTAB_COMM_LEN];
+  /**
+   * 本 comm 第一条路由在 `routes[]` 里的下标。
+   */
+  uint32_t route_off;
+  uint32_t route_cnt;
+};
+
+/**
+ * 一条路由:guest VA 区间 → 表目录下标,外加把 rip 换算回文件原生地址的偏置。
+ */
+struct sf_uwtab_route {
+  uint64_t va_start;
+  uint64_t va_end;
+  /**
+   * `native_rip = rip + bias`。
+   */
+  int64_t bias;
+  uint32_t table_idx;
+  /**
+   * 恒 0。
+   */
+  uint32_t pad;
+};
+
+/**
+ * 表目录的一条:这个二进制的 SFWTAB7 镜像坐落在 blob 的哪一段。镜像自带 text 区间、各段
+ * 尺寸与偏移,这里一个都不重述 —— 重述一份就是多一处能与它描述的表说法不一致的地方。
+ */
+struct sf_uwtab_table {
+  /**
+   * 从 blob 起点算的字节偏移,8 对齐。
+   */
+  uint32_t tab_off;
+  uint32_t tab_len;
 };
 
 #endif  /* SF_WTAB_H */
