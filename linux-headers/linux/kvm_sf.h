@@ -1,7 +1,7 @@
 /* KVM sf 采样记录族的 wire 定义 —— KVM 写、QEMU 搬运、tools/sf/trace 读三方共用。
  *
  * !! 生成的文件,别手改 !!  真相源是 tools/sf/wire/src/uapi.rs;
- * 重新生成:tools/sf/wire/gen-header.sh。smoke 的 trace-test 门重生成再 cmp。
+ * 重新生成:tools/sf/gen-headers.sh。smoke 的 trace-test 门重生成再 cmp。
  *
  * 这里只有数字(常量、结构体布局、ioctl 号)。_IOW(KVMIO, nr, struct ...) 那类宏 cbindgen
  * 出不了,消费侧各写各的,但号一律用下面导出的 KVM_SF_NR_* 常量写。 */

@@ -1,7 +1,7 @@
 /* `.sfstk` 采样文件容器(SFSTACKA)的 wire 定义 —— QEMU 写端与 sf-symbolize 读端共用。
  *
  * !! 生成的文件,别手改 !!  真相源是 tools/sf/wire/src/lib.rs;
- * 重新生成:tools/sf/wire/gen-header.sh。smoke 的 trace-test 门重生成再 cmp。
+ * 重新生成:tools/sf/gen-headers.sh。smoke 的 trace-test 门重生成再 cmp。
  *
  * 文件 = 文件头 + 变长记录流(每条一个 struct kvm_sf_stack_sample,按它自带的 len 步进)
  * + 可选尾部 + 可选身份段。记录体本身住 uapi(见 linux/kvm_sf.h),这里只有容器。 */

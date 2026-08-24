@@ -1,57 +1,30 @@
 /*
  * sf/checkpoint — guest→host CHECKPOINT channel ABI.
  *
- * Authoritative for the command codes; the guest side mirrors them in exactly two
- * places — tools/sf/guest/csrc/sfabi.h (C: both static probes) and
- * tools/sf/guest/src/abi.rs (Rust). Keep them in sync.
+ * 命令字本身住 tools/sf/layout(Rust 单源,cbindgen 出 sf-cp.h),host 与 guest 两侧都
+ * include 生成物;这里是 host 侧的行为契约。
  */
 #ifndef SF_CHECKPOINT_H
 #define SF_CHECKPOINT_H
 
-/* Free I/O port just past fw_cfg's 0x510-0x51b range; unused on microvm/pc. */
-#define SF_CP_PORT       0x520
+/* 命令字与端口号由 tools/sf/layout 的 Rust 单源经 cbindgen 生成 —— guest 侧(Rust 的
+ * sf_layout::cp、C 探针的 csrc/sfabi.h)与这里用的是同一份数字。发出去的数与收进来的数
+ * 对不上一位,就是「发了 SNAPSHOT、对面当 RESTORE 办」。重生成 + cmp 的闸在 smoke 的
+ * trace-test 里(tools/sf/gen-headers.sh --check)。 */
+#include "sf/sf-cp.h"
 #define SF_CP_PORT_SIZE  4
 
-/* Commands written to SF_CP_PORT (outl): eax carries the command and ebx the
- * full 32-bit composite node id. Keeping them separate preserves worker_id.
- * The single-site outl address remains the terminal-restore foundation. */
-#define SF_CP_NOP        0    /* boundary only (channel mode); no save/restore */
-#define SF_CP_SNAPSHOT   1
-#define SF_CP_RESTORE    2
-/* EXIT: the guest is done — run the exit hooks and end the process, ebx = exit
- * code (see sf_exit_now). Whether it self-executes or first parks as
- * PARKED_EXIT ('q' + rc, host decides) is ctl.pause_on_exit + gate mode
- * (gate.c sf_gate_boundary_enter). It shares the single outl site: that rule
- * protects RESTORE's longjmp target, and EXIT neither returns nor touches the
- * tree. */
-#define SF_CP_EXIT       3
-/* Verb 4 (DUMP_ACK) retired 2026-08-03 (plan 2026-08-03-02): the dump detour's
- * answer is an OFFER issued while the dump-window is open — same staging, same
- * outl, one egress mechanism. Do NOT reuse the number: a stale guest snapshot
- * built before the retirement would still issue 4, and it must fail loud as an
- * unknown cmd, not alias into something new. */
-/* OFFER: "I staged (VA,len) in the sf-shm framework control segment, come read
- * it" — guest-initiated bulk data export (arch/control-channel.md「大块数据出
- * 境」). Shares the single outl site (same reason as EXIT: no new machinery —
- * and the dump detour additionally depends on it: the detour ends in a restore
- * back to the dump node, which lands the vcpu on THIS outl, so KVM's
- * complete_fast_pio_out sees an unmoved RIP and completes the pending PIO).
- * Three consumers, routed by context:
- * - dump-window open (sf/dump.h): the detour's answer — sf_cp_write dispatches
- *   it BEFORE the gate (the framework answering itself, not guest intent); no
- *   reply, the closing restore is the answer;
- * - gate, offer.dir set + ALLOW: self-execute — lands as a file on the vcpu
- *   thread, no reply frame, no park, the guest resumes;
- * - gate, otherwise: a boundary (①b's guest-intent guard applies) that never
- *   crashes STRICT (it does not touch the state tree) — parks with SF_ST_OFFER
- *   + a fresh memfd riding the frame (SCM_RIGHTS); a plain continue is the
- *   normal close, the guest keeps running afterward (unlike EXIT). */
-#define SF_CP_OFFER      5
-
-/* SNAPSHOT's ebx: the dump hint — "this boundary is a good place to dump" (the
- * framework's dump detour, sf/dump.h). Ignored unless dumping is enabled, and honoring
- * it is invisible to the guest, so a guest must never depend on the dump happening. */
-#define SF_CP_ARG_DUMP_HINT 1u
+/* eax 带命令、ebx 带完整的 32 位复合 node id(分开传才留得住 worker_id)。单站点 outl 地址
+ * 是 terminal-restore 的地基。
+ *
+ * EXIT:guest 干完了 —— 跑 exit hook 后结束进程,ebx = 退出码(见 sf_exit_now)。它是自己
+ * 执行还是先停成 PARKED_EXIT('q' + rc,host 决定),由 ctl.pause_on_exit + gate 模式定
+ * (gate.c sf_gate_boundary_enter)。它共用那一发 outl:那条规矩护的是 RESTORE 的 longjmp
+ * 目标,而 EXIT 既不返回也不碰树。
+ *
+ * OFFER:「(VA,len) 已 stage 在 sf-shm 框架控制段,来读」。共用同一发 outl(理由同 EXIT:
+ * 不新增机械),而且 dump 绕行额外依赖它 —— 绕行以 restore 回 dump 节点收尾,vcpu 落回**这
+ * 一发** outl,KVM 的 complete_fast_pio_out 才看得到 RIP 没动、把挂着的 PIO 补完。 */
 
 /* The guest's second sf_cp argument: %ebx — the composite node id for RESTORE,
  * the exit code for EXIT, the dump hint for SNAPSHOT. 0 under TCG (no register
