@@ -625,170 +625,24 @@ struct kvm_sf_arena_hdr {
 #define KVM_SF_ARENA_FLAG_ENTFULL 0x1u
 #define KVM_SF_ARENA_FLAG_OUTFULL 0x2u
 
-/* sf guest stack sampler (plan 2026-07-25-01). An hrtimer kicks the vCPU out of
- * guest mode; at the (preemptible, vCPU-thread) exit boundary KVM snapshots
- * RIP/RSP/RBP/CR3/R14 and walks the guest frame-pointer chain through the
- * software page-table walker, so host `perf kvm --guest` no longer stops at the
- * leaf RIP. Records are fixed-size, so userspace parses the file as a plain
- * struct kvm_sf_stack_sample array. */
-#define KVM_SF_STACK_MAX_FRAMES 192
+/* 采样记录族(kvm_sf_stack_sample / kvm_sf_ident / 三个 ioctl 参数结构与它们的号)的 wire
+ * 定义住 tools/sf/wire 的 Rust 单源,cbindgen 出下面这份 uapi 头 —— KVM 写、QEMU 搬运、
+ * tools/sf/trace 读,三方共用同一份布局,谁都不许再抄一遍数字。内核那份与这份同源同字节。 */
+#include <linux/kvm_sf.h>
 
-/* plan 2026-08-18-02: how many dereference chains one trigger can take. A chain
- * may be based on an earlier chain's result, so the chains that share a prefix
- * (the four readings off `g0 -> m -> curg`) collapse to one walk plus three
- * leaf reads. Stacks name their (pc, fp) by chain index, so each stack spends
- * two of these slots. */
-#define KVM_SF_COLLECT_MAX 8
-
-/* plan 2026-08-18-02: how many EXTRA stacks one trigger can ask for, on top of
- * stack 0 (the sample point itself), which every record always carries. */
-#define KVM_SF_STACK_MAX 4
-
-/* kvm_sf_stack_sample.stack_why[i] — why that stack came out the length it did. */
-#define KVM_SF_STACK_OK		0	/* walked (a zero-length OK stack cannot happen:
-					 * stack 0 always has at least the sampled rip,
-					 * and an extra stack always gets its own pc) */
-#define KVM_SF_STACK_NO_PARK	1	/* the saved frame pointer read back as 0 —
-					 * nothing was parked there. A fact about the
-					 * guest, not a failure. */
-#define KVM_SF_STACK_UNREADABLE	2	/* the chain naming (pc, fp) failed; which one
-					 * and why is in collect_bad */
-#define KVM_SF_STACK_NO_ROOM	3	/* the frame pool ran out before this stack —
-					 * raise max_frames, or the record is deeper
-					 * than KVM_SF_STACK_MAX_FRAMES allows */
-
-/* plan 2026-07-26-02: time-weighting. Every sample now also carries the raw host
- * TSC it was taken at (tsc_wall) and this vCPU's running guest-execution-cycle
- * total (cyc_guest), so an analyzer can turn "one sample = one unit" into "one
- * sample = however much time it represents": Δwall (real elapsed) and Δguest
- * (guest actually ran) between consecutive same-vCPU samples give Δhost = Δwall
- * − Δguest, i.e. how long the host spent handling the exit that produced this
- * sample. in_guest says whether the vCPU was still in guest mode at the tick
- * that triggered this sample (see the kernel-side hrtimer callback comment for
- * why it can be stale-but-correct during a long host stall). */
-struct kvm_sf_stack_sample {
-	/* plan 2026-08-18-02: this record's total byte length, ALWAYS the first
-	 * field and always a multiple of 8. Records are variable-length, so a
-	 * reader steps by this instead of by sizeof() — and it is read before
-	 * anything else in the record, which is why it cannot live anywhere but
-	 * the front. Equals sizeof(struct kvm_sf_stack_sample) + 8 * nframes. */
-	__u32 len;
-	__u32 nframes;	/* total frames across every stack in this record */
-	__u64 ts_ns;	/* ktime_get_ns() (CLOCK_MONOTONIC) at sample time */
-	__u64 cr3;	/* address-space id — separates same-base guest binaries */
-	__u64 rip;
-	__u64 rsp;
-	__u64 rbp;
-	__u64 r14;	/* Go 1.17+ amd64 internal ABI: current g (P3 uses it) */
-	__u32 vcpu_id;
-	__u32 pad0;
-	__u64 tsc_wall;	/* raw rdtsc() at sample time — NOT kvm_read_l1_tsc()
-			 * converted, so it stays comparable across samples without
-			 * unwinding any guest-visible tsc_offset/tsc-freeze state */
-	__u64 cyc_guest; /* this vCPU's accumulated guest-execution cycle as of
-			  * this sample: Σ(exit_tsc − entry_tsc) over every guest
-			  * -mode session completed since KVM_SF_PERF_ARM */
-	__u8  in_guest;	/* 1 if IN_GUEST_MODE at the tick that produced this
-			 * sample (latched on the first tick of a possibly-
-			 * coalesced host-stall run — see sf_stack_timer_fn) */
-	__u8  n_stacks;	/* plan 2026-08-18-02: stacks in this record, stack 0 (the
-			 * sample point) included. 0 only for an empty marker. */
-	__u16 ident;	/* plan 2026-07-29-02 T5: slot into the ident table this
-			 * harvest returns (0 = unknown: sampler disarmed for
-			 * idents, or the comm read failed its sanity check).
-			 * The table maps slot -> (cr3, comm), i.e. WHICH GUEST
-			 * PROCESS this sample belongs to — a user frame's real
-			 * identity is (cr3, address range), and cr3 alone is a
-			 * physical address that says nothing about who owns it.
-			 * Slots are allocated monotonically and never reused, so
-			 * an id stays valid across a cache flush (see
-			 * KVM_SF_IDENT_FLUSH). Carved out of the old pad, so the
-			 * record size is unchanged — but the file magic bumps,
-			 * because an older capture's zero here would read back
-			 * as "slot 0" rather than as "no data". */
-	__u32 seq;	/* this vCPU's sampling-attempt sequence number: bumped on
-			 * EVERY attempt since KVM_SF_PERF_ARM, including ones
-			 * dropped for ring-full. cyc_guest's absolute-counter
-			 * telescoping identity always closes across a drop (that
-			 * is the point of it), so it cannot by itself tell "no
-			 * drop happened" from "a drop happened and got silently
-			 * absorbed into this sample's Δ" — a gap in seq between
-			 * two consecutive RECORDED samples is what tells them
-			 * apart, so the analyzer can discard that Δ interval
-			 * instead of attributing it to whichever stack landed */
-	/* plan 2026-08-09-01: trigger x collector. A perf event is (when to
-	 * sample) x (what to read); these three bytes come out of the old
-	 * pad2[2] and say WHICH trigger produced this record and what its
-	 * collector read. */
-	/* 保留 id:调用方打的标记(KVM_SF_PERF_MARK),不是任何触发器产的事件。
-	 * 取最大值而不是往小的排,免得和 KVM_SF_TRIGGERS 分配的 id 撞上。 */
-#define KVM_SF_TRIG_MARK 255
-	/* 标记的 tag(collect[0])一般由调用方定义、装置只原样记下(见 KVM_SF_PERF_MARK)。
-	 * **装置自己也会打的那一条**在这里定号:tag 空间共用一个 __u32,所以装置的从最大值往下
-	 * 分配、调用方的从 1 往上(QEMU 的 SF_MARK_*),撞不上。
-	 *
-	 * GUEST_DR:sf 断点 armed 期间,guest 自己往 DR7 写了带使能位(L/G)的值,或 arm 的那一刻
-	 * guest 的 DR7 已经带着使能位。stock 的 KVM_GUESTDBG_USE_HW_BP 机制会把 guest 的 DR
-	 * 读写落进影子 vcpu->arch.db[],不进硬件 —— 也就是说 armed 期间 guest 自己的硬件断点
-	 * **静默失效**。装置不改这个行为(注入 #GP 会真的改变 guest 行为,比静默吃掉更糟),而是
-	 * 让它可见:每一次这样的写在事件流里留一条标记。
-	 * 它同时是一条**读数**:一批跑完这个 tag 一条都没有,就实证了这批 guest 从没试过用硬件
-	 * 断点 ⇒「armed 剥夺 guest 调试能力」这条代价对该批不成立。 */
+/* 标记的 tag(collect[0])一般由调用方定义、装置只原样记下(见 KVM_SF_PERF_MARK)。
+ * **装置自己也会打的那一条**在这里定号:tag 空间共用一个 __u32,所以装置的从最大值往下
+ * 分配、调用方的从 1 往上(QEMU 的 SF_MARK_*),撞不上。
+ *
+ * GUEST_DR:sf 断点 armed 期间,guest 自己往 DR7 写了带使能位(L/G)的值,或 arm 的那一刻
+ * guest 的 DR7 已经带着使能位。stock 的 KVM_GUESTDBG_USE_HW_BP 机制会把 guest 的 DR
+ * 读写落进影子 vcpu->arch.db[],不进硬件 —— 也就是说 armed 期间 guest 自己的硬件断点
+ * **静默失效**。装置不改这个行为(注入 #GP 会真的改变 guest 行为,比静默吃掉更糟),而是
+ * 让它可见:每一次这样的写在事件流里留一条标记。
+ * 它同时是一条**读数**:一批跑完这个 tag 一条都没有,就实证了这批 guest 从没试过用硬件
+ * 断点 ⇒「armed 剥夺 guest 调试能力」这条代价对该批不成立。 */
 #define KVM_SF_MARK_GUEST_DR 0xffffffffu
-	__u8  trig_id;	/* 0 = the hrtimer trigger (the frequency sampler that
-			 * KVM_SF_PERF_TIMER registers); otherwise the id
-			 * KVM_SF_TRIGGERS gave the breakpoint trigger that
-			 * fired. A tick that got coalesced with a breakpoint hit
-			 * reads as the breakpoint: that is the event with a
-			 * definite site, and the sample is standing on it. */
-	__u8  n_collect; /* entries of collect[] this trigger's descriptor filled */
-	__u8  collect_bad; /* bitmask of collect[] entries whose guest read
-			 * faulted (value left 0). A zero here and a zero value
-			 * are different facts — a goid really can be 0. */
-	/* plan 2026-08-19-03「第四件」:本次取样时 vCPU **停在哪个断点站点**(rip 等于某个
-	 * 已装触发器的 addr 就填它的 id,否则 0)。它和 trig_id 问的是两件事 —— trig_id 是
-	 * 「谁置的 pending」,bp_site 是「停在哪儿」—— 一个 __u8 扛两个语义时,断点命中与
-	 * 定频 tick 合并的那一条只能二选一,泄漏样本(站点上停着、pending 却是 tick 置的)
-	 * 两个语义都丢。分开之后三类样本各自可辨:
-	 *   断点命中   trig_id == bp_site != 0
-	 *   泄漏       trig_id == 0 且 bp_site != 0
-	 *   干净定频   两者皆 0
-	 */
-	__u8  bp_site;
-	/* plan 2026-08-18-02: where each stack starts in frames[], and how long
-	 * its kernel head is. Stack i owns frames[stack_off[i] .. stack_off[i+1]),
-	 * with stack_off[n_stacks] == nframes as the closing bound — so a stack
-	 * that could not be walked at all (its pc/fp chain failed, or the saved
-	 * frame pointer was 0) is an empty range rather than a missing entry, and
-	 * "nothing was parked here" stays distinct from "one stack short".
-	 *
-	 * stack_nkf[i] is that stack's own kernel-head length, the same turning
-	 * point the single n_kframes used to carry for the one stack there was.
-	 * It has to be per stack: each stack is walked separately and crosses
-	 * privilege on its own, so slicing stack i with stack 0's count would
-	 * hand back a kernel/user split that is legal-looking and wrong. 0 = a
-	 * pure user chain; == that stack's length = never crossed.
-	 *
-	 * The analyzer needs the split because "address in the lower canonical
-	 * half" does NOT mean "user frame": early boot runs the kernel at
-	 * physical addresses that collide with a guest binary's text. */
-	__u8  stack_off[KVM_SF_STACK_MAX + 2];
-	__u8  stack_nkf[KVM_SF_STACK_MAX + 1];
-	/* plan 2026-08-18-02: why stack i has the length it has. An empty stack has
-	 * more than one cause and they do not mean the same thing — "the guest had
-	 * nothing parked there" is a fact about the guest, "we could not read it"
-	 * is a hole in the measurement — so the record answers it directly instead
-	 * of making a reader reconstruct it from the trigger descriptor, which is
-	 * not in the file at all. */
-	__u8  stack_why[KVM_SF_STACK_MAX + 1];
-	__u8  pad2[4];
-	/* plan 2026-08-09-01: the rich collector's readings, in descriptor order.
-	 * Fixed-size and ahead of frames[], so its offset is a constant even
-	 * though the record is not. */
-	__u64 collect[KVM_SF_COLLECT_MAX];
-	/* Variable-length tail: nframes entries, sliced by stack_off[]. */
-	__u64 frames[];
-};
+
 
 /* Process-identity resolution mode (kvm_sf_perf_arm.ident_mode, plan
  * 2026-07-29-02 T5). Reading it means walking per-cpu `current` ->
@@ -810,39 +664,6 @@ struct kvm_sf_stack_sample {
 #define KVM_SF_IDENT_OFF	0
 #define KVM_SF_IDENT_CACHED	1
 #define KVM_SF_IDENT_EXACT	2
-
-/* plan 2026-08-09-01 S2c: this opens/closes a sampling SESSION — the ring, the
- * per-sample limits, the identity machinery, and the one time origin. It does
- * NOT start any trigger: the hrtimer trigger's rate moved to KVM_SF_PERF_TIMER
- * and breakpoint triggers to KVM_SF_TRIGGERS, so that adding or removing a
- * trigger mid-run cannot reset the origin (which is what makes "one .sfstk file
- * has exactly one time origin" structural rather than a convention). */
-struct kvm_sf_perf_arm {
-	__u32 on;		/* in: 1 = open the session, 0 = close it */
-	__u32 max_frames;	/* in: frames per sample (0 = MAX_FRAMES) */
-	__u32 ring_cap;		/* in: ring size in samples (0 = 16384) */
-	__u32 ident_mode;	/* in: KVM_SF_IDENT_* */
-	/* Guest-kernel struct offsets, from the build-time vmlinux (tools/sf/
-	 * analysis/gen_kernel_offsets.py -> $(KDIR)/vmlinux.sfkoff). Required
-	 * when ident_mode != OFF; the kernel only sanity-checks the comm it
-	 * reads back (printable + NUL-terminated), because offsets that are
-	 * merely wrong-but-plausible cannot be detected from in here. */
-	__u32 koff_pcpu_hot;	 /* in: `pcpu_hot` offset within the per-cpu area */
-	__u32 koff_current_task; /* in: `current_task` within struct pcpu_hot */
-	__u32 koff_group_leader; /* in: `group_leader` within struct task_struct */
-	__u32 koff_task_comm;	 /* in: `comm` within struct task_struct */
-	__u32 koff_comm_len;	 /* in: sizeof(comm); must be <= KVM_SF_COMM_LEN */
-	/* plan 2026-07-31-03: `stack` (the thread's kernel-stack base) within
-	 * struct task_struct. Used to verify the task read via current_task is
-	 * really the one the walker is standing on — see KVM_SF_IDENT_MISATTRIB
-	 * below. Required when ident_mode != OFF, same as the fields above. */
-	__u32 koff_task_stack;
-	/* `tgid` within struct task_struct: the process id stored per ident
-	 * slot (kvm_sf_ident.tgid). Read off the group leader together with
-	 * comm, so it is covered by the same switch-window anchor check.
-	 * Required when ident_mode != OFF, same as the fields above. */
-	__u32 koff_task_tgid;
-};
 
 /* sf breakpoint triggers + rich collectors (plan 2026-08-09-01).
  *
@@ -959,60 +780,11 @@ struct kvm_sf_triggers {
 	struct kvm_sf_trigger trig[KVM_SF_TRIG_MAX];
 };
 
-#define KVM_SF_COMM_LEN 16
-
 /* Capacity of the kernel-side identity table, and of the userspace harvest
  * buffer sized to always fit it (a boot's worth of processes is ~100 even
  * counting churn). Both sides allocate off this one constant — bump it here,
  * then rebuild the kvm modules AND QEMU together. */
 #define KVM_SF_IDENT_MAX 1024
-
-/* One resolved process identity. Slot number = index in the array returned by
- * KVM_SF_PERF_HARVEST, which is what kvm_sf_stack_sample.ident carries. cr3 is
- * kept for diagnosis: two live slots with the same cr3 and different comms is
- * exactly the pgd recycling described above, made visible instead of guessed at. */
-struct kvm_sf_ident {
-	__u64 cr3;
-	char  comm[KVM_SF_COMM_LEN];	/* the THREAD GROUP LEADER's comm, i.e. the
-					 * process name — a maps dump is keyed by
-					 * /proc/<tgid>/, so a thread's own comm
-					 * (raftstore-1-0) would not match it */
-	__u32 tgid;			/* the process id (task->tgid): cr3 only names
-					 * an address space and pgd pages get recycled;
-					 * tgid pins WHICH process, incl. same-comm
-					 * instances (two tidb-server). In EXACT mode it
-					 * is part of the slot match key, so a recycled
-					 * pgd reused by a same-name process still opens
-					 * a fresh slot instead of merging. */
-	__u32 pad;
-};
-
-/* plan 2026-07-31-03: switch-window identity consistency check. Sentinel value
- * for kvm_sf_stack_sample.ident, guaranteed to never collide with a real slot
- * (slots are < KVM_SF_IDENT_MAX == 1024, this is the top of the u16 range).
- *
- * Context: during __switch_to_asm..__switch_to+0x15c, rsp/rbp/cr3 already
- * belong to the INCOMING task but gs:current_task still names the OUTGOING
- * one (research/archive/sf-arch/stack-sampler.md「切换窗身份修法」candidate A)
- * — a sample taken in that window gets a call chain that is
- * real, tagged with the wrong process. The walker catches this before
- * committing a slot: after reading current_task it also reads task->stack
- * and checks task->stack + THREAD_SIZE − sizeof(struct pt_regs) against the
- * pt_regs address it independently recovered at the user/kernel boundary
- * crossing (register-frame CFA, or the top-of-stack shortcut) — those two
- * MUST agree when current_task names the task the walker is actually
- * standing on. A mismatch means the window was hit; the sample's frames stay
- * intact (nothing about the chain is wrong), only its identity is withheld
- * — this sentinel is stamped instead of a slot, and the sample does NOT open
- * a new (cr3, comm) entry in the ident table. Distinguished on purpose from
- * ident == 0 ("unknown" — armed differently, empty chain, all-kernel chain,
- * or a genuine unreadable comm; see stack-sampler.md's four-way ident==0
- * split) so downstream can bucket it apart rather than fold it into
- * [unresolved]. Crossings with NO pt_regs to check against (the syscall
- * entry/exit window — see the walker's third-crossing comment) are not
- * run through this check at all: they resolve normally and are counted
- * separately via kvm_sf_perf_harvest.ident_no_anchor. */
-#define KVM_SF_IDENT_MISATTRIB	0xffffu
 
 /*
  * plan 2026-08-19-02 T6a/T7: the walk keeps two histograms, and they answer two
@@ -2048,21 +1820,12 @@ struct kvm_enc_region {
 /* sf guest TSC freeze (plan 2026-07-03-03) */
 #define KVM_SF_TSC_FREEZE            _IO(KVMIO, 0xed)
 /* sf guest stack sampler (plan 2026-07-25-01): arm/disarm + harvest the ring. */
-/* sf frame table (plan 2026-07-28-02): the "frame not established yet" interval
- * table, generated offline from the guest vmlinux ORC tables by
- * tools/sf/analysis/gen_frame_table.py. Must match the running guest kernel — a
- * stale table silently attributes wrong callers. */
-struct kvm_sf_wtab {
-	__u64 blob;	/* in: user pointer to the SFWTAB5 image; 0 = drop the table */
-	__u32 len;	/* in: image bytes */
-	__u32 pad;
-};
-#define KVM_SF_WTAB           _IOW(KVMIO, 0xf0, struct kvm_sf_wtab)
+#define KVM_SF_WTAB           _IOW(KVMIO, KVM_SF_NR_WTAB, struct kvm_sf_wtab)
 /* ARM took a NEW ioctl number in S2c: its first word changed meaning (hz -> on)
  * while the struct size — all _IOW encodes — did not, so an old QEMU would have
  * armed a session and then sampled nothing, which is a thin profile that looks
  * real. Both directions now get -ENOTTY instead. 0xee stays retired. */
-#define KVM_SF_PERF_ARM             _IOW(KVMIO, 0xf5, struct kvm_sf_perf_arm)
+#define KVM_SF_PERF_ARM             _IOW(KVMIO, KVM_SF_NR_PERF_ARM, struct kvm_sf_perf_arm)
 #define KVM_SF_PERF_HARVEST         _IOWR(KVMIO, 0xef, struct kvm_sf_perf_harvest)
 /* plan 2026-08-09-01 S2c: the hrtimer trigger's rate, split out of ARM so the
  * frequency sampler is a trigger like any other. Arg __u32 hz; 0 removes it.
@@ -2086,17 +1849,7 @@ struct kvm_sf_wtab {
  * No-op under KVM_SF_IDENT_EXACT, which never consults the cache. */
 #define KVM_SF_IDENT_FLUSH           _IO(KVMIO, 0xf2)
 
-/* sf user-space frame tables (plan 2026-07-29-02 T8.2): one SFUTAB3 union blob
- * (per-comm directory + routes + per-binary interval tables) uploaded once by
- * QEMU before arming. Route key is comm (resolved online via the ident
- * mechanism); cr3 is only the entry point. See
- * research/archive/sf-arch/stack-sampler.md「用户态帧表与多表路由」. */
-struct kvm_sf_user_frame_table {
-	__u64 blob;	/* in: user pointer to the SFUTAB3 image; 0 = drop */
-	__u32 len;	/* in: image bytes (0 with blob=0 to drop) */
-	__u32 pad;
-};
-#define KVM_SF_USER_FRAME_TABLE      _IOW(KVMIO, 0xf3, struct kvm_sf_user_frame_table)
+#define KVM_SF_USER_WTAB      _IOW(KVMIO, KVM_SF_NR_USER_WTAB, struct kvm_sf_user_wtab)
 /* sf breakpoint triggers (plan 2026-08-09-01). VCPU ioctl, declarative: replaces
  * the whole set and reports the DR7 it programmed. See struct kvm_sf_triggers.
  * Being a NEW ioctl number is also the version handshake for the record layout

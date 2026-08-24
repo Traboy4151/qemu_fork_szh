@@ -365,7 +365,7 @@ bool sf_uwtab_load(const char *dir, const char *out, bool selftest)
     g_autofree char *maps_text = NULL;
     GPtrArray *comms;
     GByteArray *blob;
-    struct kvm_sf_user_frame_table uft = { 0 };
+    struct kvm_sf_user_wtab uft = { 0 };
     GError *err = NULL;
     int r;
 
@@ -428,14 +428,14 @@ bool sf_uwtab_load(const char *dir, const char *out, bool selftest)
 
     uft.blob = (uint64_t)(uintptr_t)blob->data;
     uft.len = blob->len;
-    r = kvm_vm_ioctl(kvm_state, KVM_SF_USER_FRAME_TABLE, &uft);
+    r = kvm_vm_ioctl(kvm_state, KVM_SF_USER_WTAB, &uft);
     if (r < 0) {
         if (r == -ENOTTY) {
-            error_report("sf-utab: KVM_SF_USER_FRAME_TABLE not supported by this kvm "
+            error_report("sf-utab: KVM_SF_USER_WTAB not supported by this kvm "
                          "module — rebuild and hot-swap it (vendor/linux/"
                          "sf-kvm-npt-dbit/build-and-load.sh)");
         } else {
-            error_report("sf-utab: KVM_SF_USER_FRAME_TABLE(%u bytes) failed: %s",
+            error_report("sf-utab: KVM_SF_USER_WTAB(%u bytes) failed: %s",
                          blob->len, strerror(-r));
         }
         g_byte_array_unref(blob);

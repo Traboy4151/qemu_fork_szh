@@ -18,6 +18,13 @@
 
 /* 容器三个头的字节数 —— wire 定义在 tools/sf/wire(Rust 单源 → cbindgen 出 sf-stacks.h),
  * 这三条是编译期的第二道保险:生成物与本地编译器对布局的理解对不上就编不过。 */
+/* uapi 那一族的布局同样住 tools/sf/wire(cbindgen 出 linux/kvm_sf.h),这几条同理 ——
+ * ioctl 号把参数结构的 sizeof 编在里面,差一个字节就是静默 ENOTTY。 */
+QEMU_BUILD_BUG_ON(sizeof(struct kvm_sf_stack_sample) != 176);
+QEMU_BUILD_BUG_ON(sizeof(struct kvm_sf_ident) != 32);
+QEMU_BUILD_BUG_ON(sizeof(struct kvm_sf_wtab) != 16);
+QEMU_BUILD_BUG_ON(sizeof(struct kvm_sf_user_wtab) != 16);
+QEMU_BUILD_BUG_ON(sizeof(struct kvm_sf_perf_arm) != 44);
 QEMU_BUILD_BUG_ON(sizeof(SfStackFileHdr) != 32);
 QEMU_BUILD_BUG_ON(sizeof(SfStackFileTrailer) != 40);
 QEMU_BUILD_BUG_ON(sizeof(SfStackFileIdentHdr) != 16);
