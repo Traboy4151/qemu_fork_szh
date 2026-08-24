@@ -10,14 +10,14 @@
 #include "system/kvm.h"            /* kvm_enabled */
 #include "hw/core/cpu.h"           /* current_cpu */
 #include "sf/dump.h"
-#include "sf/control/config.h"   /* dump.maps / dump.maps_fp / perf.out */
+#include "sf/control/config.h"   /* dump.maps / dump.maps_fp */
 #include "sf/shm.h"
 #include "sf/checkpoint.h"         /* sf_checkpoint_restore */
 #include "sf/offer.h"              /* sf_offer_read_desc / sf_offer_read_guest */
 #include "sf/kvm_tsc.h"            /* sf_kvm_get_rip: the same-site invariant */
 #include "sf/control/channel.h"    /* sf_control_active */
 #include "sf/control/gate.h"       /* sf_gate_resume_boundary / sf_restore_fail */
-#include "sf/perf/stacks.h"        /* sf_stacks_dump_window: the sampler's side */
+#include "sf/perf/stacks.h"        /* sf_stacks_dump_window / sf_stacks_out */
 
 /* dump.maps is now a bare boolean (plan 07-29-02 T5「定案的形状」 —— "sf map dump 这个
  * 环境变量有歧义…我觉得应该单独一个 allow guest dump 的环境变量"); the artifact no longer
@@ -279,34 +279,36 @@ static void sf_dump_exit_check(Notifier *n, void *unused)
 
 static Notifier sf_dump_exit_notifier = { .notify = sf_dump_exit_check };
 
-void sf_dump_init(void)
+/* Enable the detour: @fp is the cache fingerprint, opaque here (the caller
+ * computes it from rootfs cpio hash + topology + binary set). One landing site
+ * for the conf keys (sf_dump_init) and the `sf_dump maps <fp>` command — same
+ * cache rules, same fail-loud, whichever asked. */
+static bool sf_dump_enable(const char *fp)
 {
-    const char *out = sf_config()->perf_out;
-    const char *fp = sf_config()->maps_fp;
+    const char *out = sf_stacks_out();
     g_autofree char *have_fp = NULL;
     GError *gerr = NULL;
     bool maps_exists, fp_exists;
 
-    if (!sf_config()->maps_dump) {
-        return;   /* disabled */
+    if (g_maps_path) {
+        error_report("sf-dump: the maps detour is already enabled (-> %s)", g_maps_path);
+        return false;
     }
     /* The artifact no longer takes its own path (plan 07-29-02 T5): it lands beside
-     * the perf sampler's output, so perf.out has to be there to land it beside. */
+     * the perf sampler's output, so there has to be a session to land it beside. */
     if (!out[0]) {
-        error_report("sf-dump: dump.maps is set but perf.out is missing — the "
-                     "maps artifact lands at \"<perf.out>.maps\" (sf/perf/stacks.h), "
-                     "which has nowhere to go without it");
-        exit(1);
+        error_report("sf-dump: the maps detour needs an armed perf session — the "
+                     "artifact lands at \"<out>.maps\" (sf/perf/stacks.h), which has "
+                     "nowhere to go without one (perf.out, or `sf_perf arm out=`)");
+        return false;
     }
     /* Maps are byte-for-byte stable across boots ⇒ cached and reused; a fingerprint
-     * is what makes reuse safe instead of a guess. This file treats it as an opaque
-     * string — computing it (rootfs cpio hash + topology + binary set) is the
-     * caller's job. */
+     * is what makes reuse safe instead of a guess. */
     if (!fp[0]) {
-        error_report("sf-dump: dump.maps is set but dump.maps_fp is missing — a dump "
-                     "cache can neither be trusted nor safely refreshed without a "
-                     "fingerprint (plan 07-29-02 T5「定案的形状」)");
-        exit(1);
+        error_report("sf-dump: the maps detour needs a fingerprint — a dump "
+                     "cache can neither be trusted nor safely refreshed without one "
+                     "(plan 07-29-02 T5「定案的形状」)");
+        return false;
     }
     g_maps_path = g_strdup_printf("%s.maps", out);
     g_fp_path = g_strdup_printf("%s.maps.fp", out);
@@ -323,13 +325,13 @@ void sf_dump_init(void)
                      "take a fresh dump, don't guess",
                      maps_exists ? g_maps_path : g_fp_path,
                      maps_exists ? g_fp_path : g_maps_path);
-        exit(1);
+        return false;
     }
     if (maps_exists) {
         if (!g_file_get_contents(g_fp_path, &have_fp, NULL, &gerr)) {
             error_report("sf-dump: read %s: %s", g_fp_path, gerr->message);
             g_error_free(gerr);
-            exit(1);
+            return false;
         }
         g_strstrip(have_fp);
         if (strcmp(have_fp, fp)) {
@@ -338,7 +340,7 @@ void sf_dump_init(void)
                          "changed since it was taken; remove it and let this run "
                          "re-dump, don't silently reuse or resample",
                          g_maps_path, have_fp, fp);
-            exit(1);
+            return false;
         }
         g_cache_hit = true;
         fprintf(stderr, "sf-dump: maps cache hit -> %s (fingerprint matches, dump "
@@ -348,4 +350,34 @@ void sf_dump_init(void)
                 g_maps_path);
     }
     qemu_add_exit_notifier(&sf_dump_exit_notifier);
+    return true;
+}
+
+void sf_dump_init(void)
+{
+    if (!sf_config()->maps_dump) {
+        return;   /* disabled */
+    }
+    if (!sf_dump_enable(sf_config()->maps_fp)) {
+        exit(1);
+    }
+}
+
+/* `sf_dump maps <fp>` — the run-time form of dump.maps + dump.maps_fp. */
+bool sf_dump_cmd(const char *args)
+{
+    g_autofree char *line = g_strdup(args ?: "");
+    g_auto(GStrv) tok = g_strsplit_set(line, " \t", 0);
+    g_autoptr(GPtrArray) w = g_ptr_array_new();
+
+    for (char **p = tok; *p; p++) {
+        if (**p) {
+            g_ptr_array_add(w, *p);
+        }
+    }
+    if (w->len != 2 || strcmp(g_ptr_array_index(w, 0), "maps")) {
+        error_report("sf_dump: maps <fingerprint>");
+        return false;
+    }
+    return sf_dump_enable(g_ptr_array_index(w, 1));
 }

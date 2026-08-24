@@ -37,6 +37,7 @@
 #include "sf/checkpoint.h"
 #include "sf/control/gate.h"
 #include "sf/control/config.h"   /* sf_config: startup config + boot cold-start */
+#include "sf/control/init_script.h"
 #include "sf/snap/cold.h"        /* sf_cold_start (boot cold-start) */
 #include "sf/kvm_tsc.h"        /* sf_kvm_put_rax (outl reply in %rax, Nyx-style) */
 #include "sf/snap/node.h"      /* sf_active */
@@ -303,6 +304,14 @@ static void sf_cp_machine_done(Notifier *n, void *unused)
      * dump-window has to be able to reach an already-armed sampler. */
     sf_dump_init();
     sf_exec_init();
+
+    /* init.script: the run's remaining settings, as monitor command lines (plan
+     * 2026-08-24-01 T3). Last, and after the conf-driven setup above, because a
+     * line may add to what that established — and because this is the moment the
+     * whole file exists for: the vCPU has never entered KVM_RUN, so a per-vCPU
+     * ioctl (breakpoint triggers) lands right here instead of waiting for a
+     * checkpoint boundary. */
+    sf_init_script_run();
 
     /* sf-shm region: on the setup/builder run (no boot cold-start) establish the
      * predefined no_restore region host-side (register + memfd remap + stamp

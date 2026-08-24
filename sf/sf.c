@@ -27,6 +27,7 @@
 #include "sf/snap/persist.h"
 #include "sf/control/config.h"
 #include "sf/perf/stacks.h"
+#include "sf/dump.h"
 #include "sf/selftest/selftest.h"
 
 /* ---- device-replay debug skip-knob parsing (HMP debug= / snap.replay_skip) ---- */
@@ -175,6 +176,21 @@ void hmp_sf_config(Monitor *mon, const QDict *qdict)
 void hmp_sf_trig(Monitor *mon, const QDict *qdict)
 {
     sf_stacks_trig_cmd(mon, qdict_get_try_str(qdict, "args"));
+}
+
+/* The perf session's settings as commands (plan 2026-08-24-01 T3): the same
+ * verbs an init script uses, so "configure at boot" and "configure at run time"
+ * are one code path at two moments. The verbs and their state live with the
+ * sampler (sf/perf/stacks.c) and the detour (sf/dump.c); these are only the HMP
+ * seats. */
+void hmp_sf_perf(Monitor *mon, const QDict *qdict)
+{
+    sf_stacks_perf_cmd(qdict_get_try_str(qdict, "args"));
+}
+
+void hmp_sf_dump(Monitor *mon, const QDict *qdict)
+{
+    sf_dump_cmd(qdict_get_try_str(qdict, "args"));
 }
 
 /* The exit point of both EXIT paths (guest sf_cp EXIT / HMP sf_exit). See sf.h

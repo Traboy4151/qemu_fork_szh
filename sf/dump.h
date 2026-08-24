@@ -41,6 +41,11 @@
  * sf_stacks_init (a dump-window has to be able to reach the sampler) — sf/checkpoint.c. */
 void sf_dump_init(void);
 
+/* `sf_dump maps <fingerprint>` — the same enable as a command, for an init script
+ * line (sf/control/init_script.h) or a human at the monitor. False = rejected
+ * (the reason is already reported); the caller decides whether that is fatal. */
+bool sf_dump_cmd(const char *args);
+
 /* Is dumping configured (dump.maps)? A guest hint on a run with dumping off is a
  * no-op, and a host `D` on such a run is an error, not a silent success. */
 bool sf_dump_enabled(void);

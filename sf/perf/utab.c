@@ -359,10 +359,8 @@ bool sf_uwtab_loaded(void)
     return g_uwtab_loaded;
 }
 
-void sf_uwtab_init(void)
+bool sf_uwtab_load(const char *dir, const char *out, bool selftest)
 {
-    const char *dir = sf_config()->user_wtabs;
-    const char *out = sf_config()->perf_out;
     g_autofree char *maps_path = NULL;
     g_autofree char *maps_text = NULL;
     GPtrArray *comms;
@@ -372,43 +370,43 @@ void sf_uwtab_init(void)
     int r;
 
     /* perf.utab_selftest promises "build the blob, hexdump it, exit(0)". Each
-     * `return` below is a run that would instead go on WITHOUT the blob, i.e.
+     * early return below is a run that would instead go on WITHOUT the blob, i.e.
      * report success from a selftest that never ran, so under the selftest they
-     * are fatal and name the missing precondition. (perf.out is the fourth one;
-     * it is checked in sf_stacks_init, which returns before calling us.) */
-    bool selftest = sf_config()->utab_selftest;
-
+     * are failures that name the missing precondition. (The output prefix is the
+     * fourth one; the caller checks it — sf_stacks_init returns before calling
+     * us, and `sf_perf utab_selftest` refuses without an armed session.) */
     if (!dir[0]) {
         if (selftest) {
-            error_report("sf-utab: perf.utab_selftest needs perf.user_wtabs — "
-                         "there is no table directory to build a blob from");
-            exit(1);
+            error_report("sf-utab: the utab selftest needs a table directory "
+                         "(perf.user_wtabs) — there is nothing to build a blob from");
+            return false;
         }
-        return;   /* legal: no per-binary tables this run, same as perf.kernel_wtab unset */
+        return true;   /* legal: no per-binary tables this run, same as an unset kernel table */
     }
     maps_path = g_strdup_printf("%s.maps", out);
     if (!g_file_test(maps_path, G_FILE_TEST_EXISTS)) {
         if (selftest) {
-            error_report("sf-utab: perf.utab_selftest needs the maps artifact, "
+            error_report("sf-utab: the utab selftest needs the maps artifact, "
                          "and %s does not exist", maps_path);
-            exit(1);
+            return false;
         }
         if (!sf_config()->dangerously_skip_wtab) {
             /* 人类拍板 2026-08-18:装了表却没有 maps = 用户帧照样退回纯 FP,和压根没装表
              * 一样坏,而且更隐蔽(配置上看着装了)。所以这里也 fail-stop,同一个开关放行。 */
-            error_report("sf-utab: perf.user_wtabs 给了,但 %s 不存在 —— 用户表要按 maps "
+            error_report("sf-utab: 给了用户帧表目录,但 %s 不存在 —— 用户表要按 maps "
                          "路由到每个二进制,没有它用户帧就退回纯 FP(断点打在函数入口的栈会"
                          "静默少一帧)。打开 dump.maps=1 并给 dump.maps_fp,或显式给 "
                          "perf.dangerously_skip_wtab=1", maps_path);
-            exit(1);
+            return false;
         }
         fprintf(stderr, "sf-utab: no maps at %s, user frames FP only this run\n",
                 maps_path);
-        return;
+        return true;
     }
     if (!g_file_get_contents(maps_path, &maps_text, NULL, &err)) {
         error_report("sf-utab: read %s: %s", maps_path, err->message);
-        exit(1);
+        g_error_free(err);
+        return false;
     }
 
     comms = parse_maps(maps_text, maps_path);
@@ -416,12 +414,12 @@ void sf_uwtab_init(void)
     g_ptr_array_free(comms, TRUE);
     if (!blob) {
         if (selftest) {
-            error_report("sf-utab: perf.utab_selftest built no blob — not one "
+            error_report("sf-utab: the utab selftest built no blob — not one "
                          "mapped binary in %s.maps resolved to a table under %s",
                          out, dir);
-            exit(1);
+            return false;
         }
-        return;
+        return true;
     }
 
     if (selftest) {
@@ -441,8 +439,10 @@ void sf_uwtab_init(void)
             error_report("sf-utab: KVM_SF_USER_FRAME_TABLE(%u bytes) failed: %s",
                          blob->len, strerror(-r));
         }
-        exit(1);
+        g_byte_array_unref(blob);
+        return false;
     }
     g_uwtab_loaded = true;
     g_byte_array_unref(blob);
+    return true;
 }

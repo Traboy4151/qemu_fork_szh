@@ -395,6 +395,22 @@ ERST
     },
 
     {
+        .name       = "sf_perf",
+        .args_type  = "args:S?",
+        .params     = "arm out=<prefix> [frames=N] [ring=N] [flush_ms=N] [ident=exact|cached] [koff=<path>] | wtab kernel <path> | wtab user <dir> | utab_selftest <dir>",
+        .help       = "sf (tracer): arm the perf session and upload its frame tables — the same settings an init.script line uses, at run time",
+        .cmd        = hmp_sf_perf,
+    },
+
+    {
+        .name       = "sf_dump",
+        .args_type  = "args:S?",
+        .params     = "maps <fingerprint>",
+        .help       = "sf (tracer): enable the guest /proc/<pid>/maps detour, keyed on <fingerprint> (the artifact lands at <perf out prefix>.maps)",
+        .cmd        = hmp_sf_dump,
+    },
+
+    {
         .name       = "sf_exit",
         .args_type  = "code:s?",
         .params     = "[code]",

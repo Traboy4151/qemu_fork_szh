@@ -64,6 +64,7 @@ typedef struct {
  *   shm.*    the sf-shm region
  *   dump.*   the guest /proc/<pid>/maps detour
  *   offer.*  the OFFER sink, i.e. bulk output from guest to host
+ *   init.*   the batch of monitor commands run just before the guest starts
  */
 static SfCfgItem sf_cfg_table[] = {
     /* ---- ctl.*: control-plane behaviour at a guest boundary. The whole group
@@ -291,6 +292,11 @@ static SfCfgItem sf_cfg_table[] = {
     { .key = "offer.max_bytes", .type = SF_T_U32, .def = "67108864", .runtime = true,
       .dst = &sf_cfg.offer_max_bytes,
       .help = "trust boundary: the guest declares the OFFER length, so a length outside (0, this] stops the run instead of being clamped. Raising it is the wrong answer to a big payload — segment the payload instead" },
+
+    /* ---- init.*: the batch of settings executed just before the guest runs. ---- */
+    { .key = "init.script", .type = SF_T_STR, .def = "", .runtime = false,
+      .dst = sf_cfg.init_script, .cap = sizeof(sf_cfg.init_script),
+      .help = "path to a file of monitor command lines (`#` comments, blank lines skipped) run at machine_done — devices built, no vCPU has run yet. It is how a run configures anything a command can do at run time (uploading frame tables, arming the sampler, registering triggers, enabling the maps detour) without that thing also needing a boot-only config key. Any line failing ends the run, and every line executed is printed with the config table" },
 };
 
 /* QEMU takes no configuration from the environment except SF_CONF_OVERRIDE, and

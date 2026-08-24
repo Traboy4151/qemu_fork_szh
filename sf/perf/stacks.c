@@ -9,6 +9,7 @@
 #include "monitor/monitor.h"  /* monitor_printf: the sf_trig verb */
 #include "system/kvm.h"
 #include "system/system.h"   /* qemu_add_exit_notifier: final drain */
+#include "system/runstate.h" /* runstate_is_running: is any vCPU inside KVM_RUN */
 #include "hw/core/cpu.h"     /* first_cpu / current_cpu: KVM_SF_TRIGGERS is per-vCPU */
 #include "sf/kvm_tsc.h"      /* sf_kvm_triggers: the per-vCPU ioctl lives in target/i386 */
 #include "sf/perf/stacks.h"
@@ -49,6 +50,10 @@ static uint64_t   g_ident_miss;
 static uint64_t   g_ident_misattrib;
 static uint64_t   g_ident_no_anchor;
 static uint32_t   g_ident_mode;   /* KVM_SF_IDENT_* as armed */
+/* The session's output path PREFIX as armed — from perf.out, or from `sf_perf arm
+ * out=`. Anything landing an artifact beside the session (sf/dump.c's maps) reads
+ * THIS, not the conf key: the two agree only when the session came from conf. */
+static char       g_out[1024];
 /* 内核帧表装进 KVM 没有。这是 sf_wtab_required_or_die() 的判据之一 —— 判**装载状态**,
  * 不判 conf 键给没给:表有两条来路(conf 与控制通道),而 QEMU 是它们唯一的汇合点,所以
  * 每个上传成功处置一下位,闸就与来路无关。用户表那半边的位住 sf/perf/utab.c
@@ -176,6 +181,7 @@ static uint32_t sf_trig_registered_mask(void)
 void sf_stacks_triggers_apply(void)
 {
     struct kvm_sf_triggers t;
+    CPUState *cpu;
     uint32_t hz = 0;
     bool take_bql;
     int r;
@@ -237,21 +243,29 @@ void sf_stacks_triggers_apply(void)
         !memcmp(t.trig, g_pushed_bp, t.n * sizeof(t.trig[0]))) {
         return;                     /* breakpoint channel unchanged */
     }
-    /* Breakpoints need this vCPU parked (below). At machine_init_done there is
-     * no vCPU at all, so a boot-time breakpoint from perf.trig stays pending
-     * until the first CHECKPOINT — said out loud, not silently. */
-    if (!current_cpu) {
-        g_trig_dirty = true;
-        fprintf(stderr, "sf-stacks: %u breakpoint trigger(s) pending — no vCPU "
-                "exists yet, they arm at the first checkpoint\n", t.n);
-        return;
+    /* Per-vCPU ioctl whose one precondition is that the vCPU is NOT RUNNING: from
+     * a thread other than its own it blocks on vcpu->mutex until the vCPU leaves
+     * KVM_RUN, which for a running guest is never. Three callers, all standing on
+     * that predicate: the CHECKPOINT boundary (current_cpu is the parked vCPU,
+     * sf_cp_write refuses to run anywhere else), the parked vCPU's own gate
+     * command loop, and the machine_done boot boundary — there the vCPU fd exists
+     * and has never entered KVM_RUN, so the mutex is free and the ioctl lands from
+     * the main thread (plan 2026-08-24-01 T3: a boot-time breakpoint arms right
+     * there, it does not wait for a checkpoint that a boot-only run never reaches).
+     * The runstate guard is what keeps a future fourth caller from hanging QEMU
+     * instead of arming. */
+    cpu = current_cpu;
+    if (!cpu) {
+        if (runstate_is_running()) {
+            g_trig_dirty = true;
+            fprintf(stderr, "sf-stacks: %u breakpoint trigger(s) pending — the "
+                    "guest is running and this is not a vCPU thread; they arm at "
+                    "the next checkpoint\n", t.n);
+            return;
+        }
+        cpu = first_cpu;
     }
-    /* Per-vCPU ioctl, and it must run on that vCPU's own thread with the vCPU out
-     * of KVM_RUN — from any other thread it would block on vcpu->mutex until the
-     * vCPU exits, which for a running guest is never. Both callers are exactly
-     * that: the CHECKPOINT boundary (current_cpu is the parked vCPU, sf_cp_write
-     * refuses to run anywhere else) and the parked vCPU's own gate command loop. */
-    r = sf_kvm_triggers(current_cpu, &t);
+    r = sf_kvm_triggers(cpu, &t);
     if (r < 0) {
         /* A trigger that silently did not arm looks exactly like a trigger whose
          * site never executes, and the run it spoils is minutes long. */
@@ -605,7 +619,7 @@ bool sf_stacks_trig_cmd(Monitor *mon, const char *args)
             g_trig_mask |= 1u << slot;
             g_trig_dirty = true;
             sf_trig_msg(mon, "sf_trig: added slot=%u id=%u timer:%u (enabled) — takes "
-                        "effect at the next checkpoint\n", slot, SF_TRIG_TIMER_ID, s->hz);
+                        "effect at the next push (init script: at its end)\n", slot, SF_TRIG_TIMER_ID, s->hz);
             return true;
         }
         if (sf_trig_enabled_bp(g_trig_mask) >= KVM_SF_TRIG_MAX) {
@@ -670,8 +684,9 @@ bool sf_stacks_trig_cmd(Monitor *mon, const char *args)
         g_trig_mask |= 1u << slot;
         g_trig_dirty = true;
         sf_trig_msg(mon, "sf_trig: added slot=%u id=%u addr=0x%" PRIx64
-                       " collect=%u stacks=%u (enabled) — takes effect at the "
-                       "next checkpoint\n",
+                       " collect=%u stacks=%u (enabled) — armed at the next push "
+                       "(an init script pushes at its end, a run at its next "
+                       "checkpoint)\n",
                        slot, s->bp.id, (uint64_t)s->bp.addr, s->bp.n_collect,
                        s->bp.n_stack);
         return true;
@@ -717,11 +732,11 @@ bool sf_stacks_trig_cmd(Monitor *mon, const char *args)
             g_trig_dirty = true;
             if (all) {
                 sf_trig_msg(mon, "sf_trig: all removed — takes effect at the next "
-                            "checkpoint\n");
+                            "push (init script: at its end)\n");
             } else {
                 sf_trig_msg(mon, "sf_trig: removed id=%" PRIu64 " (slot %u is free "
                             "for the next add) — takes effect at the next "
-                            "checkpoint\n", id, slot);
+                            "push (init script: at its end)\n", id, slot);
             }
             return true;
         }
@@ -744,7 +759,7 @@ bool sf_stacks_trig_cmd(Monitor *mon, const char *args)
          * boundary (the host pipe's SF_CTL_TRIG_MASK is the form that lands on the
          * spot, because it is already standing on one). */
         sf_trig_msg(mon, "sf_trig: mask=0x%08x recorded — takes effect at the next "
-                    "checkpoint\n", g_trig_mask);
+                    "push (init script: at its end)\n", g_trig_mask);
         return true;
     }
     sf_trig_msg(mon, "sf_trig: [list] | add timer:<hz> "
@@ -1085,158 +1100,173 @@ static void sf_stacks_exit(Notifier *n, void *unused)
 
 static Notifier sf_stacks_exit_notifier = { .notify = sf_stacks_exit };
 
-void sf_stacks_init(void)
+/* ---- the session's landing code: one implementation, two entry points --------
+ * The conf keys (sf_stacks_init, at machine_done) and the `sf_perf` command
+ * (an init script line, or a human at the monitor) go through the SAME upload,
+ * the same validation and the same arm below — a second copy would be a second
+ * set of preconditions to keep in step, and the two paths differ only in WHEN
+ * they run. Failures report through error_report, which reaches the monitor when
+ * a human typed the command and stderr otherwise; the caller decides whether a
+ * failure is fatal (both of today's callers say yes). */
+
+/* KVM_SF_WTAB: this guest kernel's frame table, so the walk can put back the
+ * frames a frame-pointer chain skips. Unusable = failure, never a silent
+ * downgrade: profiling with no table is the "looks armed, isn't" failure mode
+ * this rig keeps hitting. */
+static bool sf_wtab_kernel_load(const char *path)
 {
-    const char *out = sf_config()->perf_out;
-    const char *trig_s = sf_config()->perf_trig;
-    const char *ftab_path;
-    const char *koff_path;
+    struct kvm_sf_wtab ft = { 0 };
+    g_autofree char *blob = NULL;
+    GError *err = NULL;
+    gsize blob_len = 0;
+    int r;
+
+    if (!g_file_get_contents(path, &blob, &blob_len, &err)) {
+        error_report("sf-stacks: kernel frame table %s: %s", path, err->message);
+        g_error_free(err);
+        return false;
+    }
+    ft.blob = (uint64_t)(uintptr_t)blob;
+    ft.len = (uint32_t)blob_len;
+    r = kvm_vm_ioctl(kvm_state, KVM_SF_WTAB, &ft);
+    if (r < 0) {
+        error_report("sf-stacks: KVM_SF_WTAB(%s, %zu bytes) failed: %s "
+                     "(regenerate it from THIS guest's vmlinux with "
+                     "tools/sf/trace sf-wtab)",
+                     path, (size_t)blob_len, strerror(-r));
+        return false;
+    }
+    g_wtab_kernel_loaded = true;
+    fprintf(stderr, "sf-stacks: frame table %s (%zu bytes)\n",
+            path, (size_t)blob_len);
+    return true;
+}
+
+/* plan 2026-07-29-02 T5: process identity. It needs this guest kernel's struct
+ * offsets ($(KDIR)/vmlinux.sfkoff, build.mk `koff`), and it is a parameter of the
+ * arm rather than an upload of its own — the offsets travel to KVM inside
+ * KVM_SF_PERF_ARM, so changing them means re-arming, and re-arming puts a second
+ * time origin in one file. No offsets = identity off: the profile is still valid,
+ * user frames just carry no process. */
+static bool sf_koff_parse(const char *path, SfIdentMode mode,
+                          struct kvm_sf_perf_arm *arm)
+{
+    g_autofree char *blob = NULL;
+    GError *err = NULL;
+    char *line;
+
+    arm->ident_mode = mode == SF_IDENT_CACHED ? KVM_SF_IDENT_CACHED
+                                              : KVM_SF_IDENT_EXACT;
+    if (!g_file_get_contents(path, &blob, NULL, &err)) {
+        error_report("sf-stacks: kernel offsets %s: %s", path, err->message);
+        g_error_free(err);
+        return false;
+    }
+    /* The generator stamps its format as the first line. Checking it is the
+     * only defense against key-name drift the offset checks below can't
+     * see: `current_task` missing reads the same as a legitimate offset 0. */
+    if (!g_str_has_prefix(blob, "# sf-koffsets 1\n")) {
+        error_report("sf-stacks: %s does not start with \"# sf-koffsets 1\" — "
+                     "regenerate it (tools/sf/trace sf-koff, "
+                     "build.mk `koff`)", path);
+        return false;
+    }
+    for (line = strtok(blob, "\n"); line; line = strtok(NULL, "\n")) {
+        unsigned long v;
+        char key[64];
+
+        if (sscanf(line, "%63s %lu", key, &v) != 2 || key[0] == '#') {
+            continue;
+        }
+        if (!strcmp(key, "pcpu_hot_percpu")) {
+            arm->koff_pcpu_hot = (uint32_t)v;
+        } else if (!strcmp(key, "current_task")) {
+            arm->koff_current_task = (uint32_t)v;
+        } else if (!strcmp(key, "task_group_leader")) {
+            arm->koff_group_leader = (uint32_t)v;
+        } else if (!strcmp(key, "task_comm")) {
+            arm->koff_task_comm = (uint32_t)v;
+        } else if (!strcmp(key, "task_comm_len")) {
+            arm->koff_comm_len = (uint32_t)v;
+        } else if (!strcmp(key, "task_stack")) {
+            arm->koff_task_stack = (uint32_t)v;
+        } else if (!strcmp(key, "task_tgid")) {
+            arm->koff_task_tgid = (uint32_t)v;
+        }
+    }
+    /* pcpu_hot at 0 would be as wrong as a missing key (it is a real per-cpu
+     * offset), current_task at 0 is legitimately its first member.
+     * task_stack (plan 2026-07-31-03) has no such exception: struct
+     * thread_info must be task_struct's first member (asm reads it that
+     * way), so `stack` right after it is never legitimately at offset 0.
+     * task_tgid shares that argument: no real field after thread_info sits
+     * at offset 0. */
+    if (!arm->koff_pcpu_hot || !arm->koff_group_leader || !arm->koff_task_comm ||
+        !arm->koff_comm_len || !arm->koff_task_stack || !arm->koff_task_tgid) {
+        error_report("sf-stacks: %s is missing offsets (regenerate with "
+                     "tools/sf/trace sf-koff)", path);
+        return false;
+    }
+    g_ident_mode = arm->ident_mode;
+    fprintf(stderr, "sf-stacks: process identity %s (offsets from %s)\n",
+            mode == SF_IDENT_CACHED ? "cached" : "exact", path);
+    return true;
+}
+
+/* KVM_SF_PERF_ARM plus everything that only exists once armed: the output file,
+ * the ring, the time origin, the file header, the drain timer. The frame tables
+ * are NOT part of it — they are uploads of their own and belong before this call,
+ * so the very first sample can already use them. */
+typedef struct {
+    const char *out;        /* output path PREFIX; the session is this file */
+    const char *koff;       /* "" = identity off */
+    SfIdentMode ident;
+    uint32_t    frames;     /* 0 = the kernel's cap */
+    uint32_t    ring;       /* 0 = 16384 */
+    int64_t     flush_ms;
+} SfPerfArmReq;
+
+static bool sf_perf_arm(const SfPerfArmReq *req)
+{
     struct kvm_sf_perf_arm arm = { 0 };
     struct kvm_sf_perf_harvest h0;
     SfStackFileHdr hdr = { 0 };   /* pad must go out as 0 */
     g_autofree char *path = NULL;
     int r;
 
-    /* The output file IS the session: no path, nothing to open, no ring. Triggers
-     * are a separate question (perf.trig, or `sf_trig add` later on).
-     * This return is also the only thing between perf.utab_selftest and the blob
-     * it promises to build and exit(0) on — the maps artifact it reads is
-     * <perf.out>.maps — so say so instead of running the whole batch unprofiled
-     * with a selftest that never fired (its other preconditions: sf/perf/utab.c). */
-    if (!out[0]) {
-        if (sf_config()->utab_selftest) {
-            error_report("sf-stacks: perf.utab_selftest needs perf.out — the maps "
-                         "artifact it builds the blob from lives at \"<perf.out>.maps\"");
-            exit(1);
-        }
-        return;
+    if (g_fd >= 0) {
+        error_report("sf-stacks: a session is already armed (%s) — arming again "
+                     "would reset the time origin (seq / cyc_guest / arm_tsc_wall) "
+                     "and put two origins in one file", g_out);
+        return false;
     }
-
+    if (!req->out[0]) {
+        error_report("sf-stacks: arm needs an output prefix (out=<path>) — the "
+                     "file IS the session");
+        return false;
+    }
+    if (strlen(req->out) >= sizeof(g_out)) {
+        error_report("sf-stacks: output prefix too long (>= %zu)", sizeof(g_out));
+        return false;
+    }
     arm.on = 1;
-    arm.max_frames = sf_config()->perf_frames;
-    /* plan 2026-07-29-02 T5: process identity. Needs this guest kernel's struct
-     * offsets ($(KDIR)/vmlinux.sfkoff, build.mk `koff`), so an unset
-     * perf.kernel_offsets means identity off — same shape as perf.kernel_wtab: the
-     * profile is still valid, user frames just carry no process. A path that IS
-     * set but unusable is a hard error. perf.ident picks the mode
-     * (exact|cached, default exact); costs are in plan 07-29-02 T5. */
-    koff_path = sf_config()->kernel_offsets;
-    if (koff_path[0]) {
-        const char *mode = sf_config()->perf_ident == SF_IDENT_CACHED
-                           ? "cached" : "exact";
-        g_autofree char *blob = NULL;
-        GError *err = NULL;
-        char *line;
-
-        arm.ident_mode = sf_config()->perf_ident == SF_IDENT_CACHED
-                         ? KVM_SF_IDENT_CACHED : KVM_SF_IDENT_EXACT;
-        if (!g_file_get_contents(koff_path, &blob, NULL, &err)) {
-            error_report("sf-stacks: perf.kernel_offsets=%s: %s", koff_path, err->message);
-            exit(1);
-        }
-        /* The generator stamps its format as the first line. Checking it is the
-         * only defense against key-name drift the offset checks below can't
-         * see: `current_task` missing reads the same as a legitimate offset 0. */
-        if (!g_str_has_prefix(blob, "# sf-koffsets 1\n")) {
-            error_report("sf-stacks: %s does not start with \"# sf-koffsets 1\" — "
-                         "regenerate it (tools/sf/trace sf-koff, "
-                         "build.mk `koff`)", koff_path);
-            exit(1);
-        }
-        for (line = strtok(blob, "\n"); line; line = strtok(NULL, "\n")) {
-            unsigned long v;
-            char key[64];
-
-            if (sscanf(line, "%63s %lu", key, &v) != 2 || key[0] == '#') {
-                continue;
-            }
-            if (!strcmp(key, "pcpu_hot_percpu")) {
-                arm.koff_pcpu_hot = (uint32_t)v;
-            } else if (!strcmp(key, "current_task")) {
-                arm.koff_current_task = (uint32_t)v;
-            } else if (!strcmp(key, "task_group_leader")) {
-                arm.koff_group_leader = (uint32_t)v;
-            } else if (!strcmp(key, "task_comm")) {
-                arm.koff_task_comm = (uint32_t)v;
-            } else if (!strcmp(key, "task_comm_len")) {
-                arm.koff_comm_len = (uint32_t)v;
-            } else if (!strcmp(key, "task_stack")) {
-                arm.koff_task_stack = (uint32_t)v;
-            } else if (!strcmp(key, "task_tgid")) {
-                arm.koff_task_tgid = (uint32_t)v;
-            }
-        }
-        /* pcpu_hot at 0 would be as wrong as a missing key (it is a real per-cpu
-         * offset), current_task at 0 is legitimately its first member.
-         * task_stack (plan 2026-07-31-03) has no such exception: struct
-         * thread_info must be task_struct's first member (asm reads it that
-         * way), so `stack` right after it is never legitimately at offset 0. */
-        /* task_tgid shares task_stack's no-zero-exception argument: struct
-         * thread_info is task_struct's first member, so no real field after
-         * it sits at offset 0. */
-        if (!arm.koff_pcpu_hot || !arm.koff_group_leader || !arm.koff_task_comm ||
-            !arm.koff_comm_len || !arm.koff_task_stack || !arm.koff_task_tgid) {
-            error_report("sf-stacks: %s is missing offsets (regenerate with "
-                         "tools/sf/trace sf-koff)", koff_path);
-            exit(1);
-        }
-        g_ident_mode = arm.ident_mode;
-        fprintf(stderr, "sf-stacks: process identity %s (offsets from %s)\n",
-                mode, koff_path);
+    arm.max_frames = req->frames;
+    arm.ring_cap = req->ring;
+    if (req->koff[0] && !sf_koff_parse(req->koff, req->ident, &arm)) {
+        return false;
     }
-    arm.ring_cap = sf_config()->perf_ring;
-    g_period_ms = sf_config()->perf_flush_ms;
+    g_period_ms = req->flush_ms;
 
-    path = g_strdup_printf("%s.%d.sfstk", out, getpid());
+    path = g_strdup_printf("%s.%d.sfstk", req->out, getpid());
     g_fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
     if (g_fd < 0) {
         error_report("sf-stacks: open %s: %s", path, strerror(errno));
-        exit(1);
+        return false;
     }
+    g_strlcpy(g_out, req->out, sizeof(g_out));
 
-    /* plan 2026-07-28-02: upload the frame table before arming, so the very first
-     * sample already has it — an upload only needs every vCPU out of KVM_RUN, and
-     * at machine_init_done none has ever entered. Without a table the walk still
-     * runs, just without putting back the frames a frame-pointer chain skips, so
-     * an unset perf.kernel_wtab is a legal configuration. A path that IS set but
-     * unusable is a hard error: silently profiling with no table is exactly the
-     * "looks armed, isn't" failure mode this rig keeps hitting. */
-    ftab_path = sf_config()->kernel_wtab;
-    if (ftab_path[0]) {
-        struct kvm_sf_wtab ft = { 0 };
-        GError *err = NULL;
-        gsize blob_len = 0;
-        char *blob = NULL;
-
-        if (!g_file_get_contents(ftab_path, &blob, &blob_len, &err)) {
-            error_report("sf-stacks: perf.kernel_wtab=%s: %s", ftab_path, err->message);
-            exit(1);
-        }
-        ft.blob = (uint64_t)(uintptr_t)blob;
-        ft.len = (uint32_t)blob_len;
-        r = kvm_vm_ioctl(kvm_state, KVM_SF_WTAB, &ft);
-        if (r < 0) {
-            error_report("sf-stacks: KVM_SF_WTAB(%s, %zu bytes) failed: %s "
-                         "(regenerate it from THIS guest's vmlinux with "
-                         "tools/sf/trace sf-wtab)",
-                         ftab_path, (size_t)blob_len, strerror(-r));
-            exit(1);
-        }
-        g_free(blob);
-        g_wtab_kernel_loaded = true;
-        fprintf(stderr, "sf-stacks: frame table %s (%zu bytes)\n",
-                ftab_path, (size_t)blob_len);
-    }
-
-    /* plan 2026-07-29-02 T8.2: the user-space frame table union (SFUTAB3), one
-     * upload covering every binary the maps artifact knows about. Same "unset is
-     * legal, set-but-broken is fatal" convention as perf.kernel_wtab above; see
-     * sf/perf/utab.h. Lands before KVM_SF_PERF_ARM for the same reason the kernel
-     * table does — the first sample should already be able to route. */
-    sf_uwtab_init();
-
-    /* plan 2026-07-26-02: arm BEFORE the header write (was after) — the header
-     * now carries the arm baseline/tsc_khz, which only exist once armed. */
+    /* plan 2026-07-26-02: arm BEFORE the header write — the header carries the
+     * arm baseline/tsc_khz, which only exist once armed. */
     g_batch = g_malloc(SF_STACK_BATCH_BYTES);
     r = kvm_vm_ioctl(kvm_state, KVM_SF_PERF_ARM, &arm);
     if (r < 0) {
@@ -1272,10 +1302,11 @@ void sf_stacks_init(void)
      * number did not change, so the module would happily fill each slot with a
      * sample of the wrong shape. -ENOTTY here is the only place that is visible. */
     {
-        /* The one place this is issued off the vCPU's own thread. Safe only here:
-         * sf_stacks_init runs at machine_init_done, before vm_start, so no vCPU is
-         * inside KVM_RUN holding the mutex this would otherwise wait on. An empty
-         * set is also a no-op on the hardware, so nothing is left armed. */
+        /* Off the vCPU's own thread, which is safe exactly when no vCPU is inside
+         * KVM_RUN holding the mutex this would wait on — at machine_init_done
+         * none has ever entered, and a runtime arm stands on a checkpoint
+         * boundary. An empty set is also a no-op on the hardware, so nothing is
+         * left armed. */
         struct kvm_sf_triggers probe = { .n = 0 };
 
         r = sf_kvm_triggers(first_cpu, &probe);
@@ -1301,6 +1332,167 @@ void sf_stacks_init(void)
                      "rec_bytes=%u tsc_khz=%u -> %s\n",
             hdr.max_frames, arm.ring_cap ?: 16384, g_period_ms,
             hdr.rec_bytes, hdr.tsc_khz, path);
+    return true;
+}
+
+const char *sf_stacks_out(void)
+{
+    return g_out;
+}
+
+/* `<key>=<value>` → the value, or NULL when @a is not that key. */
+static const char *sf_kv(const char *a, const char *key)
+{
+    return g_str_has_prefix(a, key) ? a + strlen(key) : NULL;
+}
+
+/* `sf_perf` — the run-time form of the session settings (plan 2026-08-24-01 T3).
+ * An init script line and a monitor command are the same thing at two moments,
+ * so both come through here:
+ *   arm out=<prefix> [frames=N] [ring=N] [flush_ms=N] [ident=exact|cached] [koff=<path>]
+ *   wtab kernel <path> | wtab user <dir>
+ *   utab_selftest <dir>
+ * Order is the caller's to get right and the frame-table gate is what checks it:
+ * `sf_trig add` refuses to register a trigger until the tables are in KVM. */
+bool sf_stacks_perf_cmd(const char *args)
+{
+    g_autofree char *line = g_strdup(args ?: "");
+    g_auto(GStrv) tok = g_strsplit_set(line, " \t", 0);
+    g_autoptr(GPtrArray) w = g_ptr_array_new();
+    const char *verb;
+
+    for (char **p = tok; *p; p++) {
+        if (**p) {
+            g_ptr_array_add(w, *p);
+        }
+    }
+    if (w->len == 0) {
+        error_report("sf_perf: arm out=<prefix> [frames=N] [ring=N] [flush_ms=N] "
+                     "[ident=exact|cached] [koff=<path>] | wtab kernel <path> "
+                     "| wtab user <dir> | utab_selftest <dir>");
+        return false;
+    }
+    verb = g_ptr_array_index(w, 0);
+    if (!strcmp(verb, "arm")) {
+        SfPerfArmReq req = { .out = "", .koff = "", .ident = SF_IDENT_EXACT,
+                             .flush_ms = 100 };
+
+        for (guint i = 1; i < w->len; i++) {
+            const char *a = g_ptr_array_index(w, i);
+            const char *v;
+            char *end;
+
+            if ((v = sf_kv(a, "out="))) {
+                req.out = v;
+            } else if ((v = sf_kv(a, "koff="))) {
+                req.koff = v;
+            } else if ((v = sf_kv(a, "ident="))) {
+                if (!strcmp(v, "exact")) {
+                    req.ident = SF_IDENT_EXACT;
+                } else if (!strcmp(v, "cached")) {
+                    req.ident = SF_IDENT_CACHED;
+                } else {
+                    error_report("sf_perf: ident=%s invalid (exact|cached)", v);
+                    return false;
+                }
+            } else if ((v = sf_kv(a, "frames=")) || (v = sf_kv(a, "ring=")) ||
+                       (v = sf_kv(a, "flush_ms="))) {
+                uint64_t n = g_ascii_strtoull(v, &end, 0);
+
+                if (!*v || *end || n > UINT32_MAX) {
+                    error_report("sf_perf: %s: want an unsigned integer", a);
+                    return false;
+                }
+                if (g_str_has_prefix(a, "frames=")) {
+                    req.frames = (uint32_t)n;
+                } else if (g_str_has_prefix(a, "ring=")) {
+                    req.ring = (uint32_t)n;
+                } else {
+                    req.flush_ms = (int64_t)n;
+                }
+            } else {
+                error_report("sf_perf: arm: unknown parameter '%s'", a);
+                return false;
+            }
+        }
+        return sf_perf_arm(&req);
+    }
+    if (!strcmp(verb, "wtab")) {
+        const char *which = w->len > 1 ? g_ptr_array_index(w, 1) : "";
+        const char *path = w->len > 2 ? g_ptr_array_index(w, 2) : "";
+
+        if (w->len != 3 || (strcmp(which, "kernel") && strcmp(which, "user"))) {
+            error_report("sf_perf: wtab kernel <path> | wtab user <dir>");
+            return false;
+        }
+        if (!strcmp(which, "kernel")) {
+            return sf_wtab_kernel_load(path);
+        }
+        /* The user table union is routed by <out>.maps, so it needs the session's
+         * prefix — which only exists once armed. */
+        if (!g_out[0]) {
+            error_report("sf_perf: wtab user needs an armed session — the union is "
+                         "built from \"<out>.maps\" (arm first)");
+            return false;
+        }
+        return sf_uwtab_load(path, g_out, false);
+    }
+    if (!strcmp(verb, "utab_selftest")) {
+        if (w->len != 2) {
+            error_report("sf_perf: utab_selftest <dir>");
+            return false;
+        }
+        if (!g_out[0]) {
+            error_report("sf_perf: utab_selftest needs an armed session — the maps "
+                         "artifact it builds the blob from lives at \"<out>.maps\"");
+            return false;
+        }
+        /* Builds the blob, hexdumps it and exit(0)s; it never returns on success. */
+        return sf_uwtab_load(g_ptr_array_index(w, 1), g_out, true);
+    }
+    error_report("sf_perf: unknown verb '%s' (arm | wtab | utab_selftest)", verb);
+    return false;
+}
+
+void sf_stacks_init(void)
+{
+    const SfConfig *c = sf_config();
+    SfPerfArmReq req = { .out = c->perf_out, .koff = c->kernel_offsets,
+                         .ident = c->perf_ident, .frames = c->perf_frames,
+                         .ring = c->perf_ring, .flush_ms = c->perf_flush_ms };
+    const char *trig_s = c->perf_trig;
+
+    /* The output file IS the session: no path, nothing to open, no ring. Triggers
+     * are a separate question (perf.trig, or `sf_trig add` later on).
+     * This return is also the only thing between perf.utab_selftest and the blob
+     * it promises to build and exit(0) on — the maps artifact it reads is
+     * <perf.out>.maps — so say so instead of running the whole batch unprofiled
+     * with a selftest that never fired (its other preconditions: sf/perf/utab.c). */
+    if (!c->perf_out[0]) {
+        if (c->utab_selftest) {
+            error_report("sf-stacks: perf.utab_selftest needs perf.out — the maps "
+                         "artifact it builds the blob from lives at \"<perf.out>.maps\"");
+            exit(1);
+        }
+        return;
+    }
+
+    /* Tables before the arm, so the very first sample already has them. An upload
+     * only needs every vCPU out of KVM_RUN, and at machine_init_done none has ever
+     * entered. Unset is a legal configuration (the walk runs without the table);
+     * set-but-unusable is fatal — silently profiling with no table is exactly the
+     * "looks armed, isn't" failure this rig keeps paying for. */
+    if (c->kernel_wtab[0] && !sf_wtab_kernel_load(c->kernel_wtab)) {
+        exit(1);
+    }
+    /* plan 2026-07-29-02 T8.2: the user-space frame table union (SFUTAB3), one
+     * upload covering every binary the maps artifact knows about; see sf/perf/utab.h. */
+    if (!sf_uwtab_load(c->user_wtabs, c->perf_out, c->utab_selftest)) {
+        exit(1);
+    }
+    if (!sf_perf_arm(&req)) {
+        exit(1);
+    }
 
     /* Triggers come last: the session — ring, tables, time origin — has to exist
      * before anything can fire into it. perf.trig is a `;`-separated list of
@@ -1326,9 +1518,7 @@ void sf_stacks_init(void)
          * 掩码收一次 —— 这一趟晚些才要的触发器就此定义好、关着,等窗口到了用控制 pipe 的
          * `m` 打开。没有它就只能运行时再 `add`,而 HMP 的增删要等下一个 checkpoint 才装进
          * 硬件,一趟只在开头有一条边界的会话根本等不到。 */
-        g_trig_mask &= sf_config()->perf_trig_mask;
-        /* Pushes the timer trigger now (VM-scope). A breakpoint in the env stays
-         * pending until the first CHECKPOINT parks a vCPU — see the apply path. */
+        g_trig_mask &= c->perf_trig_mask;
         sf_stacks_triggers_apply();
     }
 }

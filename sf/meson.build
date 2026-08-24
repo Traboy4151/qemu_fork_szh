@@ -11,6 +11,7 @@ system_ss.add(files(
   'control/channel.c',
   'control/gate.c',
   'control/config.c',
+  'control/init_script.c',
   'vmstate_replay/buffer.c',
   'vmstate_replay/preparse.c',
   'vmstate_replay/replay.c',

@@ -21,8 +21,9 @@
  *                      Empty = a session with no triggers (legal: add them over
  *                      HMP later). Everything registered here arrives ENABLED —
  *                      a recipe that sets perf.trig means "sample this run".
- *                      Timer triggers take effect immediately, breakpoints at
- *                      the first checkpoint (per-vCPU hardware).
+ *                      Both kinds take effect before the guest runs: the timer is
+ *                      VM-scope, the breakpoints are per-vCPU and the boot
+ *                      boundary is a moment where no vCPU is running.
  *   perf.frames        frames per sample (0 = the kernel's 64 cap)
  *   perf.ring          kernel ring size in samples (0 = 16384)
  *   perf.flush_ms      drain period (default 100)
@@ -154,10 +155,15 @@ typedef struct {
  * on its own thread. That channel split is a hardware fact and lives entirely
  * inside the apply; the verb and the pipe command treat both kinds alike.
  *
- * Apply runs at the CHECKPOINT boundary (sf/checkpoint.c) — a definite,
+ * Apply's one precondition is that NO vCPU IS RUNNING (the per-vCPU ioctl would
+ * otherwise block on vcpu->mutex until a running guest exits, i.e. never). Three
+ * moments satisfy it: the CHECKPOINT boundary (sf/checkpoint.c) — a definite,
  * guest-visible-nowhere moment instead of "somewhere in the middle of whatever
- * was running" — and again in the gate's own command loop right after
- * SF_CTL_TRIG_MASK, which is already standing on such a boundary.
+ * was running" — the gate's own command loop right after SF_CTL_TRIG_MASK, which
+ * is already standing on such a boundary, and machine_done, where the vCPU fd
+ * exists and has never entered KVM_RUN. That last one is why a boot-time
+ * breakpoint arms before the guest's first instruction instead of waiting for a
+ * checkpoint a boot-only run never reaches.
  *
  * Returns false if the verb was rejected — mon == NULL prints to stderr and is
  * how perf.trig reuses this parser at startup. */
@@ -199,6 +205,21 @@ void sf_stacks_ident_flush(void);
  * whatever perf.trig asks for; no-op otherwise. Call once at
  * machine_init_done, after kvm_state is up. */
 void sf_stacks_init(void);
+
+/* `sf_perf` — the same session settings as commands, for an init script line
+ * (sf/control/init_script.h) or a human at the monitor:
+ *   arm out=<prefix> [frames=N] [ring=N] [flush_ms=N] [ident=exact|cached] [koff=<path>]
+ *   wtab kernel <path> | wtab user <dir>
+ *   utab_selftest <dir>
+ * Same uploads, same validation and same arm the conf keys go through — the two
+ * differ only in WHEN they run. False = rejected (the reason is already reported);
+ * the caller decides whether that is fatal. */
+bool sf_stacks_perf_cmd(const char *args);
+
+/* The session's output path PREFIX as armed, "" when no session is open.
+ * Whatever lands an artifact beside the session reads this rather than perf.out:
+ * an armed-by-command session has no conf key to read. */
+const char *sf_stacks_out(void);
 
 /* Disarm, drain the kernel ring one last time, report the counters, write the
  * trailer and close the file. Returns false if there was nothing open — the
