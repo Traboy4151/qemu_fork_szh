@@ -252,7 +252,9 @@ void sf_stacks_triggers_apply(void)
      * KVM_RUN, which for a running guest is never. Three callers, all standing on
      * that predicate: the CHECKPOINT boundary (current_cpu is the parked vCPU,
      * sf_cp_write refuses to run anywhere else), the parked vCPU's own gate
-     * command loop, and the machine_done boot boundary — there the vCPU fd exists
+     * command loop (both while parked, for `m`/`|`/`&`, and at the park exit, so
+     * an HMP edit made during the park is in hardware before the guest resumes),
+     * and the machine_done boot boundary — there the vCPU fd exists
      * and has never entered KVM_RUN, so the mutex is free and the ioctl lands from
      * the main thread (plan 2026-08-24-01 T3: a boot-time breakpoint arms right
      * there, it does not wait for a checkpoint that a boot-only run never reaches).
@@ -627,7 +629,9 @@ bool sf_stacks_trig_cmd(Monitor *mon, const char *args)
             g_trig_mask |= 1u << slot;
             g_trig_dirty = true;
             sf_trig_msg(mon, "sf_trig: added slot=%u id=%u timer:%u (enabled) — takes "
-                        "effect at the next push (init script: at its end)\n", slot, SF_TRIG_TIMER_ID, s->hz);
+                        "effect at the next push (an init script pushes at its end, "
+                        "a parked vCPU when it resumes, a running guest at its next "
+                        "checkpoint)\n", slot, SF_TRIG_TIMER_ID, s->hz);
             return true;
         }
         if (sf_trig_enabled_bp(g_trig_mask) >= KVM_SF_TRIG_MAX) {
@@ -693,8 +697,8 @@ bool sf_stacks_trig_cmd(Monitor *mon, const char *args)
         g_trig_dirty = true;
         sf_trig_msg(mon, "sf_trig: added slot=%u id=%u addr=0x%" PRIx64
                        " collect=%u stacks=%u (enabled) — armed at the next push "
-                       "(an init script pushes at its end, a run at its next "
-                       "checkpoint)\n",
+                       "(an init script pushes at its end, a parked vCPU when it "
+                       "resumes, a running guest at its next checkpoint)\n",
                        slot, s->bp.id, (uint64_t)s->bp.addr, s->bp.n_collect,
                        s->bp.n_stack);
         return true;
@@ -740,11 +744,13 @@ bool sf_stacks_trig_cmd(Monitor *mon, const char *args)
             g_trig_dirty = true;
             if (all) {
                 sf_trig_msg(mon, "sf_trig: all removed — takes effect at the next "
-                            "push (init script: at its end)\n");
+                            "push (an init script pushes at its end, a parked vCPU "
+                            "when it resumes)\n");
             } else {
                 sf_trig_msg(mon, "sf_trig: removed id=%" PRIu64 " (slot %u is free "
-                            "for the next add) — takes effect at the next "
-                            "push (init script: at its end)\n", id, slot);
+                            "for the next add) — takes effect at the next push (an "
+                            "init script pushes at its end, a parked vCPU when it "
+                            "resumes)\n", id, slot);
             }
             return true;
         }
@@ -763,11 +769,13 @@ bool sf_stacks_trig_cmd(Monitor *mon, const char *args)
             g_trig_mask = want;
             g_trig_dirty = true;
         }
-        /* "Recorded", not "done": the hardware only learns about this at the next
-         * boundary (the host pipe's SF_CTL_TRIG_MASK is the form that lands on the
-         * spot, because it is already standing on one). */
+        /* "Recorded", not "done": the push comes at the next one of them — for a
+         * parked vCPU that is its resume, so an edit made during a park is live for
+         * the very next flight. (The host pipe's SF_CTL_TRIG_MASK pushes on the
+         * spot instead, because its reply carries the mask that is live.) */
         sf_trig_msg(mon, "sf_trig: mask=0x%08x recorded — takes effect at the next "
-                    "push (init script: at its end)\n", g_trig_mask);
+                    "push (an init script pushes at its end, a parked vCPU when it "
+                    "resumes, a running guest at its next checkpoint)\n", g_trig_mask);
         return true;
     }
     sf_trig_msg(mon, "sf_trig: [list] | add timer:<hz> "

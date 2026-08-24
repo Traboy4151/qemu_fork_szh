@@ -644,8 +644,8 @@ static bool sf_gate_boundary_cmd(const SfCtlCmd *cmd)
          * vCPU's own thread with the vCPU out of KVM_RUN, which is exactly what
          * the per-vCPU debug-register ioctl needs — so the apply happens HERE,
          * and the mask is in hardware by the time the host reads the reply. (An
-         * HMP edit has no such vCPU under it and has to wait for the next
-         * boundary; it says so rather than pretending.)
+         * HMP edit has no vCPU under it and only marks the registry dirty; the
+         * park exit in sf_gate_park_wait pushes it before the guest resumes.)
          *
          * The three verbs are one read-modify-write with different operands
          * (see sf_stacks_trig_set_mask): `m` replaces, `|` enables the named
@@ -684,6 +684,18 @@ void sf_gate_park_wait(void)
 
         sf_gate_recv(&cmd);            /* blocks; BQL not held */
         if (sf_gate_boundary_cmd(&cmd)) {
+            /* Trigger edits take effect IMMEDIATELY: whatever the host changed
+             * while the vCPU sat here (HMP `sf_trig add`/`enable`/`disable` from
+             * the monitor thread, which can only mark the registry dirty) goes
+             * into hardware before the guest gets another instruction. This is
+             * the parked vCPU's own thread with the vCPU out of KVM_RUN — the
+             * per-vCPU ioctl's one precondition — and it is the LAST such moment
+             * of this park. Without it the edit would wait for the next boundary
+             * and the sampling window would be a whole flight off.
+             * No-op when nothing changed (g_trig_dirty), so `m`/`|`/`&`, which
+             * already pushed above to answer with the mask that is live, pays
+             * nothing here. */
+            sf_stacks_triggers_apply();
             return;                    /* c/r/D: resume to the next boundary */
         }
         /* else: stay parked, wait for the next command */
