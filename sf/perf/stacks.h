@@ -29,7 +29,7 @@
  *   perf.ident         process-identity mode, exact|cached (default exact);
  *                      needs perf.kernel_offsets to do anything
  *   perf.kernel_wtab   path to the SFWTAB5 frame table built from THIS guest
- *                      kernel's vmlinux (tools/sf/binscan sf-wtab).
+ *                      kernel's vmlinux (tools/sf/trace sf-wtab).
  *                      Lets the online walk put back the caller that a frame-
  *                      pointer chain skips in frameless code and in prologue
  *                      windows. Empty = walk without it; set-but-unreadable, or

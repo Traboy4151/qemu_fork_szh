@@ -1,7 +1,7 @@
 /* 窗口表(SFWTAB7)的 wire 定义 —— 生成器、KVM、QEMU 三方共用。
  *
- * !! 生成的文件,别手改 !!  真相源是 tools/sf/binscan/wire/src/lib.rs;
- * 重新生成:tools/sf/binscan/wire/gen-header.sh。smoke 的 binscan-test 门重生成再 cmp。
+ * !! 生成的文件,别手改 !!  真相源是 tools/sf/wire/src/lib.rs;
+ * 重新生成:tools/sf/wire/gen-header.sh。smoke 的 trace-test 门重生成再 cmp。
  *
  * 这里只有数字(常量、枚举、结构体布局)。SF_WT_OFF(e) 那类提取宏 cbindgen 出不了,
  * 消费侧各写各的,但一律用下面导出的位移与掩码常量写。 */

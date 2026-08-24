@@ -9,8 +9,8 @@
 #include "sf/control/config.h"   /* perf.user_wtabs / perf.out / perf.utab_selftest */
 
 /* SFWTAB5 wire numbers come from sf-wtab.h, which is generated from the one Rust
- * definition (tools/sf/binscan/wire) and copied here — never hand-edit it; smoke's
- * binscan-test gate regenerates and cmps. This file carries each per-binary image
+ * definition (tools/sf/wire) and copied here — never hand-edit it; smoke's
+ * trace-test gate regenerates and cmps. This file carries each per-binary image
  * into the union blob WHOLE and unparsed — it only checks the magic and that the
  * header's total_len agrees with the file, because everything else about the image
  * is re-derived and re-checked by the kernel's sf_wtab_validate(). */
@@ -201,7 +201,7 @@ static TableAsset *load_table_asset(const char *dir, const char *guest_path)
     }
     if (!g_file_get_contents(meta_path, &meta_text, NULL, &err)) {
         error_report("sf-utab: %s exists but %s: %s (the pair is generated together "
-                     "by tools/sf/binscan sf-wtab; regenerate both)",
+                     "by tools/sf/trace sf-wtab; regenerate both)",
                      sfwtab_path, meta_path, err->message);
         exit(1);
     }
