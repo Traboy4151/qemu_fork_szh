@@ -27,7 +27,7 @@
  * 一发** outl,KVM 的 complete_fast_pio_out 才看得到 RIP 没动、把挂着的 PIO 补完。 */
 
 /* The guest's second sf_cp argument: %ebx — the composite node id for RESTORE,
- * the exit code for EXIT, the dump hint for SNAPSHOT. 0 under TCG (no register
+ * the exit code for EXIT, unused for the rest. 0 under TCG (no register
  * readback). Call on the vcpu thread inside the exit handler (current_cpu). */
 uint32_t sf_cp_guest_arg(void);
 

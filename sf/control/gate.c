@@ -620,7 +620,7 @@ static bool sf_gate_boundary_cmd(const SfCtlCmd *cmd)
          * differs: the guest is restored back here and PARKED, so the host reads two
          * frames (the OFFER's 'f' + fd, then this node's boundary reply) and can send
          * the next `X` straight away. No arming knob: sending the verb IS the explicit
-         * act, unlike `D` whose guest-side hint fires on its own. */
+         * act, unlike the tagged auto-dump that fires on its own. */
         qemu_mutex_lock(&sf_gate_mtx);
         bool at_node = sf_gate_state == SF_CS_PARKED_SNAPSHOT
                        && sf_gate_guest_intent != SF_CP_EXIT;

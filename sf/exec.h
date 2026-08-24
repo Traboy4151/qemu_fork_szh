@@ -12,7 +12,8 @@
  *   -> sf_exec_park_back: RESTORE back to the node, then park there.
  *
  * Three axes, and this file only owns the third:
- *   who asks   — the host (unlike the dump detour's guest hint);
+ *   who asks   — the host, by name and on the spot (the dump detour's other driver
+ *                is the tag, which fires wherever a node happens to carry it);
  *   where the data goes — unchanged, the existing OFFER sinks (sf/offer.h);
  *   how it closes — restore back + PARK (unlike the dump detour's restore + resume,
  *                   and unlike a plain OFFER's park-without-restore).

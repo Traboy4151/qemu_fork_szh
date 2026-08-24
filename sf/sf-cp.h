@@ -32,11 +32,4 @@
  */
 #define SF_CP_OFFER 5
 
-/**
- * `SNAPSHOT` 的 ebx:dump hint —— 「这个边界适合 dump」。host 可以不理(没开 dump 就忽略),
- * 理不理对 guest 完全不可见:理了 = 拍快照 → dump → restore 回原点,guest 落在同一个站点、
- * 拿到同一个 node id。所以 guest 侧**不得依赖 dump 真的发生过**。
- */
-#define SF_CP_ARG_DUMP_HINT 1
-
 #endif  /* SF_CP_WIRE_H */

@@ -124,8 +124,8 @@ bool sf_cp_execute_and_reply(uint32_t val)
         g_sf_cp_reply = sf_active ? sf_active->id : 0;
         /* Auto-dump: the node just minted may carry the tag this run asked for
          * (`sf_dump maps tag=<value>`). No-op otherwise. WHICH snapshot gets a maps is
-         * the caller's call, spelled as that tag — the guest's own dump hint on this
-         * command's ebx has no say and is not read (dump.h). */
+         * the caller's call, spelled as that tag — the guest has no say in it and
+         * this command's ebx is not read (dump.h). */
         sf_dump_tag_hint(g_sf_cp_reply);
         break;
     case SF_CP_RESTORE: {

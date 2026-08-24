@@ -5,7 +5,7 @@
  * SNAPSHOT 上的 hint + 应答 OFFER + restore 回原点」; the consumer side of the data
  * (maps identity for user frames) is research/archive/sf-arch/stack-sampler.md「maps 身份」.
  *
- *   SNAPSHOT boundary (guest hint / host `D`) -> write the control word + open the
+ *   SNAPSHOT boundary (auto-dump by tag / host `D`) -> write the control word + open the
  *   dump-window -> continue -> guest consume-and-clears, walks /proc/<pid>/maps,
  *   builds the wire format in its own memory and stages (VA,len) as an OFFER
  *   (sf/offer.h; the descriptor rides the sf-shm tail) -> QEMU consumes it on the
@@ -27,8 +27,8 @@
  * dump right where it was taken, so building a tree produces the maps on the way (plan
  * 2026-08-24-02 §2). The engine interprets no tag value and reserves no range — it
  * compares bytes. Host-driven `D` (gate.c) works the same way, keying onto the node the
- * host is parked at. WHICH snapshot gets a maps is the caller's call, spelled as a tag,
- * so the guest's own dump hint has no say and is not read at all.
+ * host is parked at. WHICH snapshot gets a maps is the caller's call, spelled as a tag;
+ * the guest has no say in it and sends nothing to that effect.
  *
  * Include qemu/osdep.h before this header. Clean-room: no QEMU-Nyx code.
  */
