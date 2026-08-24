@@ -19,26 +19,39 @@
  * the sampler must not walk during the window (that guest work belongs to no
  * measured run); and the detour adds no snapshot node.
  *
- * ENABLING is the `sf_dump maps <fingerprint>` command (never issued = disabled, and
- * then a guest hint is simply ignored — "没有 perf 的时候可以忽略 dump"). Maps are
- * byte-for-byte stable across boots (plan 07-29-02 T5「定案的形状」), so the artifact
- * lands beside the perf sampler's output (the armed session's prefix, sf/perf/stacks.h)
- * and is reused across boots via that fingerprint (rootfs cpio hash + topology + binary
- * set, computed by the caller; this file treats it as an opaque string): a cache hit
- * makes the guest's automatic hint (the SITE-CLEAN checkpoint site) a no-op — the
- * detour never runs; a mismatch is fail-loud, never a silent re-dump or silent
- * reuse. Host-driven `D` (gate.c) always performs a live dump regardless of the
- * cache, and overwrites it on success — an explicit ask for current state, not the
- * automatic per-boot path the cache exists to skip.
+ * ENABLING is the `sf_dump maps …` command (never issued = disabled, and then a guest
+ * hint is simply ignored — "没有 perf 的时候可以忽略 dump"). It has two shapes:
+ *
+ *   `sf_dump maps [tag=<value>]`  TREE-KEYED. maps is a property of the snapshot it was
+ *     taken at, so the artifact is keyed there: <tree>/derived/<node>/maps, where <tree>
+ *     is this run's base dir (snap.common_dir, else snap.private_dir) and <node> is the
+ *     node the detour restores back to. `tag=` additionally ARMS AN AUTO-DUMP: a node
+ *     minted carrying that exact byte string takes a dump right where it was taken, so
+ *     building a tree produces the maps on the way (plan 2026-08-24-02 §2). The engine
+ *     interprets no tag value and reserves no range — it compares bytes. Host-driven `D`
+ *     (gate.c) works the same way, keying onto the node the host is parked at; the
+ *     guest's own hint has no say in a tree-keyed run.
+ *
+ *   `sf_dump maps <fingerprint>`  FINGERPRINT. Maps are byte-for-byte stable across
+ *     boots (plan 07-29-02 T5「定案的形状」), so the artifact lands beside the perf
+ *     sampler's output (the armed session's prefix, sf/perf/stacks.h) and is reused
+ *     across boots via that fingerprint (rootfs cpio hash + topology + binary set,
+ *     computed by the caller; this file treats it as an opaque string): a cache hit
+ *     makes the guest's automatic hint (the SITE-CLEAN checkpoint site) a no-op — the
+ *     detour never runs; a mismatch is fail-loud, never a silent re-dump or silent
+ *     reuse. Host-driven `D` always performs a live dump regardless of the cache, and
+ *     overwrites it on success — an explicit ask for current state, not the automatic
+ *     per-boot path the cache exists to skip.
  *
  * Include qemu/osdep.h before this header. Clean-room: no QEMU-Nyx code.
  */
 #ifndef SF_DUMP_H
 #define SF_DUMP_H
 
-/* `sf_dump maps <fingerprint>` — THE enable. An init script line (sf/control/init_script.h,
- * i.e. before the guest's first instruction) or a human at the monitor. False = rejected
- * (the reason is already reported); the caller decides whether that is fatal. */
+/* `sf_dump maps [tag=<value>]` (tree-keyed) or `sf_dump maps <fingerprint>` — THE
+ * enable. An init script line (sf/control/init_script.h, i.e. before the guest's first
+ * instruction) or a human at the monitor. False = rejected (the reason is already
+ * reported); the caller decides whether that is fatal. */
 bool sf_dump_cmd(const char *args);
 
 /* Is dumping enabled? A guest hint on a run with dumping off is a
@@ -54,6 +67,15 @@ bool sf_dump_enabled(void);
  * standalone guest-driven path and gate=ALLOW. Host-driven boundaries do not come
  * through there: the host asks for a dump with `D` instead. */
 void sf_dump_offer_hint(uint32_t node_id);
+
+/* A node was just minted at a boundary the guest can be resumed from: take a dump
+ * there if it carries the tag `tag=` asked for (byte equality, nothing interpreted).
+ * No-op without `tag=`. Called from every site that completes a snapshot AT a
+ * boundary — the guest-driven one (sf/checkpoint.c: standalone + gate=ALLOW) and the
+ * host-driven `s`/`S` (sf/control/gate.c) — because which side executed the snapshot
+ * is not something the tag can see. @node_id is where the closing restore goes, so
+ * the caller must be AT that node. */
+void sf_dump_tag_hint(uint32_t node_id);
 
 /* Put the task in the control segment + open the dump-window; @node_id is where the
  * closing restore goes, so the caller must be AT that node. THE handoff, shared by

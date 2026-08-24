@@ -44,7 +44,7 @@
 #include "sf/shm.h"            /* sf_shm_setup / sf_shm_stamp_header */
 #include "sf/track/tracker.h"  /* sf_track_validate + arena presetup at startup */
 #include "sf/perf/stacks.h"    /* sf_stacks_triggers_apply / perf marks */
-#include "sf/dump.h"           /* sf_dump_offer_hint: the dump detour */
+#include "sf/dump.h"           /* sf_dump_offer_hint / sf_dump_tag_hint */
 #include "sf/exec.h"           /* sf_exec_init: the exec detour's exit check */
 
 /* sf_cp reply readback for the standalone (TCG) path: snapshot/restore/cold-start
@@ -130,6 +130,9 @@ bool sf_cp_execute_and_reply(uint32_t val)
         if (id == SF_CP_ARG_DUMP_HINT) {
             sf_dump_offer_hint(g_sf_cp_reply);
         }
+        /* Tree-keyed auto-dump: the node just minted may carry the tag this run
+         * asked for (`sf_dump maps tag=<value>`). No-op otherwise. */
+        sf_dump_tag_hint(g_sf_cp_reply);
         break;
     case SF_CP_RESTORE: {
         /* Restore rolls the vcpu (incl. RIP) back to the snapshot outl site. The
