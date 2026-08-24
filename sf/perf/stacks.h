@@ -6,35 +6,31 @@
  * frame-pointer walk happens at the vCPU exit boundary, KVM_SF_PERF_ARM /
  * _HARVEST). This file is only the host-side sink: open the session from the
  * environment, drain the kernel ring on a timer, append fixed-size records to a
- * file that `sf-symbolize --stacks` reads. Off unless perf.out is set.
+ * file that `sf-symbolize --stacks` reads. Off until something arms it.
  *
- * The config table's perf.* rows split in two: what the SESSION is (below), and
- * which TRIGGERS are pre-registered (perf.trig — scaffolding for typing
- * `sf_trig add`, not a session setting; the set is editable at any checkpoint
- * boundary afterwards).
+ * **The sampler has no conf keys.** Everything it needs is a thing a command can do
+ * at run time, so it is said as a command — at machine_done from an init script
+ * (sf/control/init_script.h), or by a human at the monitor (plan 2026-08-24-01 T3/T7):
  *
- *   perf.out           output path PREFIX; the file is "<prefix>.<pid>.sfstk"
- *                      so parallel workers sharing one prefix never collide.
- *                      Empty = no session at all.
- *   perf.trig          `;`-separated `sf_trig add` arguments, e.g.
- *                      "timer:4000" or "timer:4000;0xffffffff81000000 r14:8:8".
- *                      Empty = a session with no triggers (legal: add them over
- *                      HMP later). Everything registered here arrives ENABLED —
- *                      a recipe that sets perf.trig means "sample this run".
- *                      Both kinds take effect before the guest runs: the timer is
- *                      VM-scope, the breakpoints are per-vCPU and the boot
- *                      boundary is a moment where no vCPU is running.
- *   perf.frames        frames per sample (0 = the kernel's 64 cap)
- *   perf.ring          kernel ring size in samples (0 = 16384)
- *   perf.flush_ms      drain period (default 100)
- *   perf.ident         process-identity mode, exact|cached (default exact);
- *                      needs perf.kernel_offsets to do anything
- *   perf.kernel_wtab   path to the SFWTAB5 frame table built from THIS guest
- *                      kernel's vmlinux (tools/sf/trace sf-wtab).
- *                      Lets the online walk put back the caller that a frame-
- *                      pointer chain skips in frameless code and in prologue
- *                      windows. Empty = walk without it; set-but-unreadable, or
- *                      rejected by KVM = hard error, never a silent downgrade.
+ *   sf_perf arm out=<prefix> [frames=N] [ring=N] [flush_ms=N] [ident=exact|cached]
+ *                            [koff=<path>] [dangerously_skip_wtab=1]
+ *                      out= IS the session: the file is "<prefix>.<pid>.sfstk", so
+ *                      parallel workers sharing one prefix never collide. frames=0
+ *                      takes the kernel's cap, ring=0 takes 16384, flush_ms defaults
+ *                      to 100, ident= needs koff= to do anything.
+ *   sf_perf wtab kernel <path>
+ *                      the SFWTAB5 frame table built from THIS guest kernel's vmlinux
+ *                      (tools/sf/trace sf-wtab). Lets the online walk put back the
+ *                      caller that a frame-pointer chain skips in frameless code and
+ *                      in prologue windows. Unreadable, or rejected by KVM = hard
+ *                      error, never a silent downgrade.
+ *   sf_perf wtab user <dir> / sf_perf flush / sf_perf utab_selftest <dir>
+ *   sf_trig add <spec>  which triggers are registered — a separate question from what
+ *                      the session is, and editable at any checkpoint boundary.
+ *                      Registering ENABLES; switching off is an explicit act.
+ *                      Both kinds take effect before the guest runs when an init
+ *                      script registers them: the timer is VM-scope, the breakpoints
+ *                      are per-vCPU and machine_done is a moment where no vCPU runs.
  *
  * File format (SF_STACK_FILE_MAGIC): a 32-byte header, then the records — each
  * one a struct kvm_sf_stack_sample of its own `len` bytes, hdr.rec_bytes being
@@ -149,8 +145,9 @@ typedef struct {
  *
  * The verb only edits the registry and the mask. sf_stacks_triggers_apply pushes
  * whatever changed to KVM: the timer through KVM_SF_PERF_TIMER (VM scope, needs
- * no vCPU, which is what lets sf_stacks_init arm a boot-time `timer:` from
- * perf.trig before any vCPU exists — boot would go unsampled otherwise) and the
+ * no vCPU, which is what lets an init script arm a boot-time `timer:` from
+ * an init script's `timer:` before any vCPU exists — boot would go unsampled
+ * otherwise) and the
  * breakpoints through the per-vCPU KVM_SF_TRIGGERS, which needs this vCPU parked
  * on its own thread. That channel split is a hardware fact and lives entirely
  * inside the apply; the verb and the pipe command treat both kinds alike.
@@ -166,14 +163,14 @@ typedef struct {
  * checkpoint a boot-only run never reaches.
  *
  * Returns false if the verb was rejected — mon == NULL prints to stderr and is
- * how perf.trig reuses this parser at startup. */
+ * how an init script line reuses this parser at machine_done. */
 bool sf_stacks_trig_cmd(Monitor *mon, const char *args);
 void sf_stacks_triggers_apply(void);
 
 /* Edit the enable mask: bit i enables registered slot i (`sf_trig list` prints
  * the slot numbers). This is what the control pipe's mask verbs land on — the
  * cheap, frequent half of trigger control, with the expensive half (what the
- * triggers ARE) pre-registered from perf.trig or HMP.
+ * triggers ARE) registered from an init script line or HMP.
  *
  * The edit is a read-modify-write under the BQL: new = (current & @and_mask) |
  * @or_mask. One primitive covers the three verbs, and it is a primitive rather
@@ -192,7 +189,7 @@ void sf_stacks_triggers_apply(void);
  * being assumed. The caller applies afterwards — this only edits the mask. */
 typedef enum {
     SF_TRIG_MASK_OK,
-    SF_TRIG_MASK_NO_SESSION,   /* no perf.out session: nothing to enable into */
+    SF_TRIG_MASK_NO_SESSION,   /* nothing armed: no session to enable into */
     SF_TRIG_MASK_TOO_MANY,     /* > KVM_SF_TRIG_MAX breakpoints; mask unchanged */
 } SfTrigMaskRc;
 SfTrigMaskRc sf_stacks_trig_set_mask(uint32_t and_mask, uint32_t or_mask,
@@ -213,11 +210,6 @@ void sf_stacks_perf_mark(uint32_t tag);
  * No-op when identity resolution is off or running in exact mode. */
 void sf_stacks_ident_flush(void);
 
-/* Open a perf session if perf.out says where to write it, and pre-register
- * whatever perf.trig asks for; no-op otherwise. Call once at
- * machine_init_done, after kvm_state is up. */
-void sf_stacks_init(void);
-
 /* `sf_perf` — the same session settings as commands, for an init script line
  * (sf/control/init_script.h) or a human at the monitor:
  *   arm out=<prefix> [frames=N] [ring=N] [flush_ms=N] [ident=exact|cached]
@@ -230,8 +222,8 @@ void sf_stacks_init(void);
 bool sf_stacks_perf_cmd(const char *args);
 
 /* The session's output path PREFIX as armed, "" when no session is open.
- * Whatever lands an artifact beside the session reads this rather than perf.out:
- * an armed-by-command session has no conf key to read. */
+ * Whatever lands an artifact beside the session reads THIS — there is no conf key
+ * carrying the prefix any more. */
 const char *sf_stacks_out(void);
 
 /* Did this session arm with `dangerously_skip_wtab=1`, i.e. "I know there is no
@@ -264,7 +256,7 @@ bool sf_stacks_flush(void);
  *
  * No-op when the sampler was never armed. The ioctl is REQUIRED to exist when it was:
  * a stale kvm module means the window silently would not suppress anything, so this
- * fails loud instead (sf_stacks_init probes it once at arm time). */
+ * fails loud instead (the arm probes it once). */
 void sf_stacks_dump_window(bool open);
 
 #endif /* SF_PERF_STACKS_H */

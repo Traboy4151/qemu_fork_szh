@@ -50,9 +50,8 @@ static uint64_t   g_ident_miss;
 static uint64_t   g_ident_misattrib;
 static uint64_t   g_ident_no_anchor;
 static uint32_t   g_ident_mode;   /* KVM_SF_IDENT_* as armed */
-/* The session's output path PREFIX as armed — from perf.out, or from `sf_perf arm
- * out=`. Anything landing an artifact beside the session (sf/dump.c's maps) reads
- * THIS, not the conf key: the two agree only when the session came from conf. */
+/* The session's output path PREFIX as armed (`sf_perf arm out=`). Anything landing
+ * an artifact beside the session (sf/dump.c's maps) reads THIS. */
 static char       g_out[1024];
 /* 内核帧表装进 KVM 没有。这是 sf_wtab_required_or_die() 的判据之一 —— 判**装载状态**,
  * 不判 conf 键给没给:表有两条来路(conf 与控制通道),而 QEMU 是它们唯一的汇合点,所以
@@ -68,7 +67,7 @@ static bool       g_skip_wtab;
 /* plan 2026-08-09-01 S2d: the trigger REGISTRY. Defining a trigger is rare and
  * heavy (an address plus a collector description); switching one on and off is
  * frequent and cheap. So the two are separate state: `g_slot[]` is what has been
- * REGISTERED (`sf_trig add`, perf.trig) and `g_trig_mask` is which of those are
+ * REGISTERED (`sf_trig add`) and `g_trig_mask` is which of those are
  * ENABLED — bit i is slot i, and the control pipe's SF_CTL_TRIG_MASK carries
  * exactly that u32.
  *
@@ -111,7 +110,7 @@ static uint64_t g_trig_dr7;
 
 
 /* The sf_trig verbs report through the monitor when a human typed them and to
- * stderr when perf.trig did at startup — a parse error that only a monitor
+ * stderr when an init script line did at machine_done — a parse error that only a monitor
  * would have seen is a run that samples nothing and says nothing. */
 static G_GNUC_PRINTF(2, 3) void sf_trig_msg(Monitor *mon, const char *fmt, ...)
 {
@@ -227,7 +226,7 @@ void sf_stacks_triggers_apply(void)
     }
 
     /* The hrtimer channel goes first and goes anywhere: VM scope, no parked vCPU
-     * needed, which is what lets sf_stacks_init push a boot-time `timer:`
+     * needed, which is what lets an init script push a boot-time `timer:`
      * trigger before any vCPU exists. Without that, every profile would start at
      * the first CHECKPOINT and boot — the part of the run this project measures
      * most — would go unsampled. */
@@ -291,9 +290,9 @@ void sf_stacks_triggers_apply(void)
  * (plan 2026-08-18-02 S5,现场 runs/0818-s5-smoke)。
  *
  * **射程 = 装触发器这一下,不是开 session**。会走查的只有触发器(定频的和断点的都从这儿装,
- * `perf.trig` 与运行时 `sf_trig add` 同一条路),所以闸蹲在这里:一个触发器都不装的会话
- * —— 典型是 maps 预跑,它只要 `perf.out` 当输出前缀 —— 压根不走查,闸不该碰它。
- * `perf.kernel_offsets` 也在名单里:用户表按**进程身份**路由到具体二进制,而身份要靠它读
+ * init script 与运行时 HMP 同一条路),所以闸蹲在这里:一个触发器都不装的会话
+ * —— 典型是 maps 预跑,它只要一个 arm 起来的前缀 —— 压根不走查,闸不该碰它。
+ * arm 的 `koff=` 也在名单里:用户表按**进程身份**路由到具体二进制,而身份要靠它读
  * guest 的 task_struct。少了它 `utab_idx` 恒 0xff,`sf_uwtab_lookup()` 第一行就返回 —— 表照样
  * 上传成功、日志照样打「N tables M bytes」,却一次都查不到(实撞 plan 2026-08-18-02 S5)。
  *
@@ -547,7 +546,7 @@ bool sf_stacks_trig_cmd(Monitor *mon, const char *args)
     const char *verb;
 
     /* Registry edits run on the monitor thread (HMP) or in machine_init_done
-     * (perf.trig); the parked vCPU reads the registry in
+     * (an init script line); the parked vCPU reads the registry in
      * sf_stacks_triggers_apply. The BQL is what keeps those two apart, and both
      * callers already hold it. */
     assert(bql_locked());
@@ -563,7 +562,7 @@ bool sf_stacks_trig_cmd(Monitor *mon, const char *args)
     if (g_fd < 0) {
         /* Triggers feed the session's ring; with no session there is nothing for
          * an event to land in. Say so rather than arm hardware for nobody. */
-        sf_trig_msg(mon, "sf_trig: no perf session is open (perf.out)\n");
+        sf_trig_msg(mon, "sf_trig: no perf session is open (`sf_perf arm out=<prefix>` first)\n");
         return false;
     }
     verb = g_ptr_array_index(w, 0);
@@ -591,7 +590,7 @@ bool sf_stacks_trig_cmd(Monitor *mon, const char *args)
                         "first (the enable mask has one bit per slot)\n", SF_TRIG_SLOTS);
             return false;
         }
-        /* Registering ENABLES: `perf.trig` recipes and a typed `add` both mean
+        /* Registering ENABLES: an init script line and a typed `add` both mean
          * "start observing this", and an add that landed switched-off while the
          * console said "added" is exactly the looks-armed-isn't failure this rig
          * keeps paying for. Switching off is an explicit act (disable / mask). */
@@ -925,7 +924,7 @@ bool sf_stacks_flush(void)
 
         if (h.dropped) {
             error_report("sf-stacks: WARNING %" PRIu64 " samples dropped (ring too small "
-                         "or perf.flush_ms too long)", (uint64_t)h.dropped);
+                         "or the arm's flush_ms too long)", (uint64_t)h.dropped);
         }
         /* plan 2026-08-19-02 T7: where every frame came from, one line per CPL
          * (i.e. per table). Each frame the walk emitted is in exactly one
@@ -1109,14 +1108,14 @@ static void sf_stacks_exit(Notifier *n, void *unused)
 
 static Notifier sf_stacks_exit_notifier = { .notify = sf_stacks_exit };
 
-/* ---- the session's landing code: one implementation, two entry points --------
- * The conf keys (sf_stacks_init, at machine_done) and the `sf_perf` command
- * (an init script line, or a human at the monitor) go through the SAME upload,
- * the same validation and the same arm below — a second copy would be a second
- * set of preconditions to keep in step, and the two paths differ only in WHEN
- * they run. Failures report through error_report, which reaches the monitor when
- * a human typed the command and stderr otherwise; the caller decides whether a
- * failure is fatal (both of today's callers say yes). */
+/* ---- the session's landing code -----------------------------------------------
+ * Every way in is the `sf_perf` command: an init script line (machine_done, before
+ * the guest's first instruction) or a human at the monitor. There is no boot-only
+ * conf key for any of it — a key would be a shortcut for "run this command earlier",
+ * i.e. a second set of preconditions to keep in step (plan 2026-08-24-01 T3/T7).
+ * Failures report through error_report, which reaches the monitor when a human typed
+ * the command and stderr otherwise; the caller decides whether a failure is fatal
+ * (an init script line says yes and ends the run). */
 
 /* KVM_SF_WTAB: this guest kernel's frame table, so the walk can put back the
  * frames a frame-pointer chain skips. Unusable = failure, never a silent
@@ -1516,75 +1515,4 @@ bool sf_stacks_perf_cmd(const char *args)
     error_report("sf_perf: unknown verb '%s' (arm | wtab | utab_selftest | flush)",
                  verb);
     return false;
-}
-
-void sf_stacks_init(void)
-{
-    const SfConfig *c = sf_config();
-    SfPerfArmReq req = { .out = c->perf_out, .koff = c->kernel_offsets,
-                         .ident = c->perf_ident, .frames = c->perf_frames,
-                         .ring = c->perf_ring, .flush_ms = c->perf_flush_ms,
-                         .skip_wtab = c->dangerously_skip_wtab };
-    const char *trig_s = c->perf_trig;
-
-    /* The output file IS the session: no path, nothing to open, no ring. Triggers
-     * are a separate question (perf.trig, or `sf_trig add` later on).
-     * This return is also the only thing between perf.utab_selftest and the blob
-     * it promises to build and exit(0) on — the maps artifact it reads is
-     * <perf.out>.maps — so say so instead of running the whole batch unprofiled
-     * with a selftest that never fired (its other preconditions: sf/perf/utab.c). */
-    g_skip_wtab = c->dangerously_skip_wtab;
-    if (!c->perf_out[0]) {
-        if (c->utab_selftest) {
-            error_report("sf-stacks: perf.utab_selftest needs perf.out — the maps "
-                         "artifact it builds the blob from lives at \"<perf.out>.maps\"");
-            exit(1);
-        }
-        return;
-    }
-
-    /* Tables before the arm, so the very first sample already has them. An upload
-     * only needs every vCPU out of KVM_RUN, and at machine_init_done none has ever
-     * entered. Unset is a legal configuration (the walk runs without the table);
-     * set-but-unusable is fatal — silently profiling with no table is exactly the
-     * "looks armed, isn't" failure this rig keeps paying for. */
-    if (c->kernel_wtab[0] && !sf_wtab_kernel_load(c->kernel_wtab)) {
-        exit(1);
-    }
-    /* plan 2026-07-29-02 T8.2: the user-space frame table union (SFUTAB3), one
-     * upload covering every binary the maps artifact knows about; see sf/perf/utab.h. */
-    if (!sf_uwtab_load(c->user_wtabs, c->perf_out, c->utab_selftest)) {
-        exit(1);
-    }
-    if (!sf_perf_arm(&req)) {
-        exit(1);
-    }
-
-    /* Triggers come last: the session — ring, tables, time origin — has to exist
-     * before anything can fire into it. perf.trig is a `;`-separated list of
-     * `sf_trig add` arguments, i.e. the scaffolding form of typing the verb, so
-     * there is one syntax and one parser rather than a privileged env for the
-     * timer and a monitor-only path for everything else. */
-    if (trig_s && *trig_s) {
-        g_auto(GStrv) specs = g_strsplit(trig_s, ";", 0);
-
-        for (char **p = specs; *p; p++) {
-            g_autofree char *cmd = NULL;
-
-            if (!**p) {
-                continue;
-            }
-            cmd = g_strdup_printf("add %s", *p);
-            if (!sf_stacks_trig_cmd(NULL, cmd)) {
-                error_report("sf-stacks: perf.trig: bad trigger \"%s\"", *p);
-                exit(1);
-            }
-        }
-        /* perf.trig_mask: 注册与启用是两件事。`add` 是「注册即启用」,所以先全注册完再按
-         * 掩码收一次 —— 这一趟晚些才要的触发器就此定义好、关着,等窗口到了用控制 pipe 的
-         * `m` 打开。没有它就只能运行时再 `add`,而 HMP 的增删要等下一个 checkpoint 才装进
-         * 硬件,一趟只在开头有一条边界的会话根本等不到。 */
-        g_trig_mask &= c->perf_trig_mask;
-        sf_stacks_triggers_apply();
-    }
 }

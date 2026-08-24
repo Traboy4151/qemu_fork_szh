@@ -60,9 +60,8 @@ typedef struct {
  *   vm.*     how the process/machine is built: time base, identity, pinning
  *   track.*  dirty tracking + the restore apply memcpy
  *   snap.*   snapshot / restore / cold-start
- *   perf.*   stack sampling / symbol tables / PMC
+ *   perf.*   restore timing + PMC
  *   shm.*    the sf-shm region
- *   dump.*   the guest /proc/<pid>/maps detour
  *   offer.*  the OFFER sink, i.e. bulk output from guest to host
  *   init.*   the batch of monitor commands run just before the guest starts
  */
@@ -214,46 +213,11 @@ static SfCfgItem sf_cfg_table[] = {
       .dst = &sf_cfg.tripwire_inject_at_drain,
       .help = "tooth: at the Nth drain — a process-wide counter that saves, restores and dirty-ring-full exits all advance, so N is not a restore number — host-write gpa 0x100000 through the memory API, which must trip the tripwire (drains count from 1, so 0 = off)" },
 
-    /* ---- perf.*: stack sampling / symbol tables / PMC. perf.out unset disarms
-     * the sampler and with it every perf.* row below except restore_time,
-     * guest_pmc and stall_pmc — those three hang off the restore timing path
-     * instead of off the sampler. ---- */
-    { .key = "perf.out", .type = SF_T_STR, .def = "", .runtime = false,
-      .dst = sf_cfg.perf_out, .cap = sizeof(sf_cfg.perf_out),
-      .help = "output path PREFIX (<out>.<pid>.sfstk per process, <out>.maps shared); empty = sampler disarmed. The .sfstk is opened O_EXCL, so re-running onto a prefix that already has one is fatal rather than an overwrite" },
-    { .key = "perf.trig", .type = SF_T_STR, .def = "", .runtime = false,
-      .dst = sf_cfg.perf_trig, .cap = sizeof(sf_cfg.perf_trig),
-      .help = "triggers armed at startup, ';'-separated `sf_trig add` argument lists (e.g. timer:997); empty = none at startup, HMP `sf_trig` can still add them once a session is open" },
-    { .key = "perf.trig_mask", .type = SF_T_U32, .def = "4294967295", .runtime = false,
-      .dst = &sf_cfg.perf_trig_mask,
-      .help = "which of perf.trig's triggers start ENABLED, one bit per registration order (default: all). Registering and enabling are separate things: a trigger the run needs later is defined here once, and the run flips it on with the control pipe's `m` when its window opens — that is how a session samples nothing during guest boot yet has the trigger ready. Bits past the registered count are ignored" },
-    { .key = "perf.frames", .type = SF_T_U32, .def = "0", .runtime = false,
-      .dst = &sf_cfg.perf_frames,
-      .help = "max stack frames walked per sample; a record's stacks share this pool (0 = the kernel's KVM_SF_STACK_MAX_FRAMES, currently 192; asking for more is refused and fatal)" },
-    { .key = "perf.ring", .type = SF_T_U32, .def = "0", .runtime = false,
-      .dst = &sf_cfg.perf_ring,
-      .help = "kernel-side sample ring capacity in entries, at most 1<<20 (0 = the kernel default, 16384; an entry is a few hundred bytes of non-swappable kernel memory, and over the max is fatal)" },
-    { .key = "perf.flush_ms", .type = SF_T_I64, .def = "100", .runtime = false,
-      .dst = &sf_cfg.perf_flush_ms, .min = 1,
-      .help = "milliseconds between host drains of the sample ring into the .sfstk file. Each drain empties the ring, so this is a poll period, not a bound on how long a sample sits there" },
-    { .key = "perf.ident", .type = SF_T_ENUM, .def = "exact", .runtime = false,
-      .dst = &sf_cfg.perf_ident, .vals = "exact|cached",
-      .help = "how a sampled user frame gets its process identity (needs perf.kernel_offsets): exact re-reads comm/tgid per sample and keys on (cr3, comm, tgid), so a recycled pgd can never inherit a stale name; cached keys on cr3 alone and skips those two guest reads, leaving that window to a flush at each restore" },
-    { .key = "perf.kernel_offsets", .type = SF_T_STR, .def = "", .runtime = false,
-      .dst = sf_cfg.kernel_offsets, .cap = sizeof(sf_cfg.kernel_offsets),
-      .help = "guest kernel struct offsets (vmlinux.sfkoff); empty = no process identity, set-but-broken is fatal" },
-    { .key = "perf.kernel_wtab", .type = SF_T_STR, .def = "", .runtime = false,
-      .dst = sf_cfg.kernel_wtab, .cap = sizeof(sf_cfg.kernel_wtab),
-      .help = "kernel-side frame table blob; empty = FP-chain only, set-but-broken is fatal" },
-    { .key = "perf.user_wtabs", .type = SF_T_STR, .def = "", .runtime = false,
-      .dst = sf_cfg.user_wtabs, .cap = sizeof(sf_cfg.user_wtabs),
-      .help = "per-binary user frame-table dir, unioned into one SFUTAB3 upload. It needs <perf.out>.maps to already exist, and when that is missing it only warns and leaves user frames on FP-chain only" },
-    { .key = "perf.dangerously_skip_wtab", .type = SF_T_BOOL, .def = "0", .runtime = false,
-      .dst = &sf_cfg.dangerously_skip_wtab,
-      .help = "run the sampler with NO frame table. Without a table the walk is pure frame-pointer, and pure FP cannot see the caller of a function whose prologue has not pushed %rbp yet — a breakpoint at a function entry silently loses exactly one frame, and the resulting stacks look completely normal. Set this only for arms that deliberately measure the tableless walk" },
-    { .key = "perf.utab_selftest", .type = SF_T_BOOL, .def = "0", .runtime = false,
-      .dst = &sf_cfg.utab_selftest,
-      .help = "selftest: once the user frame table has actually been synthesised — so perf.user_wtabs, perf.out and the maps file must all be in place — hexdump it to stdout and exit(0)" },
+    /* ---- perf.*: restore timing + PMC. The stack SAMPLER has no keys here: arming
+     * it, uploading frame tables and registering triggers are all things a command
+     * can do at run time, so a boot-only key would just be a shortcut for "do this
+     * before the guest starts" — which is what init.script is (plan 2026-08-24-01
+     * T3/T7). These three hang off the restore timing path, not off the sampler. ---- */
     { .key = "perf.guest_pmc", .type = SF_T_BOOL, .def = "0", .runtime = false,
       .dst = &sf_cfg.guest_pmc,
       .help = "needs perf.restore_time: the guest PMC group swaps its insns slot for Zen3 ls_tablewalker.dside, splitting DRAM fill into walk vs data (it keeps landing in the insns field — relabel offline)" },
@@ -275,15 +239,6 @@ static SfCfgItem sf_cfg_table[] = {
     { .key = "shm.save", .type = SF_T_BOOL, .def = "0", .runtime = false,
       .dst = &sf_cfg.shm_save,
       .help = "on the way out, write the experiment segment (only that — the HEADER and the control segment must not cross time) back to <snap.private_dir>/shm.buf. With no private dir it merely reports that it did not: an exit hook must not abort" },
-
-    /* ---- dump.*: the guest /proc/<pid>/maps detour that gives user frames
-     * their binaries. Rides the OFFER path, so offer.max_bytes bounds it. ---- */
-    { .key = "dump.maps", .type = SF_T_BOOL, .def = "0", .runtime = false,
-      .dst = &sf_cfg.maps_dump,
-      .help = "enable the detour that makes the guest dump /proc/<pid>/maps (needs perf.out + dump.maps_fp). It skips the dump entirely when the cached one already matches the fingerprint, and the host `D` command can ask for a fresh one at any time" },
-    { .key = "dump.maps_fp", .type = SF_T_STR, .def = "", .runtime = false,
-      .dst = sf_cfg.maps_fp, .cap = sizeof(sf_cfg.maps_fp),
-      .help = "opaque fingerprint the maps cache is keyed on; the caller computes it, this side only compares — a mismatch is fatal, never a silent reuse and never a silent re-dump" },
 
     /* ---- offer.*: the OFFER sink — bulk output handed from guest to host. ---- */
     { .key = "offer.dir", .type = SF_T_STR, .def = "", .runtime = true,
@@ -544,9 +499,8 @@ static void load_file(const char *path)
 }
 
 /* $SF_CONF_OVERRIDE: the same `k = v` lines, newline-separated. Newline rather
- * than spaces or ';' because knob values contain both (perf.trig is a ';'-list
- * of space-separated trigger specs), and a separator that can appear inside a
- * value is a silent truncation waiting to happen. */
+ * than spaces or ';' because a knob value can contain both, and a separator that
+ * can appear inside a value is a silent truncation waiting to happen. */
 static void load_env_override(void)
 {
     const char *env = getenv("SF_CONF_OVERRIDE");
@@ -611,8 +565,6 @@ void sf_config_load(void)
                       SF_ROOT_BACKING_ANON != 1);               /* snap.root_backing */
     QEMU_BUILD_BUG_ON(SF_PREFAULT_OFF != 0 || SF_PREFAULT_DIFF != 1 ||
                       SF_PREFAULT_STORE != 2 || SF_PREFAULT_LIVE != 3); /* snap.prefault */
-    QEMU_BUILD_BUG_ON(SF_IDENT_EXACT != 0 || SF_IDENT_CACHED != 1);     /* perf.ident */
-
     sf_config_assert_no_sf_env();
     for (size_t i = 0; i < ARRAY_SIZE(sf_cfg_table); i++) {
         /* The table's own defaults must parse — a typo there is a build bug. */

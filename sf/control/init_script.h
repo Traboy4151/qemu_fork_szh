@@ -37,8 +37,8 @@
 /* Run init.script, then push the trigger registry to the hardware (the script's
  * `sf_trig` lines edit the registry; this is the boundary that installs it —
  * see sf_stacks_triggers_apply). No-op when the key is unset. Call at the end of
- * machine_done, after sf_stacks_init and sf_dump_init: a line may add to what
- * those set up, and the conf path has to be finished before it does. */
+ * machine_done, once the devices and the control plane are up: the lines address
+ * a built machine (upload into KVM, arm a session, register triggers). */
 void sf_init_script_run(void);
 
 #endif /* SF_CONTROL_INIT_SCRIPT_H */

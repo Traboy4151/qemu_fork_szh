@@ -128,7 +128,7 @@ static GPtrArray *parse_maps(char *text, const char *path)
     return comms;
 }
 
-/* ---- per-binary table assets: <perf.user_wtabs><guest-path>.sfwtab + .meta ---- */
+/* ---- per-binary table assets: <dir><guest-path>.sfwtab + .meta ---- */
 
 typedef struct {
     uint32_t   idx;               /* position in the table directory */
@@ -233,7 +233,7 @@ static gint route_cmp(gconstpointer pa, gconstpointer pb)
 
 /* Assemble the SFUTAB3 blob from the parsed comms + resolved table cache. Returns
  * a GByteArray the caller owns, or NULL if not one route resolved to a table
- * (nothing to upload — same "legal off" outcome as an empty perf.user_wtabs). */
+ * (nothing to upload — same "legal off" outcome as never running the verb). */
 static GByteArray *build_utab(const char *dir, GPtrArray *comms)
 {
     GHashTable *table_cache = g_hash_table_new_full(g_str_hash, g_str_equal,
@@ -341,7 +341,7 @@ static GByteArray *build_utab(const char *dir, GPtrArray *comms)
 
 static void utab_selftest_dump(GByteArray *blob)
 {
-    printf("sf-utab: perf.utab_selftest — %u byte blob, hexdump:\n", blob->len);
+    printf("sf-utab: utab_selftest — %u byte blob, hexdump:\n", blob->len);
     for (guint i = 0; i < blob->len; i += 16) {
         printf("%08x:", i);
         for (guint j = i; j < i + 16 && j < blob->len; j++) {
@@ -369,16 +369,15 @@ bool sf_uwtab_load(const char *dir, const char *out, bool selftest)
     GError *err = NULL;
     int r;
 
-    /* perf.utab_selftest promises "build the blob, hexdump it, exit(0)". Each
+    /* `sf_perf utab_selftest` promises "build the blob, hexdump it, exit(0)". Each
      * early return below is a run that would instead go on WITHOUT the blob, i.e.
      * report success from a selftest that never ran, so under the selftest they
      * are failures that name the missing precondition. (The output prefix is the
-     * fourth one; the caller checks it — sf_stacks_init returns before calling
-     * us, and `sf_perf utab_selftest` refuses without an armed session.) */
+     * fourth one, and the verb refuses without an armed session.) */
     if (!dir[0]) {
         if (selftest) {
             error_report("sf-utab: the utab selftest needs a table directory "
-                         "(perf.user_wtabs) — there is nothing to build a blob from");
+                         "(`sf_perf utab_selftest <dir>`) — there is nothing to build a blob from");
             return false;
         }
         return true;   /* legal: no per-binary tables this run, same as an unset kernel table */

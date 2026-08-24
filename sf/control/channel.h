@@ -49,8 +49,8 @@ typedef enum {
      * NEXT boundary's 'c', not an immediate ack. */
     SF_CTL_DUMP     = 'D',
     /* Perf trigger switching (sf/perf/stacks.h): arg = the ENABLE MASK, bit i =
-     * registered slot i. The triggers themselves are pre-registered (perf.trig,
-     * or HMP `sf_trig add`) because a definition is heavy and rare; what crosses
+     * registered slot i. The triggers themselves are registered by `sf_trig add`
+     * (an init script line, or HMP) because a definition is heavy and rare; what crosses
      * the pipe is the cheap frequent half. Handled on the parked vCPU and pushed
      * to the hardware THERE — that is the one context a per-vCPU debug-register
      * ioctl can run in, so unlike an HMP edit this one is in effect by the time
@@ -120,7 +120,7 @@ typedef enum {
     SF_ERR_PROMOTE_FAILED,
     SF_ERR_BAD_COMMAND,
     SF_ERR_BAD_FRAME,
-    SF_ERR_DUMP_NOT_ENABLED, /* `D` without dump.maps: nowhere to put the payload */
+    SF_ERR_DUMP_NOT_ENABLED, /* `D` with no `sf_dump maps`: nowhere to put the payload */
     /* `m` asked for more enabled breakpoint triggers than there are debug
      * registers (KVM_SF_TRIG_MAX). Refused whole — arming an arbitrary four of
      * them would be a profile of something nobody asked for. */

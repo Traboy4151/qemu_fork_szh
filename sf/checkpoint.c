@@ -43,8 +43,8 @@
 #include "sf/snap/node.h"      /* sf_active */
 #include "sf/shm.h"            /* sf_shm_setup / sf_shm_stamp_header */
 #include "sf/track/tracker.h"  /* sf_track_validate + arena presetup at startup */
-#include "sf/perf/stacks.h"    /* sf_stacks_init: guest stack sampler sink */
-#include "sf/dump.h"           /* sf_dump_init / sf_dump_offer_hint: the dump detour */
+#include "sf/perf/stacks.h"    /* sf_stacks_triggers_apply / perf marks */
+#include "sf/dump.h"           /* sf_dump_offer_hint: the dump detour */
 #include "sf/exec.h"           /* sf_exec_init: the exec detour's exit check */
 
 /* sf_cp reply readback for the standalone (TCG) path: snapshot/restore/cold-start
@@ -297,20 +297,13 @@ static void sf_cp_machine_done(Notifier *n, void *unused)
      * absent the port keeps its standalone guest-driven behavior. */
     sf_control_init();
 
-    /* Guest stack sampler (plan 2026-07-25-01): off unless perf.out is set. */
-    sf_stacks_init();
-
-    /* The dump detour's enable knob (plan 07-29-01 T3). After sf_stacks_init: a
-     * dump-window has to be able to reach an already-armed sampler. */
-    sf_dump_init();
     sf_exec_init();
 
-    /* init.script: the run's remaining settings, as monitor command lines (plan
-     * 2026-08-24-01 T3). Last, and after the conf-driven setup above, because a
-     * line may add to what that established — and because this is the moment the
-     * whole file exists for: the vCPU has never entered KVM_RUN, so a per-vCPU
-     * ioctl (breakpoint triggers) lands right here instead of waiting for a
-     * checkpoint boundary. */
+    /* init.script: the run's sampling / dump settings, as monitor command lines (plan
+     * 2026-08-24-01 T3/T7 — the stack sampler and the maps detour have no conf keys of
+     * their own any more). This is the moment the whole file exists for: the vCPU has
+     * never entered KVM_RUN, so a per-vCPU ioctl (breakpoint triggers) lands right here
+     * instead of waiting for a checkpoint boundary. */
     sf_init_script_run();
 
     /* sf-shm region: on the setup/builder run (no boot cold-start) establish the

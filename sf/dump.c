@@ -10,7 +10,6 @@
 #include "system/kvm.h"            /* kvm_enabled */
 #include "hw/core/cpu.h"           /* current_cpu */
 #include "sf/dump.h"
-#include "sf/control/config.h"   /* dump.maps / dump.maps_fp */
 #include "sf/shm.h"
 #include "sf/checkpoint.h"         /* sf_checkpoint_restore */
 #include "sf/offer.h"              /* sf_offer_read_desc / sf_offer_read_guest */
@@ -19,13 +18,13 @@
 #include "sf/control/gate.h"       /* sf_gate_resume_boundary / sf_restore_fail */
 #include "sf/perf/stacks.h"        /* sf_stacks_dump_window / sf_stacks_out */
 
-/* dump.maps is now a bare boolean (plan 07-29-02 T5「定案的形状」 —— "sf map dump 这个
- * 环境变量有歧义…我觉得应该单独一个 allow guest dump 的环境变量"); the artifact no longer
- * takes its own path, it lands beside the perf sampler's output. g_maps_path/g_fp_path
- * are NULL when disabled. */
-static char *g_maps_path;       /* "<perf.out>.maps" */
-static char *g_fp_path;         /* "<perf.out>.maps.fp" */
-static char *g_fp_value;        /* dump.maps_fp, opaque to this file */
+/* The detour is enabled by one command carrying one fingerprint (plan 07-29-02 T5
+ * 「定案的形状」 —— "sf map dump 这个环境变量有歧义…我觉得应该单独一个 allow guest dump
+ * 的环境变量"); the artifact takes no path of its own, it lands beside the perf
+ * sampler's output. g_maps_path/g_fp_path are NULL when disabled. */
+static char *g_maps_path;       /* "<session prefix>.maps" */
+static char *g_fp_path;         /* "<session prefix>.maps.fp" */
+static char *g_fp_value;        /* the cache fingerprint, opaque to this file */
 static bool g_cache_hit;        /* an existing artifact's fingerprint already matches */
 
 /* The dump-window: set when the task goes out, cleared when the guest's answering
@@ -56,7 +55,7 @@ void sf_dump_request(uint32_t node_id)
         /* Enabled but there is no region: the task word has nowhere to go and the
          * guest could never stage its answer's (VA,len) descriptor either. A config
          * contradiction, not a degraded run. */
-        error_report("sf-dump: dump.maps is set but there is no sf-shm region");
+        error_report("sf-dump: the maps detour is enabled but there is no sf-shm region");
         exit(1);
     }
     if (g_window_open) {
@@ -86,7 +85,7 @@ void sf_dump_offer_hint(uint32_t node_id)
         return;   /* the hint is a hint: no perf, no dump, and the guest cannot tell */
     }
     if (g_cache_hit) {
-        return;   /* maps already valid for this dump.maps_fp — nothing to refresh;
+        return;   /* maps already valid for this fingerprint — nothing to refresh;
                    * `D` remains available for an explicit re-dump. */
     }
     sf_dump_request(node_id);
@@ -280,9 +279,7 @@ static void sf_dump_exit_check(Notifier *n, void *unused)
 static Notifier sf_dump_exit_notifier = { .notify = sf_dump_exit_check };
 
 /* Enable the detour: @fp is the cache fingerprint, opaque here (the caller
- * computes it from rootfs cpio hash + topology + binary set). One landing site
- * for the conf keys (sf_dump_init) and the `sf_dump maps <fp>` command — same
- * cache rules, same fail-loud, whichever asked. */
+ * computes it from rootfs cpio hash + topology + binary set). */
 static bool sf_dump_enable(const char *fp)
 {
     const char *out = sf_stacks_out();
@@ -353,17 +350,8 @@ static bool sf_dump_enable(const char *fp)
     return true;
 }
 
-void sf_dump_init(void)
-{
-    if (!sf_config()->maps_dump) {
-        return;   /* disabled */
-    }
-    if (!sf_dump_enable(sf_config()->maps_fp)) {
-        exit(1);
-    }
-}
-
-/* `sf_dump maps <fp>` — the run-time form of dump.maps + dump.maps_fp. */
+/* `sf_dump maps <fp>` — THE way to enable the detour (an init script line, i.e.
+ * before the guest's first instruction, or a human at the monitor). */
 bool sf_dump_cmd(const char *args)
 {
     g_autofree char *line = g_strdup(args ?: "");

@@ -30,7 +30,7 @@
 #define SF_EXEC_H
 
 /* Register the exit check (a detour still in flight at exit is a fail-loud).
- * Call once at machine_init_done, beside sf_dump_init — sf/checkpoint.c. */
+ * Call once at machine_init_done — sf/checkpoint.c. */
 void sf_exec_init(void);
 
 /* Stage the request: control word + in-flight flag; @node_id is where the closing

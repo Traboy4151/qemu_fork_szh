@@ -53,7 +53,7 @@ typedef enum {
     SF_PREFAULT_LIVE,    /* + the live MAP_PRIVATE range */
 } SfPrefault;
 
-/* perf.ident: how a sampled user frame's process identity is resolved. */
+/* `sf_perf arm ident=`: how a sampled user frame's process identity is resolved. */
 typedef enum { SF_IDENT_EXACT = 0, SF_IDENT_CACHED } SfIdentMode;
 
 typedef struct {
@@ -114,19 +114,10 @@ typedef struct {
     unsigned      tripwire_abort;      /* 0 = count + log, 1 = abort */
     int64_t       tripwire_inject_at_drain;      /* 0 = off (drains count from 1) */
 
-    /* perf.* — sampling / symbol tables / PMC */
-    char          perf_out[1024];      /* path PREFIX: <out>.<pid>.sfstk, <out>.maps */
-    char          perf_trig[1024];
-    uint32_t      perf_trig_mask;
-    uint32_t      perf_frames;
-    uint32_t      perf_ring;
-    int64_t       perf_flush_ms;
-    SfIdentMode   perf_ident;
-    char          kernel_offsets[1024];
-    char          kernel_wtab[1024];
-    char          user_wtabs[1024];
-    bool          dangerously_skip_wtab;
-    bool          utab_selftest;
+    /* perf.* — restore timing + PMC. The SAMPLER has no conf keys: arming it,
+     * uploading frame tables and registering triggers are all things a command can
+     * do at run time, so they live in the init script instead (sf/control/init_script.h,
+     * plan 2026-08-24-01 T3/T7). */
     bool          guest_pmc;
     bool          stall_pmc;
     bool          restore_time;        /* the sf-time: line + the PMC groups */
@@ -135,8 +126,6 @@ typedef struct {
     uint32_t      shm_exp_pages;
     bool          shm_no_remap;
     bool          shm_save;
-    bool          maps_dump;
-    char          maps_fp[256];
     uint32_t      offer_max_bytes;
     uint32_t      worker_id;
     bool          mlock;               /* the host launcher pinned guest RAM */
