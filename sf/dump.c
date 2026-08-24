@@ -299,7 +299,7 @@ static bool sf_dump_enable(const char *fp)
     if (!out[0]) {
         error_report("sf-dump: the maps detour needs an armed perf session — the "
                      "artifact lands at \"<out>.maps\" (sf/perf/stacks.h), which has "
-                     "nowhere to go without one (perf.out, or `sf_perf arm out=`)");
+                     "nowhere to go without one (`sf_perf arm out=<prefix>`)");
         return false;
     }
     /* Maps are byte-for-byte stable across boots ⇒ cached and reused; a fingerprint
@@ -335,8 +335,8 @@ static bool sf_dump_enable(const char *fp)
         }
         g_strstrip(have_fp);
         if (strcmp(have_fp, fp)) {
-            error_report("sf-dump: maps cache at %s does not match dump.maps_fp (stored "
-                         "\"%s\" vs current \"%s\") — the rootfs/topology/binaries "
+            error_report("sf-dump: maps cache at %s does not match the fingerprint asked "
+                         "for (stored \"%s\" vs current \"%s\") — the rootfs/topology/binaries "
                          "changed since it was taken; remove it and let this run "
                          "re-dump, don't silently reuse or resample",
                          g_maps_path, have_fp, fp);

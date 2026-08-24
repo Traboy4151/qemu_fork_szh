@@ -310,10 +310,10 @@ static void sf_wtab_required_or_die(void)
     if (g_skip_wtab) {
         return;
     }
-    miss = !g_wtab_kernel_loaded             ? "内核帧表(perf.kernel_wtab)"
-         : !sf_uwtab_loaded()                ? "用户帧表(perf.user_wtabs)"
+    miss = !g_wtab_kernel_loaded             ? "内核帧表(sf_perf wtab kernel)"
+         : !sf_uwtab_loaded()                ? "用户帧表(sf_perf wtab user)"
          : g_ident_mode == KVM_SF_IDENT_OFF  ? "进程身份要的 guest 结构偏移"
-                                               "(perf.kernel_offsets)" : NULL;
+                                               "(sf_perf arm koff=)" : NULL;
     if (!miss) {
         return;
     }
@@ -321,8 +321,7 @@ static void sf_wtab_required_or_die(void)
                  "走查退成纯 FP,断点打在函数入口的那条栈会静默少一帧(调用者的返回地址在 "
                  "[rsp] 上、不在 BP 链上),而榜上每一帧都还是正常函数名。"
                  "内核表与用户表都由 tools/sf/trace 的 sf-wtab 出(用户表走 `--batch`,"
-                 "它还要 <perf.out>.maps,"
-                 "由一趟只开 dump.maps 的预跑产出);"
+                 "它还要 <会话前缀>.maps,由一趟 `sf_dump maps <指纹>` 的预跑产出);"
                  "确实要量无表走查就显式给 `sf_perf arm … dangerously_skip_wtab=1`", miss);
     exit(1);
 }
