@@ -6,7 +6,7 @@
 #include "qemu/error-report.h"
 #include "system/kvm.h"
 #include "sf/perf/utab.h"
-#include "sf/control/config.h"   /* perf.user_wtabs / perf.out / perf.utab_selftest */
+#include "sf/perf/stacks.h"      /* sf_stacks_skip_wtab: 豁免跟着采样会话走 */
 
 /* SFWTAB5 wire numbers come from sf-wtab.h, which is generated from the one Rust
  * definition (tools/sf/wire) and copied here — never hand-edit it; smoke's
@@ -390,13 +390,13 @@ bool sf_uwtab_load(const char *dir, const char *out, bool selftest)
                          "and %s does not exist", maps_path);
             return false;
         }
-        if (!sf_config()->dangerously_skip_wtab) {
+        if (!sf_stacks_skip_wtab()) {
             /* 人类拍板 2026-08-18:装了表却没有 maps = 用户帧照样退回纯 FP,和压根没装表
              * 一样坏,而且更隐蔽(配置上看着装了)。所以这里也 fail-stop,同一个开关放行。 */
             error_report("sf-utab: 给了用户帧表目录,但 %s 不存在 —— 用户表要按 maps "
                          "路由到每个二进制,没有它用户帧就退回纯 FP(断点打在函数入口的栈会"
-                         "静默少一帧)。打开 dump.maps=1 并给 dump.maps_fp,或显式给 "
-                         "perf.dangerously_skip_wtab=1", maps_path);
+                         "静默少一帧)。先跑一趟 `sf_dump maps <指纹>` 采它,或显式给 "
+                         "`sf_perf arm … dangerously_skip_wtab=1`", maps_path);
             return false;
         }
         fprintf(stderr, "sf-utab: no maps at %s, user frames FP only this run\n",

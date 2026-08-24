@@ -59,6 +59,11 @@ static char       g_out[1024];
  * 每个上传成功处置一下位,闸就与来路无关。用户表那半边的位住 sf/perf/utab.c
  * (sf_uwtab_loaded()),身份偏移那半边就是 g_ident_mode 本身。 */
 static bool       g_wtab_kernel_loaded;
+/* 这一趟的采样会话明说「我知道没帧表,照采」(`sf_perf arm dangerously_skip_wtab=1`)。
+ * 豁免跟着采样会话走:它是会话级策略,arm 那一发是它唯一的落点。读它的两处 ——
+ * sf_wtab_required_or_die() 与 sf/perf/utab.c 的「有表目录却没有 maps」那道 —— 都经
+ * sf_stacks_skip_wtab()。 */
+static bool       g_skip_wtab;
 
 /* plan 2026-08-09-01 S2d: the trigger REGISTRY. Defining a trigger is rare and
  * heavy (an address plus a collector description); switching one on and off is
@@ -302,7 +307,7 @@ static void sf_wtab_required_or_die(void)
 {
     const char *miss;
 
-    if (sf_config()->dangerously_skip_wtab) {
+    if (g_skip_wtab) {
         return;
     }
     miss = !g_wtab_kernel_loaded             ? "内核帧表(perf.kernel_wtab)"
@@ -318,7 +323,7 @@ static void sf_wtab_required_or_die(void)
                  "内核表与用户表都由 tools/sf/trace 的 sf-wtab 出(用户表走 `--batch`,"
                  "它还要 <perf.out>.maps,"
                  "由一趟只开 dump.maps 的预跑产出);"
-                 "确实要量无表走查就显式给 perf.dangerously_skip_wtab=1", miss);
+                 "确实要量无表走查就显式给 `sf_perf arm … dangerously_skip_wtab=1`", miss);
     exit(1);
 }
 
@@ -1229,6 +1234,7 @@ typedef struct {
     uint32_t    frames;     /* 0 = the kernel's cap */
     uint32_t    ring;       /* 0 = 16384 */
     int64_t     flush_ms;
+    bool        skip_wtab;  /* 明说「没帧表也照采」,见 g_skip_wtab */
 } SfPerfArmReq;
 
 static bool sf_perf_arm(const SfPerfArmReq *req)
@@ -1265,6 +1271,7 @@ static bool sf_perf_arm(const SfPerfArmReq *req)
         error_report("sf-stacks: output prefix too long (>= %zu)", sizeof(g_out));
         return false;
     }
+    g_skip_wtab = req->skip_wtab;
     arm.on = 1;
     arm.max_frames = req->frames;
     arm.ring_cap = req->ring;
@@ -1355,6 +1362,11 @@ const char *sf_stacks_out(void)
     return g_out;
 }
 
+bool sf_stacks_skip_wtab(void)
+{
+    return g_skip_wtab;
+}
+
 /* `<key>=<value>` → the value, or NULL when @a is not that key. */
 static const char *sf_kv(const char *a, const char *key)
 {
@@ -1364,7 +1376,8 @@ static const char *sf_kv(const char *a, const char *key)
 /* `sf_perf` — the run-time form of the session settings (plan 2026-08-24-01 T3).
  * An init script line and a monitor command are the same thing at two moments,
  * so both come through here:
- *   arm out=<prefix> [frames=N] [ring=N] [flush_ms=N] [ident=exact|cached] [koff=<path>]
+ *   arm out=<prefix> [frames=N] [ring=N] [flush_ms=N] [ident=exact|cached]
+ *       [koff=<path>] [dangerously_skip_wtab=1]
  *   wtab kernel <path> | wtab user <dir>
  *   flush
  *   utab_selftest <dir>
@@ -1384,8 +1397,9 @@ bool sf_stacks_perf_cmd(const char *args)
     }
     if (w->len == 0) {
         error_report("sf_perf: arm out=<prefix> [frames=N] [ring=N] [flush_ms=N] "
-                     "[ident=exact|cached] [koff=<path>] | wtab kernel <path> "
-                     "| wtab user <dir> | utab_selftest <dir> | flush");
+                     "[ident=exact|cached] [koff=<path>] [dangerously_skip_wtab=1] "
+                     "| wtab kernel <path> | wtab user <dir> | utab_selftest <dir> "
+                     "| flush");
         return false;
     }
     verb = g_ptr_array_index(w, 0);
@@ -1409,6 +1423,16 @@ bool sf_stacks_perf_cmd(const char *args)
                     req.ident = SF_IDENT_CACHED;
                 } else {
                     error_report("sf_perf: ident=%s invalid (exact|cached)", v);
+                    return false;
+                }
+            } else if ((v = sf_kv(a, "dangerously_skip_wtab="))) {
+                /* 无表走查是**知情选择**,不是回退:没有帧表时断点打在函数入口的那条栈会
+                 * 静默少一帧,而榜上每一帧都还是正常函数名。所以只认 0/1,不认「像真值的
+                 * 任意串」。 */
+                if (!strcmp(v, "1")) {
+                    req.skip_wtab = true;
+                } else if (strcmp(v, "0")) {
+                    error_report("sf_perf: dangerously_skip_wtab=%s invalid (0|1)", v);
                     return false;
                 }
             } else if ((v = sf_kv(a, "frames=")) || (v = sf_kv(a, "ring=")) ||
@@ -1500,7 +1524,8 @@ void sf_stacks_init(void)
     const SfConfig *c = sf_config();
     SfPerfArmReq req = { .out = c->perf_out, .koff = c->kernel_offsets,
                          .ident = c->perf_ident, .frames = c->perf_frames,
-                         .ring = c->perf_ring, .flush_ms = c->perf_flush_ms };
+                         .ring = c->perf_ring, .flush_ms = c->perf_flush_ms,
+                         .skip_wtab = c->dangerously_skip_wtab };
     const char *trig_s = c->perf_trig;
 
     /* The output file IS the session: no path, nothing to open, no ring. Triggers
@@ -1509,6 +1534,7 @@ void sf_stacks_init(void)
      * it promises to build and exit(0) on — the maps artifact it reads is
      * <perf.out>.maps — so say so instead of running the whole batch unprofiled
      * with a selftest that never fired (its other preconditions: sf/perf/utab.c). */
+    g_skip_wtab = c->dangerously_skip_wtab;
     if (!c->perf_out[0]) {
         if (c->utab_selftest) {
             error_report("sf-stacks: perf.utab_selftest needs perf.out — the maps "

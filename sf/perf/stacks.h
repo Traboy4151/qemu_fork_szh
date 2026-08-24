@@ -220,7 +220,8 @@ void sf_stacks_init(void);
 
 /* `sf_perf` — the same session settings as commands, for an init script line
  * (sf/control/init_script.h) or a human at the monitor:
- *   arm out=<prefix> [frames=N] [ring=N] [flush_ms=N] [ident=exact|cached] [koff=<path>]
+ *   arm out=<prefix> [frames=N] [ring=N] [flush_ms=N] [ident=exact|cached]
+ *       [koff=<path>] [dangerously_skip_wtab=1]
  *   wtab kernel <path> | wtab user <dir>
  *   utab_selftest <dir>
  * Same uploads, same validation and same arm the conf keys go through — the two
@@ -232,6 +233,12 @@ bool sf_stacks_perf_cmd(const char *args);
  * Whatever lands an artifact beside the session reads this rather than perf.out:
  * an armed-by-command session has no conf key to read. */
 const char *sf_stacks_out(void);
+
+/* Did this session arm with `dangerously_skip_wtab=1`, i.e. "I know there is no
+ * frame table, sample anyway"? The exemption is session-level policy and rides the
+ * arm, so both places that honour it (the trigger gate here, the "tables but no
+ * maps" refusal in sf/perf/utab.c) read it from here. */
+bool sf_stacks_skip_wtab(void);
 
 /* Disarm, drain the kernel ring one last time, report the counters, write the
  * trailer and close the file. Returns false if there was nothing open — the
