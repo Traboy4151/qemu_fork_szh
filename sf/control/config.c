@@ -228,7 +228,7 @@ static SfCfgItem sf_cfg_table[] = {
       .help = "which of perf.trig's triggers start ENABLED, one bit per registration order (default: all). Registering and enabling are separate things: a trigger the run needs later is defined here once, and the run flips it on with the control pipe's `m` when its window opens — that is how a session samples nothing during guest boot yet has the trigger ready. Bits past the registered count are ignored" },
     { .key = "perf.frames", .type = SF_T_U32, .def = "0", .runtime = false,
       .dst = &sf_cfg.perf_frames,
-      .help = "max stack frames walked per sample, 1..64 (0 = the kernel's KVM_SF_STACK_MAX_FRAMES, which is that same 64; asking for more is refused and fatal)" },
+      .help = "max stack frames walked per sample; a record's stacks share this pool (0 = the kernel's KVM_SF_STACK_MAX_FRAMES, currently 192; asking for more is refused and fatal)" },
     { .key = "perf.ring", .type = SF_T_U32, .def = "0", .runtime = false,
       .dst = &sf_cfg.perf_ring,
       .help = "kernel-side sample ring capacity in entries, at most 1<<20 (0 = the kernel default, 16384; an entry is a few hundred bytes of non-swappable kernel memory, and over the max is fatal)" },

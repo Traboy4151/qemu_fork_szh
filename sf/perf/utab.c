@@ -381,6 +381,13 @@ static void utab_selftest_dump(GByteArray *blob)
     fflush(stdout);
 }
 
+static bool g_uwtab_loaded;
+
+bool sf_uwtab_loaded(void)
+{
+    return g_uwtab_loaded;
+}
+
 void sf_uwtab_init(void)
 {
     const char *dir = sf_config()->user_wtabs;
@@ -465,5 +472,6 @@ void sf_uwtab_init(void)
         }
         exit(1);
     }
+    g_uwtab_loaded = true;
     g_byte_array_unref(blob);
 }

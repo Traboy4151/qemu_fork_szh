@@ -34,7 +34,12 @@
 #define SF_PERF_UTAB_H
 
 /* Call after the kernel frame table upload and before KVM_SF_PERF_ARM in
- * sf_stacks_init() — KVM only accepts a frame-table upload while disarmed. */
+ * sf_stacks_init(), so the first sample can already route. */
 void sf_uwtab_init(void);
+
+/* Is a union blob actually installed in KVM? sf_stacks_init's fail-stop gate
+ * judges load state rather than "perf.user_wtabs was set" — several paths above
+ * legally set the key and still upload nothing. */
+bool sf_uwtab_loaded(void);
 
 #endif /* SF_PERF_UTAB_H */

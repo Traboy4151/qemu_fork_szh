@@ -49,6 +49,11 @@ static uint64_t   g_ident_miss;
 static uint64_t   g_ident_misattrib;
 static uint64_t   g_ident_no_anchor;
 static uint32_t   g_ident_mode;   /* KVM_SF_IDENT_* as armed */
+/* 内核帧表装进 KVM 没有。这是 sf_wtab_required_or_die() 的判据之一 —— 判**装载状态**,
+ * 不判 conf 键给没给:表有两条来路(conf 与控制通道),而 QEMU 是它们唯一的汇合点,所以
+ * 每个上传成功处置一下位,闸就与来路无关。用户表那半边的位住 sf/perf/utab.c
+ * (sf_uwtab_loaded()),身份偏移那半边就是 g_ident_mode 本身。 */
+static bool       g_wtab_kernel_loaded;
 
 /* plan 2026-08-09-01 S2d: the trigger REGISTRY. Defining a trigger is rare and
  * heavy (an address plus a collector description); switching one on and off is
@@ -274,7 +279,11 @@ void sf_stacks_triggers_apply(void)
  * 上传成功、日志照样打「N tables M bytes」,却一次都查不到(实撞 plan 2026-08-18-02 S5)。
  *
  * **表的内容覆盖不全不在射程内**(人类:那个我们无能为力):`.eh_frame` 覆盖不到的地方
- * 走查退回纯 FP,那是能力边界,这里不看。 */
+ * 走查退回纯 FP,那是能力边界,这里不看。
+ *
+ * **判的是三样东西装进 KVM 没有**,不是 conf 键给没给。给了键却没装成的路径是有的
+ * (用户表:maps 里一个二进制都解析不到具体表),那种趟走查照样退回纯 FP,闸必须照拦;
+ * 而装载状态与来路无关,conf 与控制通道两条路同一道闸。 */
 static void sf_wtab_required_or_die(void)
 {
     const char *miss;
@@ -282,15 +291,16 @@ static void sf_wtab_required_or_die(void)
     if (sf_config()->dangerously_skip_wtab) {
         return;
     }
-    miss = !sf_config()->kernel_wtab[0]    ? "perf.kernel_wtab"
-         : !sf_config()->user_wtabs[0]     ? "perf.user_wtabs"
-         : !sf_config()->kernel_offsets[0] ? "perf.kernel_offsets" : NULL;
+    miss = !g_wtab_kernel_loaded             ? "内核帧表(perf.kernel_wtab)"
+         : !sf_uwtab_loaded()                ? "用户帧表(perf.user_wtabs)"
+         : g_ident_mode == KVM_SF_IDENT_OFF  ? "进程身份要的 guest 结构偏移"
+                                               "(perf.kernel_offsets)" : NULL;
     if (!miss) {
         return;
     }
-    error_report("sf-stacks: %s 没给,但这一趟要装触发器 —— 采样必须装帧表。没有表时走查退成"
-                 "纯 FP,断点打在函数入口的那条栈会静默少一帧(调用者的返回地址在 [rsp] 上、"
-                 "不在 BP 链上),而榜上每一帧都还是正常函数名。"
+    error_report("sf-stacks: %s 没装进 KVM,但这一趟要装触发器 —— 采样必须装帧表。没有表时"
+                 "走查退成纯 FP,断点打在函数入口的那条栈会静默少一帧(调用者的返回地址在 "
+                 "[rsp] 上、不在 BP 链上),而榜上每一帧都还是正常函数名。"
                  "内核表与用户表都由 tools/sf/binscan 的 sf-wtab 出(用户表走 `--batch`,"
                  "它还要 <perf.out>.maps,"
                  "由一趟只开 dump.maps 的预跑产出);"
@@ -1184,12 +1194,13 @@ void sf_stacks_init(void)
         exit(1);
     }
 
-    /* plan 2026-07-28-02: upload the frame table before arming (KVM refuses it
-     * while armed — the sampler reads it lockless). Without a table the walk
-     * still runs, just without putting back the frames a frame-pointer chain
-     * skips, so an unset perf.kernel_wtab is a legal configuration. A path that IS
-     * set but unusable is a hard error: silently profiling with no table is
-     * exactly the "looks armed, isn't" failure mode this rig keeps hitting. */
+    /* plan 2026-07-28-02: upload the frame table before arming, so the very first
+     * sample already has it — an upload only needs every vCPU out of KVM_RUN, and
+     * at machine_init_done none has ever entered. Without a table the walk still
+     * runs, just without putting back the frames a frame-pointer chain skips, so
+     * an unset perf.kernel_wtab is a legal configuration. A path that IS set but
+     * unusable is a hard error: silently profiling with no table is exactly the
+     * "looks armed, isn't" failure mode this rig keeps hitting. */
     ftab_path = sf_config()->kernel_wtab;
     if (ftab_path[0]) {
         struct kvm_sf_wtab ft = { 0 };
@@ -1212,6 +1223,7 @@ void sf_stacks_init(void)
             exit(1);
         }
         g_free(blob);
+        g_wtab_kernel_loaded = true;
         fprintf(stderr, "sf-stacks: frame table %s (%zu bytes)\n",
                 ftab_path, (size_t)blob_len);
     }
@@ -1219,8 +1231,8 @@ void sf_stacks_init(void)
     /* plan 2026-07-29-02 T8.2: the user-space frame table union (SFUTAB3), one
      * upload covering every binary the maps artifact knows about. Same "unset is
      * legal, set-but-broken is fatal" convention as perf.kernel_wtab above; see
-     * sf/perf/utab.h. Must land before KVM_SF_PERF_ARM for the same reason the
-     * kernel table does — KVM only accepts a table upload while disarmed. */
+     * sf/perf/utab.h. Lands before KVM_SF_PERF_ARM for the same reason the kernel
+     * table does — the first sample should already be able to route. */
     sf_uwtab_init();
 
     /* plan 2026-07-26-02: arm BEFORE the header write (was after) — the header
