@@ -44,7 +44,7 @@
 #include "sf/shm.h"            /* sf_shm_setup / sf_shm_stamp_header */
 #include "sf/track/tracker.h"  /* sf_track_validate + arena presetup at startup */
 #include "sf/perf/stacks.h"    /* sf_stacks_triggers_apply / perf marks */
-#include "sf/dump.h"           /* sf_dump_offer_hint / sf_dump_tag_hint */
+#include "sf/dump.h"           /* sf_dump_tag_hint */
 #include "sf/exec.h"           /* sf_exec_init: the exec detour's exit check */
 
 /* sf_cp reply readback for the standalone (TCG) path: snapshot/restore/cold-start
@@ -122,16 +122,10 @@ bool sf_cp_execute_and_reply(uint32_t val)
          * also baked into %rax before the capture). The driver learns the id it
          * must later restore to. */
         g_sf_cp_reply = sf_active ? sf_active->id : 0;
-        /* dump hint rides on THIS command's ebx (id) — no new outl site. Honored only
-         * when dumping is enabled, and the guest cannot tell either way (dump ends in a
-         * restore back to the node just taken). Only the paths where the GUEST executes
-         * the snapshot reach here (standalone + gate=ALLOW); at a host-driven boundary
-         * the host asks with `D` instead. */
-        if (id == SF_CP_ARG_DUMP_HINT) {
-            sf_dump_offer_hint(g_sf_cp_reply);
-        }
-        /* Tree-keyed auto-dump: the node just minted may carry the tag this run
-         * asked for (`sf_dump maps tag=<value>`). No-op otherwise. */
+        /* Auto-dump: the node just minted may carry the tag this run asked for
+         * (`sf_dump maps tag=<value>`). No-op otherwise. WHICH snapshot gets a maps is
+         * the caller's call, spelled as that tag — the guest's own dump hint on this
+         * command's ebx has no say and is not read (dump.h). */
         sf_dump_tag_hint(g_sf_cp_reply);
         break;
     case SF_CP_RESTORE: {

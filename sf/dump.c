@@ -16,27 +16,18 @@
 #include "sf/kvm_tsc.h"            /* sf_kvm_get_rip: the same-site invariant */
 #include "sf/control/channel.h"    /* sf_control_active */
 #include "sf/control/gate.h"       /* sf_gate_resume_boundary / sf_restore_fail */
-#include "sf/perf/stacks.h"        /* sf_stacks_dump_window / sf_stacks_out */
+#include "sf/perf/stacks.h"        /* sf_stacks_dump_window / sf_stacks_ident_flush */
 #include "sf/control/config.h"     /* sf_config: the tree dirs the artifact keys into */
 #include "sf/snap/persist.h"       /* sf_snap_tag_of: the auto-dump tag match */
 
-/* Enabled by one command, in one of two shapes (see dump.h).
- *
- * TREE-KEYED (`sf_dump maps [tag=<value>]`): every artifact is keyed to the snapshot
- * it was taken at — <tree>/derived/<node>/maps, computed per dump from the node the
- * detour restores back to. g_tree is that tree's base dir; g_auto_tag, when set, is
- * the byte string a freshly minted node must carry for the dump to fire on its own.
- *
- * FINGERPRINT (`sf_dump maps <fp>`, plan 07-29-02 T5「定案的形状」): one artifact per
- * run, beside the perf sampler's output, reused across boots while the stored
- * fingerprint matches. */
-static char *g_tree;            /* tree-keyed: the tree the derived artifacts hang off */
-static char *g_auto_tag;        /* tree-keyed: auto-dump on this tag (NULL = none) */
-static char *g_maps_path;       /* fingerprint: "<session prefix>.maps" */
-static char *g_fp_path;         /* fingerprint: "<session prefix>.maps.fp" */
-static char *g_fp_value;        /* the cache fingerprint, opaque to this file */
-static bool g_cache_hit;        /* an existing artifact's fingerprint already matches */
-static bool g_enabled;          /* one of the two shapes armed */
+/* Enabled by one command (`sf_dump maps [tag=<value>]`, see dump.h): every artifact is
+ * keyed to the snapshot it was taken at — <tree>/derived/<node>/maps, computed per dump
+ * from the node the detour restores back to. g_tree is that tree's base dir; g_auto_tag,
+ * when set, is the byte string a freshly minted node must carry for the dump to fire on
+ * its own. */
+static char *g_tree;            /* the tree the derived artifacts hang off */
+static char *g_auto_tag;        /* auto-dump on this tag (NULL = none) */
+static bool g_enabled;          /* the detour is armed */
 
 /* The dump-window: set when the task goes out, cleared when the guest's answering
  * OFFER is consumed. It belongs to
@@ -90,21 +81,6 @@ void sf_dump_request(uint32_t node_id)
             node_id);
 }
 
-void sf_dump_offer_hint(uint32_t node_id)
-{
-    if (!sf_dump_enabled() || g_tree) {
-        /* Not dumping at all: the hint is a hint — the guest cannot tell either way.
-         * Tree-keyed: WHICH snapshot gets a maps is the caller's call, spelled as a
-         * tag (`tag=`), so a guest-side hint has no say there. */
-        return;
-    }
-    if (g_cache_hit) {
-        return;   /* maps already valid for this fingerprint — nothing to refresh;
-                   * `D` remains available for an explicit re-dump. */
-    }
-    sf_dump_request(node_id);
-}
-
 void sf_dump_tag_hint(uint32_t node_id)
 {
     const char *tag;
@@ -122,19 +98,15 @@ void sf_dump_tag_hint(uint32_t node_id)
     sf_dump_request(node_id);
 }
 
-/* Where THIS dump's artifact lands. Tree-keyed: on the snapshot the detour restores
- * back to, so the path is only knowable now (<tree>/derived/<node>/maps). The
- * directory is created here — a derived subtree is the snapshot's own, it never
- * touches nodes.log or a diff store. */
+/* Where THIS dump's artifact lands: on the snapshot the detour restores back to, so
+ * the path is only knowable now (<tree>/derived/<node>/maps). The directory is created
+ * here — a derived subtree is the snapshot's own, it never touches nodes.log or a diff
+ * store. */
 static char *sf_dump_artifact_path(void)
 {
-    g_autofree char *node = NULL;
+    g_autofree char *node = g_strdup_printf("%u", g_back_to);
     g_autofree char *dir = NULL;
 
-    if (!g_tree) {
-        return g_strdup(g_maps_path);
-    }
-    node = g_strdup_printf("%u", g_back_to);
     dir = g_build_filename(g_tree, "derived", node, NULL);
     if (g_mkdir_with_parents(dir, 0755) < 0) {
         error_report("sf-dump: mkdir %s: %s", dir, g_strerror(errno));
@@ -264,11 +236,6 @@ void sf_dump_consume_offer(void)
         g_error_free(gerr);
         exit(1);
     }
-    if (g_fp_path && !g_file_set_contents(g_fp_path, g_fp_value, -1, &gerr)) {
-        error_report("sf-dump: write %s: %s", g_fp_path, gerr->message);
-        g_error_free(gerr);
-        exit(1);
-    }
     g_window_open = false;
     sf_stacks_dump_window(false);
     g_dumps_done++;
@@ -366,82 +333,8 @@ static bool sf_dump_enable_tree(const char *tag)
     return true;
 }
 
-/* Fingerprint enable: @fp is the cache fingerprint, opaque here (the caller
- * computes it from rootfs cpio hash + topology + binary set). */
-static bool sf_dump_enable_fp(const char *fp)
-{
-    const char *out = sf_stacks_out();
-    g_autofree char *have_fp = NULL;
-    GError *gerr = NULL;
-    bool maps_exists, fp_exists;
-
-    if (g_enabled) {
-        error_report("sf-dump: the maps detour is already enabled");
-        return false;
-    }
-    /* The artifact no longer takes its own path (plan 07-29-02 T5): it lands beside
-     * the perf sampler's output, so there has to be a session to land it beside. */
-    if (!out[0]) {
-        error_report("sf-dump: the maps detour needs an armed perf session — the "
-                     "artifact lands at \"<out>.maps\" (sf/perf/stacks.h), which has "
-                     "nowhere to go without one (`sf_perf arm out=<prefix>`)");
-        return false;
-    }
-    /* Maps are byte-for-byte stable across boots ⇒ cached and reused; a fingerprint
-     * is what makes reuse safe instead of a guess. */
-    if (!fp[0]) {
-        error_report("sf-dump: the maps detour needs a fingerprint — a dump "
-                     "cache can neither be trusted nor safely refreshed without one "
-                     "(plan 07-29-02 T5「定案的形状」)");
-        return false;
-    }
-    g_maps_path = g_strdup_printf("%s.maps", out);
-    g_fp_path = g_strdup_printf("%s.maps.fp", out);
-    g_fp_value = g_strdup(fp);
-
-    maps_exists = g_file_test(g_maps_path, G_FILE_TEST_EXISTS);
-    fp_exists = g_file_test(g_fp_path, G_FILE_TEST_EXISTS);
-    if (maps_exists != fp_exists) {
-        /* Only a torn write (killed mid-detour) or manual tampering gets here — the
-         * pair is always written together. Guessing which half to trust is exactly
-         * the silent-reuse-or-resample choice T5 rules out. */
-        error_report("sf-dump: inconsistent maps cache — %s exists but %s does not "
-                     "(a previous run died mid-write?); remove both and let this run "
-                     "take a fresh dump, don't guess",
-                     maps_exists ? g_maps_path : g_fp_path,
-                     maps_exists ? g_fp_path : g_maps_path);
-        return false;
-    }
-    if (maps_exists) {
-        if (!g_file_get_contents(g_fp_path, &have_fp, NULL, &gerr)) {
-            error_report("sf-dump: read %s: %s", g_fp_path, gerr->message);
-            g_error_free(gerr);
-            return false;
-        }
-        g_strstrip(have_fp);
-        if (strcmp(have_fp, fp)) {
-            error_report("sf-dump: maps cache at %s does not match the fingerprint asked "
-                         "for (stored \"%s\" vs current \"%s\") — the rootfs/topology/binaries "
-                         "changed since it was taken; remove it and let this run "
-                         "re-dump, don't silently reuse or resample",
-                         g_maps_path, have_fp, fp);
-            return false;
-        }
-        g_cache_hit = true;
-        fprintf(stderr, "sf-dump: maps cache hit -> %s (fingerprint matches, dump "
-                "detour will not run)\n", g_maps_path);
-    } else {
-        fprintf(stderr, "sf-dump: enabled -> %s (no cache, will dump once)\n",
-                g_maps_path);
-    }
-    g_enabled = true;
-    qemu_add_exit_notifier(&sf_dump_exit_notifier);
-    return true;
-}
-
-/* `sf_dump maps [tag=<value>]` / `sf_dump maps <fp>` — THE way to enable the detour
- * (an init script line, i.e. before the guest's first instruction, or a human at the
- * monitor). See dump.h for which shape does what. */
+/* `sf_dump maps [tag=<value>]` — THE way to enable the detour (an init script line,
+ * i.e. before the guest's first instruction, or a human at the monitor). See dump.h. */
 bool sf_dump_cmd(const char *args)
 {
     g_autofree char *line = g_strdup(args ?: "");
@@ -455,15 +348,22 @@ bool sf_dump_cmd(const char *args)
         }
     }
     if (w->len < 1 || w->len > 2 || strcmp(g_ptr_array_index(w, 0), "maps")) {
-        error_report("sf_dump: maps [tag=<value>] | maps <fingerprint>");
+        error_report("sf_dump: maps [tag=<value>]");
         return false;
     }
     if (w->len == 1) {
         return sf_dump_enable_tree(NULL);
     }
+    /* The only second word is `tag=<value>`. Anything else — an opaque cache
+     * fingerprint, say — is rejected loudly rather than read as a tag: an artifact
+     * keyed to the wrong thing looks fine and routes user frames to the wrong
+     * binary. */
     arg = g_ptr_array_index(w, 1);
-    if (g_str_has_prefix(arg, "tag=")) {
-        return sf_dump_enable_tree(arg + 4);
+    if (!g_str_has_prefix(arg, "tag=")) {
+        error_report("sf_dump: \"%s\" is not `tag=<value>` — a maps dump keys onto the "
+                     "snapshot it is taken at (<tree>/derived/<node>/maps), and the only "
+                     "argument is the tag that arms an auto-dump", arg);
+        return false;
     }
-    return sf_dump_enable_fp(arg);
+    return sf_dump_enable_tree(arg + 4);
 }
