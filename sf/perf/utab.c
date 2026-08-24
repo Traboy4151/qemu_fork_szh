@@ -394,7 +394,8 @@ bool sf_uwtab_load(const char *dir, const char *out, bool selftest)
              * 一样坏,而且更隐蔽(配置上看着装了)。所以这里也 fail-stop,同一个开关放行。 */
             error_report("sf-utab: 给了用户帧表目录,但 %s 不存在 —— 用户表要按 maps "
                          "路由到每个二进制,没有它用户帧就退回纯 FP(断点打在函数入口的栈会"
-                         "静默少一帧)。先跑一趟 `sf_dump maps <指纹>` 采它,或显式给 "
+                         "静默少一帧)。先用 `sf_dump maps` 的绕行采一份 "
+                         "(产物落 <树>/derived/<节点>/maps),摆到会话前缀旁边,或显式给 "
                          "`sf_perf arm … dangerously_skip_wtab=1`", maps_path);
             return false;
         }

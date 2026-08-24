@@ -306,7 +306,7 @@ void sf_stacks_triggers_apply(void)
  *
  * **射程 = 装触发器这一下,不是开 session**。会走查的只有触发器(定频的和断点的都从这儿装,
  * init script 与运行时 HMP 同一条路),所以闸蹲在这里:一个触发器都不装的会话
- * —— 典型是 maps 预跑,它只要一个 arm 起来的前缀 —— 压根不走查,闸不该碰它。
+ * —— 典型是 maps 预跑,它连采样会话都不必开 —— 压根不走查,闸不该碰它。
  * arm 的 `koff=` 也在名单里:用户表按**进程身份**路由到具体二进制,而身份要靠它读
  * guest 的 task_struct。少了它 `utab_idx` 恒 0xff,`sf_uwtab_lookup()` 第一行就返回 —— 表照样
  * 上传成功、日志照样打「N tables M bytes」,却一次都查不到(实撞 plan 2026-08-18-02 S5)。
@@ -335,7 +335,8 @@ static void sf_wtab_required_or_die(void)
                  "走查退成纯 FP,断点打在函数入口的那条栈会静默少一帧(调用者的返回地址在 "
                  "[rsp] 上、不在 BP 链上),而榜上每一帧都还是正常函数名。"
                  "内核表与用户表都由 tools/sf/trace 的 sf-wtab 出(用户表走 `--batch`,"
-                 "它还要 <会话前缀>.maps,由一趟 `sf_dump maps <指纹>` 的预跑产出);"
+                 "它还要 <会话前缀>.maps,由一趟 `sf_dump maps` 的绕行采出、"
+                 "调用方从 <树>/derived/<节点>/maps 摆到会话前缀旁边);"
                  "确实要量无表走查就显式给 `sf_perf arm … dangerously_skip_wtab=1`", miss);
     exit(1);
 }
