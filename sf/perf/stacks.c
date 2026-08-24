@@ -1240,6 +1240,17 @@ static bool sf_perf_arm(const SfPerfArmReq *req)
                      "and put two origins in one file", g_out);
         return false;
     }
+    /* The KVM_SF_TRIGGERS handshake below is per-vCPU, so arming shares the
+     * registry's precondition: no vCPU inside KVM_RUN. Refuse rather than issue
+     * it and block on vcpu->mutex until a running guest exits, which is never —
+     * a hung QEMU is a worse answer than "arm at a moment where this holds". */
+    if (!current_cpu && runstate_is_running()) {
+        error_report("sf-stacks: arm needs the guest stopped — the session's ABI "
+                     "handshake is a per-vCPU ioctl. Arm from an init script "
+                     "(machine_done, before the guest's first instruction) or with "
+                     "the VM paused");
+        return false;
+    }
     if (!req->out[0]) {
         error_report("sf-stacks: arm needs an output prefix (out=<path>) — the "
                      "file IS the session");
@@ -1303,13 +1314,12 @@ static bool sf_perf_arm(const SfPerfArmReq *req)
      * sample of the wrong shape. -ENOTTY here is the only place that is visible. */
     {
         /* Off the vCPU's own thread, which is safe exactly when no vCPU is inside
-         * KVM_RUN holding the mutex this would wait on — at machine_init_done
-         * none has ever entered, and a runtime arm stands on a checkpoint
-         * boundary. An empty set is also a no-op on the hardware, so nothing is
-         * left armed. */
+         * KVM_RUN holding the mutex this would wait on — the check at the top of
+         * this function is what establishes that. An empty set is also a no-op on
+         * the hardware, so nothing is left armed. */
         struct kvm_sf_triggers probe = { .n = 0 };
 
-        r = sf_kvm_triggers(first_cpu, &probe);
+        r = sf_kvm_triggers(current_cpu ?: first_cpu, &probe);
         if (r < 0) {
             error_report("sf-stacks: KVM_SF_TRIGGERS probe failed: %s — rebuild and "
                          "hot-swap the kvm modules (vendor/linux/sf-kvm-npt-dbit/"
