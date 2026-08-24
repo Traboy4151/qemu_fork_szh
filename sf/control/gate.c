@@ -733,8 +733,12 @@ static uint64_t sf_gate_cold_rip;
  *     (Same reason the checkpoint MMIO region is lockless_io: a control-channel
  *     wait must not hold the BQL.) A synchronous run_on_cpu for the park itself
  *     would deadlock for the mirror-image reason: the main loop would be waiting.
- * What lands is the ORDINARY park (PARKED_CHECKPOINT + 'c'), so `s` is legal here
- * and `c` resumes through the normal path — no cold-start special case downstream.
+ * What lands is PARKED_SNAPSHOT + a bare 'c'. The state is the literal truth of this
+ * stop: sf_active IS the node just restored to and the RIP check above proves the
+ * guest executed nothing since, which is exactly what gate.h's PARKED_SNAPSHOT means
+ * ("stopped at a node the host can restore back to") — so `D`/`X` are legal right
+ * here, next to `s`/`S`/`r`/`c`. The reply stays 'c' because no node was added ('s
+ * <id>' belongs to `s`/`S`), the same pairing sf_exec_park_back uses.
  */
 static void sf_gate_cold_park(CPUState *cpu, run_on_cpu_data unused)
 {
@@ -752,7 +756,7 @@ static void sf_gate_cold_park(CPUState *cpu, run_on_cpu_data unused)
     vm_start();   /* resumes THIS vcpu, which is about to park in the loop below */
     bql_unlock();
     sf_gate_guest_intent = SF_CP_NOP;   /* no guest asked for this stop: `c` is free */
-    sf_gate_park_boundary(SF_CS_PARKED_CHECKPOINT, SF_ST_CHECKPOINT, 0);
+    sf_gate_park_boundary(SF_CS_PARKED_SNAPSHOT, SF_ST_CHECKPOINT, 0);
     sf_gate_park_wait();
     bql_lock();
 }

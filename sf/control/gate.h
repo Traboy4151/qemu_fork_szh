@@ -36,12 +36,15 @@
 typedef enum {
     SF_CS_RUNNING,            /* resume in flight, timer armed; no host cmd accepted */
     SF_CS_PARKED_CHECKPOINT,   /* vcpu at boundary cond_wait; snapshot OK; owed reply 'c' */
-    SF_CS_PARKED_SNAPSHOT,     /* vcpu at boundary after a HOST snapshot (`s`/`S`); snapshot OK;
-                                * owed 's <id>'. It means "the guest is stopped at a node the host
-                                * can restore back to" — which is why it is the only state the dump
-                                * detour is driven from (arch/control-channel.md「dump 绕行」). An
-                                * ALLOW self-snapshot never reaches it: that path replies and
-                                * resumes without parking. */
+    SF_CS_PARKED_SNAPSHOT,     /* vcpu at boundary AT a node the host can restore back to;
+                                * snapshot OK. That truth condition — not who caused the stop —
+                                * is the whole meaning of the state, which is why it is the only
+                                * one the dump/exec detours are driven from
+                                * (arch/control-channel.md「dump 绕行」). Three ways in: a host
+                                * snapshot (`s`/`S`, owed 's <id>'), the exec detour's closing
+                                * restore, and the cold-start park (both owed a bare 'c' — they
+                                * add no node). An ALLOW self-snapshot never reaches it: that
+                                * path replies and resumes without parking. */
     SF_CS_PARKED_CRASH,        /* vcpu at boundary after STRICT panic; snapshot rejected; owed 'x' */
     SF_CS_PARKED_EXIT,         /* vcpu at boundary after guest EXIT; snapshot OK; continue = agree,
                                 * exit with the guest's rc (gate.c SF_CTL_CONTINUE); owed 'q <code>' */
