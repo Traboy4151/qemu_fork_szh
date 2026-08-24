@@ -49,77 +49,14 @@
 #ifndef SF_PERF_STACKS_H
 #define SF_PERF_STACKS_H
 
-/* SFSTACK8 (plan 2026-08-09-01): the trigger x collector model. Records carry
- * `trig_id` (which trigger produced this event; 0 = the hrtimer one) plus the rich
- * collector's `collect[]` readings, which grew the record past 600 bytes. Readers
- * reject anything but this; older archives are not supported (human 2026-07-29
- * 「旧的东西不要考虑兼容」) — and here the record SIZE changed too, so an old file
- * would not even mis-parse into plausible fields, it would slide.
+/* 容器的 wire 定义(三个 magic + 三个头)由 tools/sf/wire 的 Rust 单源经 cbindgen 生成,
+ * 读端(sf-symbolize)用的是同一份 —— 写端与读端绝不各抄一份数字。重生成 + cmp 的闸在
+ * smoke 的 trace-test 里(tools/sf/wire/gen-header.sh --check)。
  *
- * SFSTACK7 (plan 2026-07-29-02 T5) was the previous version: records carried `ident`
- * carved out of the old pad at the same 600 bytes, so an SFSTACK6 file parsed
- * "successfully" with every sample reading as slot 0 — a readable wrong answer, which
- * is the failure the magic exists to prevent. */
-/* SFSTACK9 (plan 2026-08-18-02): records became VARIABLE-length and carry several
- * stacks — every record starts with its own `len`, `collect[]` moved ahead of
- * `frames[]`, and the single `resume_at` became `stack_off[]`/`stack_nkf[]`. An
- * SFSTACK8 file read as SFSTACK9 would slide from the very first record, which is
- * exactly what the magic is for. */
-/* 版本 10(plan 2026-08-19-02 T6b):记录的 `pad1` 变成 `bp_site`(本次取样时 vCPU 停在哪个
- * 断点站点),记录长度不变。**正因为长度不变才必须升版本**:上一代这个字节恒 0,新读端按新
- * 口径读一份旧文件,每一条都得到 bp_site = 0,于是「泄漏样本」(trig_id 0 且 bp_site 非 0)
- * 一条都数不出来 —— 一个读得通的错答案「这批没泄漏」,而那正是 magic 存在的目的。旧文件在
- * 读端 parse_header 硬拒。
- *
- * 字面量写成 `SFSTACKA`:magic 是**不带 NUL 的 8 字节**,前缀 `SFSTACK` 已占 7,版本只剩
- * 一个字符,所以 10 起按十六进制写(9 → A)。写端 memcpy 恒取 sizeof(magic),两位数字面量
- * 会被静默截成 `SFSTACK1`,与将来的版本 1x 全部撞车。 */
-#define SF_STACK_FILE_MAGIC "SFSTACKA"
-#define SF_STACK_FILE_TRAILER_MAGIC "SFSTKEND"
-/* Identity section: written after the trailer, so a reader that only knows records +
- * trailer still stops in the right place. Absent when identity resolution was off.
- * SFIDENT2: entries grew a tgid (struct kvm_sf_ident, 24 -> 32 bytes); readers keep
- * SFIDENT1 (no tgid) parseable — the sections are archives, unlike SFSTACK records. */
-#define SF_STACK_FILE_IDENT_MAGIC "SFIDENT2"
-
-typedef struct {
-    char     magic[8];      /* SF_STACK_FILE_MAGIC, no NUL */
-    uint32_t rec_bytes;     /* plan 2026-08-18-02: records are VARIABLE-length now,
-                             * so this is the FIXED part only (sizeof(struct
-                             * kvm_sf_stack_sample), the header up to frames[]).
-                             * A reader steps by each record's own `len`; this
-                             * field is what tells it the header it is about to
-                             * read is the size it expects. */
-    uint32_t max_frames;    /* frames the kernel was told to walk */
-    uint64_t arm_tsc_wall;  /* raw rdtsc() at KVM_SF_PERF_ARM: every record's
-                              * tsc_wall baseline (KVM_SF_PERF_HARVEST's
-                              * arm_tsc_wall, read once right after arming) */
-    uint32_t tsc_khz;       /* host TSC frequency (KVM_SF_PERF_HARVEST's
-                              * tsc_khz) — converts tsc_wall/cyc_guest deltas
-                              * to time without a hardcoded constant */
-    uint32_t pad;           /* 0; keeps the header 32 bytes (was stack_bytes) */
-} SfStackFileHdr;
-
-/* Written once after the final drain — see sf_stacks_flush(). Absent only if
- * QEMU died without either exiting cleanly or being flushed over HMP. */
-typedef struct {
-    char     magic[8];       /* SF_STACK_FILE_TRAILER_MAGIC, no NUL */
-    uint64_t end_tsc_wall;   /* KVM_SF_PERF_HARVEST's now_tsc_wall at exit */
-    uint64_t end_cyc_guest;  /* now_cyc_guest at exit, summed over every vCPU */
-    uint64_t taken;          /* cumulative samples taken (kernel-side) */
-    uint64_t dropped;        /* cumulative ring-full drops (kernel-side) */
-} SfStackFileTrailer;
-
-/* Identity section header, then `count` x struct kvm_sf_ident (cr3 + comm + tgid). A
- * sample's `ident` indexes this array directly; slot 0 is reserved as "unknown"
- * (identity off, or the comm read failed its sanity check). Slots are allocated
- * monotonically and never reused, so the same number means the same process for
- * the whole file even across an identity-cache flush. */
-typedef struct {
-    char     magic[8];      /* SF_STACK_FILE_IDENT_MAGIC, no NUL */
-    uint32_t count;         /* entries that follow */
-    uint32_t entry_bytes;   /* sizeof(struct kvm_sf_ident) */
-} SfStackFileIdentHdr;
+ * **版本纪律**:记录布局变了就换 SF_STACK_FILE_MAGIC,旧 magic 在读端硬拒、不留兼容分支
+ * (human 2026-07-29「旧的东西不要考虑兼容」)。长度不变的改动尤其必须换 —— 上一代那个字节
+ * 恒 0,新读端按新口径读一份旧文件,得到的是一个读得通的错答案,而那正是 magic 存在的目的。 */
+#include "sf/perf/sf-stacks.h"
 
 /* Trigger management (plan 2026-08-09-01, tools/sf/doc/usage/sampling.md
  * 「定义与开关切两半」). A perf event is (trigger) x (collector); starting and

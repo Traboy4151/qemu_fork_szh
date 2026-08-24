@@ -16,6 +16,12 @@
 #include "sf/control/config.h"   /* the perf.* rows of the config table */
 #include "sf/perf/utab.h"
 
+/* 容器三个头的字节数 —— wire 定义在 tools/sf/wire(Rust 单源 → cbindgen 出 sf-stacks.h),
+ * 这三条是编译期的第二道保险:生成物与本地编译器对布局的理解对不上就编不过。 */
+QEMU_BUILD_BUG_ON(sizeof(SfStackFileHdr) != 32);
+QEMU_BUILD_BUG_ON(sizeof(SfStackFileTrailer) != 40);
+QEMU_BUILD_BUG_ON(sizeof(SfStackFileIdentHdr) != 16);
+
 #define SF_STACK_BATCH 4096    /* max records drained per ioctl */
 /* plan 2026-08-18-02: records are variable-length, so the batch buffer is sized
  * in BYTES — for the worst case, every record in the batch being a max-size one.
