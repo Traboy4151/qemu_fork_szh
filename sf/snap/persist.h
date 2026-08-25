@@ -89,9 +89,18 @@ void sf_snap_tag_bind(uint32_t id);
 /* The tag bound to @id by THIS process, or NULL. */
 const char *sf_snap_tag_of(uint32_t id);
 
-/* `sf_tag [<value>]`: the registration seat behind the HMP command and the
- * init.script line of the same name. Always true (there is no invalid tag). */
+/* `sf_tag [<value> [node=<id>]]`: the registration seat behind the HMP command and the
+ * init.script line of the same name. No value reports the standing claim; a value
+ * claims it for the next node minted; `node=<id>` registers it onto a node that
+ * already exists (what an old tree needs — its nodes were minted by a run long gone).
+ * False only when `node=<id>` names no node in the loaded tree. */
 bool sf_snap_tag_cmd(const char *args);
+
+/* `sf_manifest update`: the seat behind the HMP command and the init.script line of
+ * the same name. Rewrites the loaded tree's self-description (machine shape + image
+ * identity, tag table merged from disk) to describe the machine now running it; false
+ * when no tree is loaded (having reported why). See the definition for the argument. */
+bool sf_manifest_cmd(const char *args);
 
 /* Peek a private manifest's 'common' base-dir back-reference, or NULL if none
  * (self-contained single-dir tree). Newly-allocated; caller g_free()s. */

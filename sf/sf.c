@@ -209,6 +209,15 @@ void hmp_sf_tag(Monitor *mon, const QDict *qdict)
                    ? "sf_tag: ok" : "sf_tag: failed — reason on qemu stderr");
 }
 
+/* The tree self-description seat (sf/snap/persist.h). `sf_manifest update` rewrites
+ * the loaded tree's header to describe the machine now running it — the way a tree
+ * built before the header carried a self-description acquires one. */
+void hmp_sf_manifest(Monitor *mon, const QDict *qdict)
+{
+    monitor_printf(mon, "%s\n", sf_manifest_cmd(qdict_get_try_str(qdict, "args"))
+                   ? "sf_manifest: ok" : "sf_manifest: failed — reason on qemu stderr");
+}
+
 /* The exit point of both EXIT paths (guest sf_cp EXIT / HMP sf_exit). See sf.h
  * for why this is a bare exit() and not a shutdown request. */
 G_NORETURN void sf_exit_now(int code)

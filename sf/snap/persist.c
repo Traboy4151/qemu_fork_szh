@@ -13,6 +13,7 @@
 #include "sf/snap/node.h"
 #include "sf/snap/tripwire.h"
 #include "sf/snap/persist.h"
+#include "sf/snap/cold.h"        /* sf_cold_loaded_tree: which tree `sf_manifest update` writes */
 #include "sf/shm.h"              /* sf_shm_read_exec_cap: recorded in the manifest */
 #include "sf/control/config.h"   /* vm.tsc_khz / vm.tsc_scale / vm.tsc_freq_allow_mismatch */
 #include "hw/core/boards.h"      /* current_machine: the machine shape is QEMU's own */
@@ -216,15 +217,21 @@ const char *sf_snap_tag_claimed(void)
     return sf_tag_pending;
 }
 
+/* Record @tag (ownership taken) against @id. The one write point of the table. */
+static void sf_snap_tag_put(uint32_t id, char *tag)
+{
+    if (!sf_tags) {
+        sf_tags = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
+    }
+    g_hash_table_insert(sf_tags, GUINT_TO_POINTER(id), tag);
+}
+
 void sf_snap_tag_bind(uint32_t id)
 {
     if (!sf_tag_pending) {
         return;
     }
-    if (!sf_tags) {
-        sf_tags = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
-    }
-    g_hash_table_insert(sf_tags, GUINT_TO_POINTER(id), sf_tag_pending);
+    sf_snap_tag_put(id, sf_tag_pending);
     sf_tag_pending = NULL;   /* the claim was for the NEXT snapshot; it is spent */
 }
 
@@ -233,21 +240,61 @@ const char *sf_snap_tag_of(uint32_t id)
     return sf_tags ? g_hash_table_lookup(sf_tags, GUINT_TO_POINTER(id)) : NULL;
 }
 
-/* `sf_tag [<value>]` — the registration seat, shared by HMP and init.script. With a
- * value it claims it for the next node minted; with none it reports what stands.
- * It never refuses: a tag is an opaque byte string, so there is no bad one to reject. */
+/* `sf_tag [<value> [node=<id>]]` — the registration seat, shared by HMP and
+ * init.script. Three forms:
+ *   (none)                report the standing claim
+ *   <value>               claim it for the next node this process mints
+ *   <value> node=<id>     register it onto a node that ALREADY exists
+ * The last one is what an old tree needs: its nodes were minted by a run that is long
+ * gone, so there is no "next" one to claim for — the entry goes into the table now and
+ * reaches disk with the next manifest write (`sf_manifest update`). The id is checked
+ * against the loaded tree rather than trusted: the table IS the answer to "which
+ * snapshot", so an id naming no node would key the answer onto nothing.
+ *
+ * A tag is an opaque byte string and may contain spaces, so only the LAST word is
+ * looked at for `node=` and everything before it is the tag — splitting on every
+ * space would silently truncate the tags the other two forms accept today. */
 bool sf_snap_tag_cmd(const char *args)
 {
     g_autofree char *dup = g_strdup(args ? args : "");
-    const char *v = g_strstrip(dup);
+    char *v = g_strstrip(dup);
+    char *last = v + strlen(v);
+    const char *idstr;
+    char *end;
+    uint64_t id;
 
     if (!*v) {
         fprintf(stderr, "sf-tag: standing claim = %s\n",
                 sf_tag_pending ? sf_tag_pending : "(none)");
         return true;
     }
-    sf_snap_tag_claim(v);
-    fprintf(stderr, "sf-tag: '%s' claimed for the next snapshot\n", v);
+    while (last > v && !g_ascii_isspace(last[-1])) {
+        last--;
+    }
+    if (!g_str_has_prefix(last, "node=")) {
+        sf_snap_tag_claim(v);
+        fprintf(stderr, "sf-tag: '%s' claimed for the next snapshot\n", v);
+        return true;
+    }
+    idstr = last + 5;
+    id = g_ascii_strtoull(idstr, &end, 0);
+    if (last > v) {
+        last[-1] = '\0';
+        g_strchomp(v);
+    } else {
+        *v = '\0';
+    }
+    if (!*v) {
+        error_report("sf_tag: node=<id> with no tag — `sf_tag <value> node=<id>`");
+        return false;
+    }
+    if (!*idstr || *end || id > UINT32_MAX || !sf_node_find((uint32_t)id)) {
+        error_report("sf_tag: node=%s names no node in the loaded tree — a tag "
+                     "registers onto a snapshot that exists", idstr);
+        return false;
+    }
+    sf_snap_tag_put((uint32_t)id, g_strdup(v));
+    fprintf(stderr, "sf-tag: '%s' registered onto node %u\n", v, (uint32_t)id);
     return true;
 }
 
@@ -440,6 +487,50 @@ static int sf_manifest_write_header(const char *dir, uint64_t root_ram_len,
     g_string_free(json, TRUE);
     qobject_unref(man);
     return ret;
+}
+
+/* `sf_manifest update` — rewrite the self-description of the tree this process
+ * cold-started into, describing the machine now running it. It is the only way a tree
+ * built before the header carried one gets one: the header is written by promote, and
+ * a finished tree is never promoted into again.
+ *
+ * Legal only at a stop inside a loaded tree, and that is the whole argument for what
+ * it writes: a cold-start that succeeded IS the evidence that this machine shape can
+ * load this tree, so recording that shape is a statement backed by a load, not a guess.
+ * Off a cold-start there is nothing to write down and the command refuses. That is why
+ * the monitor is its only seat: an init.script line runs at machine_done, before the
+ * boot cold-start BH, so it could never meet a loaded tree.
+ *
+ * Target = the dir the tree's self-description lives in (sf_cold_loaded_tree: the
+ * single-dir base, or the common base of a two-dir pair) — never a private overlay,
+ * whose manifest is a 'common' back-reference. Snapshot data is untouched: this
+ * rewrites manifest.json and nothing else, atomically, merging the tag table already
+ * on disk (sf_manifest_tags). The "image" group names the kernel/initrd of THIS run.
+ */
+bool sf_manifest_cmd(const char *args)
+{
+    g_autofree char *dup = g_strdup(args ? args : "");
+    const char *verb = g_strstrip(dup);
+    const char *tree = sf_cold_loaded_tree();
+    Error *err = NULL;
+
+    if (strcmp(verb, "update")) {
+        error_report("sf_manifest: update");
+        return false;
+    }
+    if (!tree) {
+        error_report("sf_manifest update: no tree is loaded — the self-description "
+                     "records the machine that just cold-started this tree, so it can "
+                     "only be written from a stop inside one");
+        return false;
+    }
+    if (sf_manifest_write_header(tree, sf_blocks_root_len(), NULL, &err) < 0) {
+        error_report_err(err);
+        return false;
+    }
+    fprintf(stderr, "sf-manifest: %s/manifest.json updated — machine + image of this "
+            "run, tags merged from disk\n", tree);
+    return true;
 }
 
 /* Promote (file-back + record) every not-yet-PERSISTED node in @n's subtree, parent

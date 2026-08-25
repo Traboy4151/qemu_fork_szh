@@ -15,4 +15,10 @@
 int sf_cold_start(const char *common_dir, const char *private_dir,
                   uint32_t dst_id, bool skip_checkpoint_outl, Error **errp);
 
+/* The tree this process is running out of: the dir holding root.ram/manifest.json
+ * (single-dir tree = itself; two-dir = the common base), or NULL until a cold-start
+ * has succeeded. A successful cold-start is the proof that the machine now built is
+ * one that can load this tree, which is what `sf_manifest update` writes down. */
+const char *sf_cold_loaded_tree(void);
+
 #endif /* SF_SNAP_COLD_H */

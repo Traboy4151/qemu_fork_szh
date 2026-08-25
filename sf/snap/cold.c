@@ -224,6 +224,14 @@ static int sf_cold_remap_live_ram(int fd, Error **errp)
     return 0;
 }
 
+/* See sf_cold_loaded_tree: the base dir of the last tree this process loaded. */
+static char *sf_cold_tree;
+
+const char *sf_cold_loaded_tree(void)
+{
+    return sf_cold_tree;
+}
+
 int sf_cold_start(const char *common_dir, const char *private_dir,
                   uint32_t dst_id, bool skip_checkpoint_outl, Error **errp)
 {
@@ -335,6 +343,8 @@ int sf_cold_start(const char *common_dir, const char *private_dir,
      * landing site (opt-in). */
     sf_prefault_after_cold_start(target);
     sf_tripwire_arm(true);
+    g_free(sf_cold_tree);
+    sf_cold_tree = g_strdup(base_dir);   /* base_dir may be @ref, freed below */
     ret = 0;
 
 out:

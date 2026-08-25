@@ -203,5 +203,6 @@ void hmp_sf_trig(Monitor *mon, const QDict *qdict);
 void hmp_sf_perf(Monitor *mon, const QDict *qdict);
 void hmp_sf_dump(Monitor *mon, const QDict *qdict);
 void hmp_sf_tag(Monitor *mon, const QDict *qdict);
+void hmp_sf_manifest(Monitor *mon, const QDict *qdict);
 
 #endif

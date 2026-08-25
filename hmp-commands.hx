@@ -405,17 +405,25 @@ ERST
     {
         .name       = "sf_dump",
         .args_type  = "args:S?",
-        .params     = "maps <fingerprint>",
-        .help       = "sf (tracer): enable the guest /proc/<pid>/maps detour, keyed on <fingerprint> (the artifact lands at <perf out prefix>.maps)",
+        .params     = "maps [tag=<value>]",
+        .help       = "sf (tracer): enable the guest /proc/<pid>/maps detour; the artifact lands at <tree>/derived/<node>/maps, and tag=<value> auto-dumps on a snapshot carrying that tag",
         .cmd        = hmp_sf_dump,
     },
 
     {
         .name       = "sf_tag",
         .args_type  = "args:S?",
-        .params     = "[<value>]",
-        .help       = "sf (tracer): claim an opaque tag for the next snapshot this process takes; it lands in the tree manifest's (tag -> node) table. No value = show the standing claim",
+        .params     = "[<value> [node=<id>]]",
+        .help       = "sf (tracer): claim an opaque tag for the next snapshot this process takes, or with node=<id> register it onto a snapshot that already exists; it lands in the tree manifest's (tag -> node) table. No value = show the standing claim",
         .cmd        = hmp_sf_tag,
+    },
+
+    {
+        .name       = "sf_manifest",
+        .args_type  = "args:S?",
+        .params     = "update",
+        .help       = "sf (tracer): rewrite the loaded tree's self-description (machine shape + image identity, tags merged from disk) to describe the machine now running it; only at a stop inside a cold-started tree",
+        .cmd        = hmp_sf_manifest,
     },
 
     {
