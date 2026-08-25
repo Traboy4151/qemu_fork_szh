@@ -253,7 +253,15 @@ const char *sf_snap_tag_of(uint32_t id)
  *
  * A tag is an opaque byte string and may contain spaces, so only the LAST word is
  * looked at for `node=` and everything before it is the tag — splitting on every
- * space would silently truncate the tags the other two forms accept today. */
+ * space would silently truncate the tags the other two forms accept today.
+ *
+ * Git-tag semantics (人类拍板): a tag is a unique name for exactly one node; a node
+ * may carry several names, a name never points at two nodes. Repointing a standing
+ * name would silently rekey every consumer that resolves it, so registering a name
+ * that already names a DIFFERENT node — in this process's table or in the loaded
+ * tree's manifest — is refused; re-registering the same binding is idempotent. */
+static bool sf_snap_tag_bound(const char *tag, uint32_t *out);
+
 bool sf_snap_tag_cmd(const char *args)
 {
     g_autofree char *dup = g_strdup(args ? args : "");
@@ -293,6 +301,15 @@ bool sf_snap_tag_cmd(const char *args)
                      "registers onto a snapshot that exists", idstr);
         return false;
     }
+    {
+        uint32_t bound;
+        if (sf_snap_tag_bound(v, &bound) && bound != (uint32_t)id) {
+            error_report("sf_tag: '%s' already names node %u — a tag is a unique "
+                         "name, repointing it would silently rekey every consumer; "
+                         "pick another tag", v, bound);
+            return false;
+        }
+    }
     sf_snap_tag_put((uint32_t)id, g_strdup(v));
     fprintf(stderr, "sf-tag: '%s' registered onto node %u\n", v, (uint32_t)id);
     return true;
@@ -315,6 +332,41 @@ static QDict *sf_manifest_peek(const char *dir, QObject **hold)
     g_free(mpath);
     *hold = o;
     return o ? qobject_to(QDict, o) : NULL;
+}
+
+/* The node @tag currently names: this process's table first, then the manifest of
+ * the cold-loaded tree (a builder process has no cold-loaded tree — its dir is only
+ * known at promote — so the disk half of the guard applies to workers, which is
+ * where `node=` registration happens). True and *out set when a binding exists. */
+static bool sf_snap_tag_bound(const char *tag, uint32_t *out)
+{
+    if (sf_tags) {
+        GHashTableIter it;
+        gpointer k, val;
+
+        g_hash_table_iter_init(&it, sf_tags);
+        while (g_hash_table_iter_next(&it, &k, &val)) {
+            if (!g_strcmp0(val, tag)) {
+                *out = GPOINTER_TO_UINT(k);
+                return true;
+            }
+        }
+    }
+    if (sf_cold_loaded_tree()) {
+        QObject *hold = NULL;
+        QDict *man = sf_manifest_peek(sf_cold_loaded_tree(), &hold);
+        QDict *tags = man ? qobject_to(QDict, qdict_get(man, "tags")) : NULL;
+        QNum *n = tags ? qobject_to(QNum, qdict_get(tags, tag)) : NULL;
+        int64_t id;
+        bool found = n && qnum_get_try_int(n, &id);
+
+        if (found) {
+            *out = (uint32_t)id;
+        }
+        qobject_unref(hold);
+        return found;
+    }
+    return false;
 }
 
 /* The tag table to write into @dir: what is already recorded there, with this
