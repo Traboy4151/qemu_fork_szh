@@ -1675,22 +1675,22 @@ static void sf_selftest_cold_start(Monitor *mon, bool *all_ok)
     while (root->parent) {
         root = root->parent;
     }
-    /* §4.2-3 + T3b teeth: the NO_RESTORE region must survive persist → cold-start
-     * with its EXPERIMENT segment flowing from the store's shm.buf, while the
-     * framework's own segments (HEADER, control) do NOT. The region lives at the
-     * fixed SF_SHM_GPA and is memfd-backed by sf_shm_setup — the same path
-     * production takes, since that constant plus shm.buf's length are all
-     * cold-start has to rebuild from. */
+    /* §4.2-3 + T3b teeth: the TEMPORARY segment must survive persist → cold-start
+     * with its experiment zone flowing from the store's shm.buf, while the engine's
+     * own openings in it (run parameters, traffic zone) do NOT. The window lives at
+     * the fixed SF_SHM_GPA and is memfd-backed by sf_shm_setup — the same path
+     * production takes, since those constants plus shm.buf are all cold-start has
+     * to rebuild the temporary segment from. */
     if (!sf_shm_get(&shm_host, &shm_size)) {
-        report(mon, all_ok, "8 shm region armed", false,
-               "no sf-shm region — does guest RAM cover SF_SHM_GPA?");
+        report(mon, all_ok, "8 shm window armed", false,
+               "no sf-shm window — does guest RAM cover SF_SHM_GPA?");
         goto out;
     }
     hx = (uint8_t *)(uintptr_t)shm_host;
     /* Written AFTER the root snapshot, so root.ram holds the pre-write value:
      * reading this back post cold-start proves the content came from the store,
      * not from the restored RAM. */
-    *(uint32_t *)(hx + SF_SHM_EXP_OFF) = SF_ST_SHM_MARKER;
+    *(uint32_t *)(hx + SF_SHM_TEMP_EXP_OFF) = SF_ST_SHM_MARKER;
 
     if (sf_snap_persist(root, dir, NULL, &err) < 0) {
         report(mon, all_ok, "8 cold-start", false, error_get_pretty(err));
@@ -1710,14 +1710,14 @@ static void sf_selftest_cold_start(Monitor *mon, bool *all_ok)
         goto out;
     }
     hot = sf_rd32(SF_ST_BASE);
-    /* Poison the framework's own segments in the LIVE region, after the save. The
-     * store copy holds neither of them, so cold start must come back with a
-     * freshly stamped HEADER and a zeroed control segment. Either poison
-     * surviving means it seeded the region from the file at offset 0 (HEADER as a
-     * second source of truth / the whole region stored) or inherited the
+    /* Poison the engine's own openings in the LIVE temporary segment, after the
+     * save. The store copy holds neither of them, so cold start must come back with
+     * freshly stamped run parameters and a zeroed traffic zone. Either poison
+     * surviving means it seeded the segment from the file at offset 0 (the openings
+     * as a second source of truth / the whole segment stored) or inherited the
      * still-open memfd instead of re-seeding from the store. */
-    *(uint32_t *)hx = SF_ST_SHM_POISON;                        /* HEADER magic */
-    *(uint32_t *)(hx + SF_SHM_HEADER_LEN) = SF_ST_SHM_POISON;  /* control segment */
+    *(uint32_t *)(hx + SF_SHM_TSC_KHZ_OFF) = SF_ST_SHM_POISON;  /* run parameters */
+    *(uint32_t *)(hx + SF_SHM_REQ_OFF) = SF_ST_SHM_POISON;      /* traffic zone */
 
     if (sf_cold_start(dir, NULL, L1->id, false, &err) < 0) {
         report(mon, all_ok, "8 cold-start", false, error_get_pretty(err));
@@ -1730,29 +1730,37 @@ static void sf_selftest_cold_start(Monitor *mon, bool *all_ok)
     report(mon, all_ok, "8 cold-start equivalence",
            hot == v1 && cold == hot, buf);
 
-    /* §4.2-3 teeth: cold-start rebuilt the region from the GPA constant plus
-     * shm.buf's length (no manifest record), field-wise the same region as the one
-     * registered before persist. "there is one" is vacuous — there is only ever one. */
+    /* §4.2-3 teeth: cold-start re-established both segments from compile-time
+     * constants plus the store (no manifest record), and the exclusion range is the
+     * temporary segment — field-wise the same range registered before persist. */
     {
-        void *want = sf_gpa_to_host(SF_SHM_GPA);
+        uint8_t *w = sf_gpa_to_host(SF_SHM_GPA);
+        void *want = w ? w + SF_SHM_TEMP_OFF : NULL;
         uint64_t rh = 0, rs = 0;
         bool excl_ok = want && sf_shm_get(&rh, &rs) &&
                        rh == (uint64_t)(uintptr_t)want && rs == shm_size &&
-                       sf_shm_contains(want);
+                       sf_shm_contains(want) && !sf_shm_contains(w);
         snprintf(buf, sizeof(buf), "host=0x%" PRIx64 " want=%p size=%" PRIu64
-                 " want=%" PRIu64, rh, want, rs, shm_size);
-        report(mon, all_ok, "8 shm region rebuilt from gpa+store", excl_ok, buf);
-        /* Segment-wise: the experiment marker beats root.ram (pre-write value) and
-         * the live memfd, while HEADER comes back stamped by QEMU and the control
-         * segment comes back zeroed. */
-        uint32_t exp = *(uint32_t *)(hx + SF_SHM_EXP_OFF);
-        uint32_t magic = *(uint32_t *)hx;
-        uint32_t ctl = *(uint32_t *)(hx + SF_SHM_HEADER_LEN);
-        bool content_ok = exp == SF_ST_SHM_MARKER && magic == SF_SHM_MAGIC && !ctl;
+                 " want=%" PRIu64 " pers-excluded=%d", rh, want, rs, shm_size,
+                 (int)sf_shm_contains(w));
+        report(mon, all_ok, "8 exclusion range rebuilt = the temporary segment",
+               excl_ok, buf);
+        /* Zone-wise: the experiment marker beats root.ram (pre-write value) and the
+         * live memfd, while the run parameters come back stamped by QEMU, the
+         * traffic zone comes back zeroed, and the PERSISTENT segment's layout
+         * descriptor survives the preserve path. */
+        uint32_t exp = *(uint32_t *)(hx + SF_SHM_TEMP_EXP_OFF);
+        uint32_t khz = *(uint32_t *)(hx + SF_SHM_TSC_KHZ_OFF);
+        uint32_t req = *(uint32_t *)(hx + SF_SHM_REQ_OFF);
+        uint32_t magic = w ? *(uint32_t *)(w + SF_SHM_MAGIC_OFF) : 0;
+        bool content_ok = exp == SF_ST_SHM_MARKER && magic == SF_SHM_MAGIC &&
+                          khz != SF_ST_SHM_POISON && !req;
         snprintf(buf, sizeof(buf), "exp=0x%08x want=0x%08x magic=0x%08x want=0x%08x "
-                 "ctl=0x%08x want=0 (0x%08x = whole region stored / stale memfd)",
-                 exp, SF_ST_SHM_MARKER, magic, SF_SHM_MAGIC, ctl, SF_ST_SHM_POISON);
-        report(mon, all_ok, "8 experiment segment from store, HEADER/control not",
+                 "khz=0x%08x req=0x%08x want=0 (0x%08x = whole segment stored / "
+                 "stale memfd)", exp, SF_ST_SHM_MARKER, magic, SF_SHM_MAGIC, khz,
+                 req, SF_ST_SHM_POISON);
+        report(mon, all_ok,
+               "8 temp experiment zone from store, engine openings re-stamped",
                content_ok, buf);
     }
 

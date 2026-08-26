@@ -49,15 +49,15 @@ bool sf_dump_window_open(void)
 
 void sf_dump_request(uint32_t node_id)
 {
-    uint8_t *ctl = sf_shm_ctl();
-    uint32_t req = SF_SHM_CTL_REQ_MAPS, zero32 = 0;
+    uint8_t *temp = sf_shm_temp();
+    uint32_t req = SF_SHM_REQ_MAPS, zero32 = 0;
     uint64_t zero64 = 0;
 
-    if (!ctl) {
-        /* Enabled but there is no region: the task word has nowhere to go and the
+    if (!temp) {
+        /* Enabled but there is no window: the task word has nowhere to go and the
          * guest could never stage its answer's (VA,len) descriptor either. A config
          * contradiction, not a degraded run. */
-        error_report("sf-dump: the maps detour is enabled but there is no sf-shm region");
+        error_report("sf-dump: the maps detour is enabled but there is no sf-shm window");
         exit(1);
     }
     if (g_window_open) {
@@ -68,9 +68,9 @@ void sf_dump_request(uint32_t node_id)
     /* Clear the OFFER descriptor FIRST: if the guest never stages its answer, the
      * consume must not read a previous offer's (VA,len) and believe it is this
      * one's — a zeroed len fails loud in sf_offer_read_desc instead. */
-    memcpy(ctl + SF_SHM_CTL_OFFER_VA_OFF, &zero64, sizeof(zero64));
-    memcpy(ctl + SF_SHM_CTL_OFFER_LEN_OFF, &zero32, sizeof(zero32));
-    memcpy(ctl + SF_SHM_CTL_REQ_OFF, &req, sizeof(req));
+    memcpy(temp + SF_SHM_OFFER_VA_OFF, &zero64, sizeof(zero64));
+    memcpy(temp + SF_SHM_OFFER_LEN_OFF, &zero32, sizeof(zero32));
+    memcpy(temp + SF_SHM_REQ_OFF, &req, sizeof(req));
     g_back_to = node_id;
     g_window_open = true;
     sf_stacks_dump_window(true);

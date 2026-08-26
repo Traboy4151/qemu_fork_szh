@@ -150,11 +150,11 @@ static SfHwCounts sf_restore_last_hw_guest;
 /* ---- test knobs (teeth for the phase1.5 gates) ---- */
 bool sf_skip_tsc(void)   /* exposed for the terminal snapshot path's refreeze */
 {
-    return sf_config()->cp_skip_tsc;
+    return sf_config()->fault_inject_cp_skip_tsc;
 }
 static bool sf_skip_kvmclock(void)
 {
-    return sf_config()->cp_skip_kvmclock;
+    return sf_config()->fault_inject_cp_skip_kvmclock;
 }
 
 /* ---- device-table helpers (moved from sf.c) ---- */
@@ -1277,7 +1277,7 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
  * Minimal-set tail (ARCHITECTURE §4.4) that vm_start's handlers used to provide.
  * Terminal path only (no vm_start here): re-anchor kvmclock (KVM_SET_CLOCK +
  * KVMCLOCK_CTRL) + reactivate vapic (TPR acceleration). After RAM rollback
- * (kvmclock re-derives from the rolled-back pvclock page). snap.cp_skip_kvmclock
+ * (kvmclock re-derives from the rolled-back pvclock page). snap.fault_inject_cp_skip_kvmclock
  * omits the kvmclock re-anchor so the T-CLK gate proves teeth.
  */
 static void sf_apply_clock_tail(SfSnapNode *dst)
@@ -1303,17 +1303,17 @@ int sf_snap_restore(uint32_t dst_id, const SfReplayDebug *debug, Error **errp)
 {
     SfSnapNode *dst;
 
-    /* snap.replay_skip is armed for the WHOLE run but only the guest-driven
+    /* snap.fault_inject_replay_skip is armed for the WHOLE run but only the guest-driven
      * path (sf_checkpoint_restore) can turn it into a @debug. Every other
      * restore reaching this funnel — host `r`, cold-start — would replay in
      * full, and so would the guest path when the token does not parse or the
      * node carries no device tables. A tooth that does not bite makes the gate
      * green for the wrong reason, so refuse the restore instead. */
-    if (!debug && sf_config()->replay_skip[0]) {
-        error_setg(errp, "sf_snap_restore: snap.replay_skip='%s' is armed but "
+    if (!debug && sf_config()->fault_inject_replay_skip[0]) {
+        error_setg(errp, "sf_snap_restore: snap.fault_inject_replay_skip='%s' is armed but "
                    "this restore cannot carry it (guest-driven restores only, and "
                    "only with a parseable token on a node that has device tables)",
-                   sf_config()->replay_skip);
+                   sf_config()->fault_inject_replay_skip);
         return -EINVAL;
     }
     if (!sf_active) {

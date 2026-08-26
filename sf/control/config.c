@@ -61,7 +61,7 @@ typedef struct {
  *   track.*  dirty tracking + the restore apply memcpy
  *   snap.*   snapshot / restore / cold-start
  *   perf.*   restore timing + PMC
- *   shm.*    the sf-shm region
+ *   shm.*    the sf-shm window (persistent + temporary segments)
  *   offer.*  the OFFER sink, i.e. bulk output from guest to host
  *   init.*   the batch of monitor commands run just before the guest starts
  */
@@ -99,7 +99,7 @@ static SfCfgItem sf_cfg_table[] = {
       .help = "this process' worker identity 0..255 — the high field of every node id it mints, and 0 additionally declares the tree COMMON (a persist skips a common prefix). Out of range refuses to start, whether or not this run ever touches the snapshot tree" },
     { .key = "vm.mlock", .type = SF_T_BOOL, .def = "0", .runtime = false,
       .dst = &sf_cfg.mlock,
-      .help = "declare that the launcher pinned guest RAM (-overcommit mem-lock). Nothing here verifies the claim; track.spill_at_round is what turns it into an assertion, probing that a madvise-class zap really is refused (one succeeding means the pinning is absent, and aborts)" },
+      .help = "declare that the launcher pinned guest RAM (-overcommit mem-lock). Nothing here verifies the claim; track.fault_inject_spill_at_round is what turns it into an assertion, probing that a madvise-class zap really is refused (one succeeding means the pinning is absent, and aborts)" },
     { .key = "vm.time_freeze", .type = SF_T_BOOL, .def = "1", .runtime = false,
       .dst = &sf_cfg.time_freeze,
       .help = "arm KVM_SF_TSC_FREEZE once the first vCPU exists: guest TSC advances only in guest mode (fatal if the sf-kvm patch is missing). Default on — one clock semantics for every run, capture or not: host time (exits, descheduling) never enters the guest clock. Set 0 only to deliberately measure unfrozen behavior (the time-freeze smoke's disarmed arm does)" },
@@ -123,8 +123,8 @@ static SfCfgItem sf_cfg_table[] = {
     { .key = "track.evict_after", .type = SF_T_U32, .def = "64", .runtime = true,
       .dst = &sf_cfg.evict_after,
       .help = "wp-cold: write-protect a candidate again once it has stayed clean for MORE than this many rounds, dropping it from the arena so the next write re-faults it in (0 = never evict). Set below the workload's burst cadence it turns into an evict storm; the default sits well above the cadences seen so far" },
-    { .key = "track.spill_at_round", .type = SF_T_I64, .def = "0", .runtime = true,
-      .dst = &sf_cfg.spill_at_round,
+    { .key = "track.fault_inject_spill_at_round", .type = SF_T_I64, .def = "0", .runtime = true,
+      .dst = &sf_cfg.fault_inject_spill_at_round,
       .help = "tooth, wp-cold only: at the Nth doorbell, mprotect-zap every candidate's NPT leaf to force a spill (doorbells count from 1, so 0 = off; an empty candidate set means it silently does not bite). Under vm.mlock it first probes that a madvise-class zap really is refused" },
     { .key = "track.ring_debug", .type = SF_T_BOOL, .def = "0", .runtime = true,
       .dst = &sf_cfg.ring_debug,
@@ -185,14 +185,14 @@ static SfCfgItem sf_cfg_table[] = {
     { .key = "snap.cold_allow_any_rip", .type = SF_T_BOOL, .def = "0", .runtime = true,
       .dst = &sf_cfg.cold_allow_any_rip,
       .help = "resume a cold-start at whatever RIP the snapshot holds and re-execute the instruction there, instead of requiring an `out %eax,(%dx)` opcode to step over. A snapshot not taken at a checkpoint outl is a suspect snapshot, so the default refuses it" },
-    { .key = "snap.replay_skip", .type = SF_T_STR, .def = "", .runtime = true,
-      .dst = sf_cfg.replay_skip, .cap = sizeof(sf_cfg.replay_skip),
+    { .key = "snap.fault_inject_replay_skip", .type = SF_T_STR, .def = "", .runtime = true,
+      .dst = sf_cfg.fault_inject_replay_skip, .cap = sizeof(sf_cfg.fault_inject_replay_skip),
       .help = "tooth, GUEST-driven restores only: exactly ONE device-replay skip token, skip-mblock=N / skip-get=N / skip-pre=N / skip-post=N with decimal N; empty = replay everything. Any restore that cannot carry the skip (a host `r`, a cold-start, an unparsable token, a node with no captured device tables) is fatal rather than a quiet full replay — a tooth that does not bite would turn the gate green for the wrong reason" },
-    { .key = "snap.cp_skip_tsc", .type = SF_T_BOOL, .def = "0", .runtime = true,
-      .dst = &sf_cfg.cp_skip_tsc,
+    { .key = "snap.fault_inject_cp_skip_tsc", .type = SF_T_BOOL, .def = "0", .runtime = true,
+      .dst = &sf_cfg.fault_inject_cp_skip_tsc,
       .help = "tooth: skip the TSC refreeze at the end of restore AND of snapshot (proves the T-TSC gate bites)" },
-    { .key = "snap.cp_skip_kvmclock", .type = SF_T_BOOL, .def = "0", .runtime = true,
-      .dst = &sf_cfg.cp_skip_kvmclock,
+    { .key = "snap.fault_inject_cp_skip_kvmclock", .type = SF_T_BOOL, .def = "0", .runtime = true,
+      .dst = &sf_cfg.fault_inject_cp_skip_kvmclock,
       .help = "tooth: skip the kvmclock re-anchor at the end of restore (proves the T-CLK gate bites)" },
     { .key = "snap.diff_unsure_only", .type = SF_T_BOOL, .def = "0", .runtime = true,
       .dst = &sf_cfg.diff_unsure_only,
@@ -209,8 +209,8 @@ static SfCfgItem sf_cfg_table[] = {
     { .key = "snap.tripwire", .type = SF_T_ENUM, .def = "abort", .runtime = true,
       .dst = &sf_cfg.tripwire_abort, .vals = "count|abort",
       .help = "a host write reaching snapshot RAM once the tripwire is armed, i.e. once a tree exists: abort, or just count + log. Such a write bypasses dirty tracking and silently loses the page from the next snapshot, hence abort by default" },
-    { .key = "snap.tripwire_inject_at_drain", .type = SF_T_I64, .def = "0", .runtime = true,
-      .dst = &sf_cfg.tripwire_inject_at_drain,
+    { .key = "snap.fault_inject_tripwire_at_drain", .type = SF_T_I64, .def = "0", .runtime = true,
+      .dst = &sf_cfg.fault_inject_tripwire_at_drain,
       .help = "tooth: at the Nth drain — a process-wide counter that saves, restores and dirty-ring-full exits all advance, so N is not a restore number — host-write gpa 0x100000 through the memory API, which must trip the tripwire (drains count from 1, so 0 = off)" },
 
     /* ---- perf.*: restore timing + PMC. The stack SAMPLER has no keys here: arming
@@ -228,17 +228,16 @@ static SfCfgItem sf_cfg_table[] = {
       .dst = &sf_cfg.restore_time,
       .help = "the sf-time: line per restore/save plus its sub-buckets; also the one switch that opens the PMC groups, and only on the first timed restore that runs on a vCPU thread (a cold-start's boot restore is deliberately too early)" },
 
-    /* ---- shm.*: the sf-shm region — HEADER, engine control segment,
-     * experiment segment. Its size is fixed when the base is built. ---- */
-    { .key = "shm.exp_pages", .type = SF_T_U32, .def = "0", .runtime = false,
-      .dst = &sf_cfg.shm_exp_pages,
-      .help = "experiment segment size in 4K pages, which fixes the whole sf-shm region size (0 = the built-in 2). Only a setup run gets to choose: a cold-starting worker inherits the size from its store, and a non-zero value that disagrees with it is fatal" },
-    { .key = "shm.no_remap", .type = SF_T_BOOL, .def = "0", .runtime = false,
-      .dst = &sf_cfg.shm_no_remap,
-      .help = "tooth: seed the memfd but skip the MAP_FIXED remap, so host writes cannot reach the guest page" },
+    /* ---- shm.*: the sf-shm window — persistent segment (layout descriptor,
+     * guest self-description, persistent experiment zone) + temporary segment
+     * (run parameters, engine traffic zone, temporary experiment zone). Both
+     * sizes are compile-time constants; there is no size knob. ---- */
+    { .key = "shm.fault_inject_no_remap", .type = SF_T_BOOL, .def = "0", .runtime = false,
+      .dst = &sf_cfg.shm_fault_inject_no_remap,
+      .help = "tooth: seed BOTH memfds but skip the MAP_FIXED remap on both segments, so host writes cannot reach either guest page" },
     { .key = "shm.save", .type = SF_T_BOOL, .def = "0", .runtime = false,
       .dst = &sf_cfg.shm_save,
-      .help = "on the way out, write the experiment segment (only that — the HEADER and the control segment must not cross time) back to <snap.private_dir>/shm.buf. With no private dir it merely reports that it did not: an exit hook must not abort" },
+      .help = "on the way out, write the temporary experiment zone (only that — the layout descriptor, the run parameters and the traffic zone must not cross time; the persistent segment rides the tree instead) back to <snap.private_dir>/shm.buf. With no private dir it merely reports that it did not: an exit hook must not abort" },
 
     /* ---- offer.*: the OFFER sink — bulk output handed from guest to host. ---- */
     { .key = "offer.dir", .type = SF_T_STR, .def = "", .runtime = true,

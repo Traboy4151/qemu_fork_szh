@@ -261,7 +261,7 @@ int   sf_snap_save_root(const char *persist_dir,
                         const char *common_ref, Error **errp);
 int   sf_snap_save_diff(const char *persist_dir,
                         const char *common_ref, Error **errp);
-/* @debug is an optional device-replay skip-knob (HMP debug= / snap.replay_skip);
+/* @debug is an optional device-replay skip-knob (HMP debug= / snap.fault_inject_replay_skip);
  * NULL for a normal restore. */
 int   sf_snap_restore(uint32_t dst_id, const SfReplayDebug *debug, Error **errp);
 

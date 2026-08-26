@@ -193,18 +193,18 @@ int sf_offer_read_guest(void *dst, uint64_t va, uint32_t len)
  * trust-boundary comments inline. */
 void sf_offer_read_desc(uint64_t *va, uint32_t *len, bool allow_empty)
 {
-    uint8_t *ctl = sf_shm_ctl();
+    uint8_t *temp = sf_shm_temp();
     uint32_t cap;
 
-    if (!ctl) {
-        /* The guest issued OFFER but there is no sf-shm region to have staged
+    if (!temp) {
+        /* The guest issued OFFER but there is no sf-shm window to have staged
          * (VA,len) in — a config contradiction (no region ⇒ the guest could not
          * have written the descriptor either), not a degraded run. */
-        error_report("sf-offer: SF_CP_OFFER with no sf-shm region");
+        error_report("sf-offer: SF_CP_OFFER with no sf-shm window");
         exit(1);
     }
-    memcpy(va, ctl + SF_SHM_CTL_OFFER_VA_OFF, sizeof(*va));
-    memcpy(len, ctl + SF_SHM_CTL_OFFER_LEN_OFF, sizeof(*len));
+    memcpy(va, temp + SF_SHM_OFFER_VA_OFF, sizeof(*va));
+    memcpy(len, temp + SF_SHM_OFFER_LEN_OFF, sizeof(*len));
 
     /* Trust boundary: the guest wrote both fields. A bogus length must not turn
      * into an oversized memfd/file (host OOM / disk bomb) or an empty transfer

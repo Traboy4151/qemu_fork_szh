@@ -3,7 +3,7 @@
  * arch/control-channel.md「大块数据出境:SF_CP_OFFER + vCPU 线程内拷进 memfd +
  * SCM_RIGHTS 递 fd」.
  *
- *   guest stages (VA,len) in the sf-shm framework control segment (SF_SHM_CTL_
+ *   guest stages (VA,len) in the sf-shm temporary segment's traffic zone (SF_SHM_
  *   OFFER_VA_OFF/LEN_OFF, sf/shm.h) -> outl SF_CP_OFFER (sf/checkpoint.h) -> QEMU,
  *   ON THE VCPU'S OWN THREAD (inside the outl write handler), translates the range
  *   page by page into host-address iovecs and pwritev()s them into a target fd.
@@ -40,7 +40,7 @@
  * thread, from sf_gate_boundary_enter's OFFER intercept, BEFORE the boundary
  * parks (it drives the park itself via sf_gate_park_offer once the memfd is
  * built). Reads (VA,len) out of the sf-shm framework control segment
- * (sf_shm_ctl()); a missing region, a bogus len (0 or over the cap,
+ * (sf_shm_temp()); a missing region, a bogus len (0 or over the cap,
  * offer.max_bytes), an unmapped/non-RAM page in the
  * range, or a failed pwritev are all trust-boundary violations — fail-loud (exit(1)),
  * never a silent truncation or a soft protocol error the guest could mistake for

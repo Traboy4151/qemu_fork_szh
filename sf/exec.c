@@ -25,12 +25,12 @@ bool sf_exec_in_flight(void)
 
 void sf_exec_request(uint32_t node_id)
 {
-    uint8_t *ctl = sf_shm_ctl();
-    uint32_t req = SF_SHM_CTL_REQ_EXEC, zero32 = 0, cmd_len;
+    uint8_t *temp = sf_shm_temp();
+    uint32_t req = SF_SHM_REQ_EXEC, zero32 = 0, cmd_len;
     uint64_t zero64 = 0;
 
-    if (!ctl) {
-        error_report("sf-exec: no sf-shm region — the command has nowhere to live");
+    if (!temp) {
+        error_report("sf-exec: no sf-shm window — the command has nowhere to live");
         exit(1);
     }
     if (g_exec_in_flight) {
@@ -42,18 +42,18 @@ void sf_exec_request(uint32_t node_id)
      * rather than let the guest assert on it — from the host's seat the difference
      * between "my command was dropped" and "this tree is too old to serve exec" is
      * exactly what this check keeps distinguishable. */
-    memcpy(&cmd_len, ctl + SF_SHM_CTL_EXEC_CMDLEN_OFF, sizeof(cmd_len));
-    if (cmd_len == 0 || cmd_len > SF_SHM_CTL_EXEC_CMD_MAX) {
+    memcpy(&cmd_len, temp + SF_SHM_EXEC_CMDLEN_OFF, sizeof(cmd_len));
+    if (cmd_len == 0 || cmd_len > SF_SHM_EXEC_CMD_MAX) {
         error_report("sf-exec: cmd_len=%u outside (0, %u] — stage the command before `X`",
-                     cmd_len, SF_SHM_CTL_EXEC_CMD_MAX);
+                     cmd_len, SF_SHM_EXEC_CMD_MAX);
         exit(1);
     }
     /* Clear the OFFER descriptor first, same reasoning as the dump detour: a guest
      * that never stages an answer must fail loud on len=0, not replay the previous
      * detour's (VA,len) and look like a success. */
-    memcpy(ctl + SF_SHM_CTL_OFFER_VA_OFF, &zero64, sizeof(zero64));
-    memcpy(ctl + SF_SHM_CTL_OFFER_LEN_OFF, &zero32, sizeof(zero32));
-    memcpy(ctl + SF_SHM_CTL_REQ_OFF, &req, sizeof(req));
+    memcpy(temp + SF_SHM_OFFER_VA_OFF, &zero64, sizeof(zero64));
+    memcpy(temp + SF_SHM_OFFER_LEN_OFF, &zero32, sizeof(zero32));
+    memcpy(temp + SF_SHM_REQ_OFF, &req, sizeof(req));
     g_back_to = node_id;
     g_exec_in_flight = true;
     fprintf(stderr, "sf-exec: request out (%u bytes of command), will restore back to "

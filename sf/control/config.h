@@ -86,7 +86,7 @@ typedef struct {
     int64_t       reset_every_n;       /* -1 = not chosen; 0 = pure blind */
     uint32_t      warmup_reset;
     uint32_t      evict_after;
-    int64_t       spill_at_round;         /* 0 = off (doorbells count from 1) */
+    int64_t       fault_inject_spill_at_round;         /* 0 = off (doorbells count from 1) */
     bool          ring_debug;          /* dirty-ring mark/reset diagnostics */
     bool          harvest_noflush;
     bool          harvest_prewarm;
@@ -104,15 +104,15 @@ typedef struct {
     bool          store_verify;
     SfPrefault    prefault;
     bool          cold_allow_any_rip;
-    char          replay_skip[256];   /* device-replay skip spec (sf_parse_restore_debug) */
-    bool          cp_skip_tsc;
-    bool          cp_skip_kvmclock;
+    char          fault_inject_replay_skip[256];   /* device-replay skip spec (sf_parse_restore_debug) */
+    bool          fault_inject_cp_skip_tsc;
+    bool          fault_inject_cp_skip_kvmclock;
     bool          diff_unsure_only;
     bool          diff_stat;
     uint32_t      restore_delay_us;
     bool          mmu_stats;
     unsigned      tripwire_abort;      /* 0 = count + log, 1 = abort */
-    int64_t       tripwire_inject_at_drain;      /* 0 = off (drains count from 1) */
+    int64_t       fault_inject_tripwire_at_drain;      /* 0 = off (drains count from 1) */
 
     /* perf.* — restore timing + PMC. The SAMPLER has no conf keys: arming it,
      * uploading frame tables and registering triggers are all things a command can
@@ -123,8 +123,7 @@ typedef struct {
     bool          restore_time;        /* the sf-time: line + the PMC groups */
 
     /* shm.* / dump.* / offer.* / vm.* */
-    uint32_t      shm_exp_pages;
-    bool          shm_no_remap;
+    bool          shm_fault_inject_no_remap;
     bool          shm_save;
     uint32_t      offer_max_bytes;
     uint32_t      worker_id;

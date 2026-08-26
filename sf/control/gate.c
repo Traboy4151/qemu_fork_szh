@@ -27,7 +27,7 @@
 #include "sf/sf.h"                /* sf_checkpoint_snapshot */
 #include "sf/checkpoint.h"        /* SF_CP_SNAPSHOT/RESTORE */
 #include "sf/kvm_tsc.h"           /* sf_kvm_get_rip: the cold-start park's tooth */
-#include "sf/shm.h"               /* sf_shm_stamp_header after a cold-start */
+#include "sf/shm.h"               /* sf_shm_stamp after a cold-start */
 #include "sf/snap/cold.h"         /* sf_cold_start: the `C` command */
 #include "sf/snap/node.h"         /* sf_snap_restore / sf_active / have_snapshot */
 #include "sf/snap/persist.h"      /* sf_snap_persist / sf_snap_promote */
@@ -798,7 +798,7 @@ static void sf_gate_cold_start_cmd(const SfCtlCmd *cmd)
     }
     /* Backfill the sf-shm HEADER with THIS process's scale: sf_cold_rebuild_shm
      * re-established the region with a HEADER stamped from the config as loaded. */
-    sf_shm_stamp_header();
+    sf_shm_stamp();
     /* Read the landing RIP while the VM is still stopped and the work list is
      * still empty (this run_on_cpu is synchronous and must not queue behind the
      * park). vm_start is the park work's job — see sf_gate_cold_park. */

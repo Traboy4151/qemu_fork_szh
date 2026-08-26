@@ -41,7 +41,7 @@
 #include "sf/snap/cold.h"        /* sf_cold_start (boot cold-start) */
 #include "sf/kvm_tsc.h"        /* sf_kvm_put_rax (outl reply in %rax, Nyx-style) */
 #include "sf/snap/node.h"      /* sf_active */
-#include "sf/shm.h"            /* sf_shm_setup / sf_shm_stamp_header */
+#include "sf/shm.h"            /* sf_shm_setup / sf_shm_stamp */
 #include "sf/track/tracker.h"  /* sf_track_validate + arena presetup at startup */
 #include "sf/perf/stacks.h"    /* sf_stacks_triggers_apply / perf marks */
 #include "sf/dump.h"           /* sf_dump_tag_hint */
@@ -253,7 +253,7 @@ static void sf_boot_cold_start_bh(void *opaque)
     /* Backfill the sf-shm HEADER with THIS worker's scale: sf_cold_rebuild_shm
      * re-established the region with a HEADER stamped from the config as loaded;
      * stamp the worker's own scale over it so real_sleep reads it. */
-    sf_shm_stamp_header();
+    sf_shm_stamp();
     fprintf(stderr, "sf-config: boot cold-start ok common=%s private=%s node=%u\n",
             c->common_dir[0] ? c->common_dir : "(none)",
             c->private_dir[0] ? c->private_dir : "(none)", c->initial_node);

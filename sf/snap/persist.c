@@ -14,7 +14,6 @@
 #include "sf/snap/tripwire.h"
 #include "sf/snap/persist.h"
 #include "sf/snap/cold.h"        /* sf_cold_loaded_tree: which tree `sf_manifest update` writes */
-#include "sf/shm.h"              /* sf_shm_read_exec_cap: recorded in the manifest */
 #include "sf/control/config.h"   /* vm.tsc_khz / vm.tsc_scale / vm.tsc_freq_allow_mismatch */
 #include "hw/core/boards.h"      /* current_machine: the machine shape is QEMU's own */
 #include "migration/vmstate.h"   /* sf_savevm_for_each_vmsd: the live section list */
@@ -511,14 +510,6 @@ static int sf_manifest_write_header(const char *dir, uint64_t root_ram_len,
 
     qdict_put_int(man, "version", SF_MANIFEST_VERSION);
     qdict_put_int(man, "page_size", qemu_real_host_page_size());
-    /* Whether THIS tree's guest can serve the exec detour — a property of the guest
-     * binary frozen in it, hence one value per tree. It lives here because sf-shm is
-     * rebuilt (and zeroed) by cold start, so the flag the guest stamps at run time
-     * cannot survive into the worker that needs to read it; sf_cold_rebuild_shm puts
-     * this value back. No version bump: an older QEMU ignores the unknown key, and a
-     * tree from before this field reads back 0 — which is exactly the truth about it.
-     * See arch/control-channel.md「exec 绕行」. */
-    qdict_put_int(man, "exec_cap", sf_shm_read_exec_cap());
     /* The tree's self-description (see the builders above). No version bump: an
      * older reader ignores the keys, and a tree without them describes nothing —
      * which is exactly what the load side is told by their absence. */
@@ -1411,31 +1402,6 @@ char *sf_snap_read_common_ref(const char *dir)
     }
     g_free(mpath);
     return ref;
-}
-
-/* Peek a tree's recorded exec capability (see sf_manifest_write_header). 0 = this
- * tree predates the field, or its guest cannot serve exec — the host treats both the
- * same way, which is why a missing manifest is not an error here either. */
-uint32_t sf_snap_read_exec_cap(const char *dir)
-{
-    char *mpath = g_build_filename(dir, "manifest.json", NULL);
-    gchar *jstr = NULL;
-    gsize jlen = 0;
-    QObject *o;
-    QDict *man;
-    uint32_t cap = 0;
-
-    if (g_file_get_contents(mpath, &jstr, &jlen, NULL)) {
-        o = qobject_from_json(jstr, NULL);
-        man = o ? qobject_to(QDict, o) : NULL;
-        if (man) {
-            cap = (uint32_t)qdict_get_try_int(man, "exec_cap", 0);
-        }
-        qobject_unref(o);
-        g_free(jstr);
-    }
-    g_free(mpath);
-    return cap;
 }
 
 /* Post-order free of a loaded subtree; no tripwire touch (loaded trees are not

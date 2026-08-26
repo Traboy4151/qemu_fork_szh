@@ -6,7 +6,7 @@
  *                           the opaque tag table; see persist.c). Header only —
  *                           NO nodes here. The NO_RESTORE region is NOT recorded:
  *                           its GPA is a compile-time constant and its size falls
- *                           out of shm.buf's length (sf_cold_rebuild_shm).
+ *                           from the store's shm.buf (sf_cold_rebuild_shm).
  *   <dir>/nodes.log         append-only node log, one record per line:
  *                           id(parent composite)/parent/kind/depth/kvm_tsc/
  *                           dev_len/dev_crc + trailing crc32c; load drops a
@@ -105,11 +105,6 @@ bool sf_manifest_cmd(const char *args);
 /* Peek a private manifest's 'common' base-dir back-reference, or NULL if none
  * (self-contained single-dir tree). Newly-allocated; caller g_free()s. */
 char *sf_snap_read_common_ref(const char *dir);
-
-/* Peek the tree's recorded exec capability (SF_SHM_CTL_EXEC_CAP_V1, or 0 for a tree
- * whose guest cannot serve the exec detour / predates the field). Cold start puts it
- * back into the rebuilt control segment; never errors. */
-uint32_t sf_snap_read_exec_cap(const char *dir);
 
 /* Free a tree returned by sf_snap_load (no tripwire side effects). */
 void sf_snap_free_loaded(SfSnapNode *root);

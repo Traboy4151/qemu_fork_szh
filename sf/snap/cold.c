@@ -126,31 +126,35 @@ static char *sf_shm_store_lookup(const char *overlay, const char *base)
 }
 
 /*
- * Rebuild the shm region for this process: the block MAP_PRIVATE remap
- * (sf_cold_remap_live_ram) just clobbered its memfd backing (M1 §8 order ①), and
- * a worker that cold-starts never ran sf_shm_setup, so it has no region at all.
+ * Re-establish both sf-shm segments for this process: the block MAP_PRIVATE remap
+ * (sf_cold_remap_live_ram) just clobbered their memfd backing (M1 §8 order ①), and
+ * a worker that cold-starts never ran sf_shm_setup, so it has no window at all.
  *
- * Both halves come from constants plus the store file, no manifest record:
- *   where — SF_SHM_GPA is a compile-time constant (the guest's memmap= window is
- *           literal too), so sf_gpa_to_host resolves the host address directly;
- *   how big — shm.buf holds exactly the experiment segment, so the whole region is
- *           ROUND_UP(SF_SHM_EXP_OFF + file length).
- * The seed is the three segments: a freshly stamped HEADER (QEMU is its only
- * source, and building it into the seed leaves no window where the region reads
- * magic == 0), a zeroed framework control segment (its consume-and-clear
- * instructions must not cross time), and the stored experiment segment.
+ * The two segments need OPPOSITE treatment, because they cross time differently:
  *
- * fail-loud (07-29-01 T4): every tree is expected to carry the region, so a
- * missing or unusable store copy is a broken tree, not a case to skip. Silently
- * leaving the plain excluded page hands the worker root.ram's stale bytes.
+ *   PERSISTENT — PRESERVE. The MAP_PRIVATE|MAP_FIXED remap just put the tree's own
+ *     bytes at that address, and the MAP_FIXED below would wipe them, so the seed
+ *     IS those bytes. The guest's self-description (the exec capability) comes back
+ *     with them, which is the whole point of moving it here: nothing has to fish it
+ *     out of the manifest any more. Only QEMU's own opening — the layout descriptor
+ *     — is re-stamped on top (QEMU is its single source).
+ *   TEMPORARY — FILL. The tree holds no copy of it, so the seed is built from
+ *     scratch: this run's parameters, a zeroed traffic zone (its consume-and-clear
+ *     instructions must not come back to life in a later run), and the temporary
+ *     experiment zone taken from the store's shm.buf.
+ *
+ * Where is a constant (SF_SHM_GPA plus the compile-time segment offsets), so
+ * sf_gpa_to_host resolves it directly; how big is a constant too.
+ *
+ * fail-loud (07-29-01 T4): every tree is expected to carry shm.buf, so a missing or
+ * unusable store copy is a broken tree, not a case to skip. Silently leaving the
+ * plain pages hands the worker root.ram's stale bytes.
  */
 static int sf_cold_rebuild_shm(const char *overlay, const char *base, Error **errp)
 {
-    size_t psize = qemu_real_host_page_size();
-    void *host = sf_gpa_to_host(SF_SHM_GPA);
+    uint8_t *w = sf_gpa_to_host(SF_SHM_GPA);
     gchar *content = NULL;
-    uint8_t *seed;
-    uint64_t size;
+    uint8_t *pers_seed, *temp_seed;
     gsize len = 0;
     char *path;
     int ret;
@@ -166,34 +170,38 @@ static int sf_cold_rebuild_shm(const char *overlay, const char *base, Error **er
         g_free(path);
         return -1;
     }
-    size = ROUND_UP(SF_SHM_EXP_OFF + (uint64_t)len, psize);
-    if (!len || size > SF_SHM_MAX_SIZE || !host ||
-        !sf_gpa_to_host(SF_SHM_GPA + size - 1)) {
-        error_setg(errp, "sf_cold_start: %s is %zu bytes ⇒ a %" PRIu64
-                   "-byte region at gpa 0x%x, which is not in RAM / outside the "
-                   "memmap= window (%u)", path, (size_t)len, size, SF_SHM_GPA,
-                   SF_SHM_MAX_SIZE);
+    if (!w || !sf_gpa_to_host(SF_SHM_GPA + SF_SHM_MAX_SIZE - 1)) {
+        error_setg(errp, "sf_cold_start: the sf-shm window [0x%x, 0x%x) is not in RAM",
+                   SF_SHM_GPA, SF_SHM_GPA + SF_SHM_MAX_SIZE);
         g_free(content);
         g_free(path);
         return -1;
     }
-    seed = g_malloc0(size);
-    sf_shm_fill_header(seed, (uint32_t)size);
-    memcpy(seed + SF_SHM_EXP_OFF, content, len);
-    sf_shm_register((uint64_t)(uintptr_t)host, size);
-    ret = sf_shm_remap(seed, true, errp);
-    if (ret == 0) {
-        /* One word survives the zeroing: the tree's exec capability. It is not an
-         * instruction crossing time (that is what the zeroing is for) but a fact
-         * about the guest binary frozen in this tree, and the guest cannot restamp
-         * it — a cold-started worker parks with zero guest instructions executed,
-         * which is exactly when the host wants to read it. Overlay first, then the
-         * common base, same precedence as the shm store copy above. */
-        uint32_t cap = overlay ? sf_snap_read_exec_cap(overlay) : 0;
-
-        sf_shm_write_exec_cap(cap ? cap : sf_snap_read_exec_cap(base));
+    if (len != SF_SHM_TEMP_EXP_LEN) {
+        /* The zone is a compile-time constant now, so a differently sized shm.buf
+         * is a tree built by another engine — loud, not padded. */
+        error_setg(errp, "sf_cold_start: %s is %zu bytes, the temporary experiment "
+                   "zone is %u — this tree was built by a different engine",
+                   path, (size_t)len, (unsigned)SF_SHM_TEMP_EXP_LEN);
+        g_free(content);
+        g_free(path);
+        return -1;
     }
-    g_free(seed);
+
+    /* PRESERVE: copy out before the MAP_FIXED inside sf_shm_map_segments wipes it. */
+    pers_seed = g_memdup2(w + SF_SHM_PERS_OFF, SF_SHM_PERS_LEN);
+    sf_shm_fill_desc(pers_seed);
+
+    /* FILL. */
+    temp_seed = g_malloc0(SF_SHM_TEMP_LEN);
+    sf_shm_fill_params(temp_seed);
+    memcpy(temp_seed + SF_SHM_TEMP_EXP_OFF, content, len);
+
+    sf_shm_register((uint64_t)(uintptr_t)(w + SF_SHM_TEMP_OFF), SF_SHM_TEMP_LEN);
+    ret = sf_shm_map_segments(pers_seed, temp_seed, true, errp);
+
+    g_free(pers_seed);
+    g_free(temp_seed);
     g_free(content);
     g_free(path);
     return ret;

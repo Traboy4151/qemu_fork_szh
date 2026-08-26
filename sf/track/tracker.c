@@ -96,15 +96,15 @@ static void sf_track_arena_init(size_t total_pages)
     g_ahdr->off_src = off_src;
     g_ahdr->off_out = off_out;
     g_ahdr->n_cand = 0;
-    /* The sf-shm region is no_restore: restore never copies it, so it is NOT
-     * part of the tracking set — the kernel must neither append its pages as
-     * candidates nor count a host-side zap of one of their leaves as spill.
-     * Lockup root-fix, plan 2026-07-17-03; widened from one gfn to a range in
-     * 07-29-01 T2 so the region can grow past a page. The GPA is a compile-time
-     * constant, the length is not (shm.exp_pages / the base's manifest) — it
-     * covers the region, not the larger constant memmap= window, whose unused
-     * tail is ordinary tracked RAM. Region not established yet ⇒ len 0 = "none". */
-    g_ahdr->ignore_base = SF_SHM_GPA >> 12;
+    /* The sf-shm TEMPORARY segment is the exclusion range: restore never copies
+     * it, so it is NOT part of the tracking set — the kernel must neither append
+     * its pages as candidates nor count a host-side zap of one of their leaves as
+     * spill. Lockup root-fix, plan 2026-07-17-03; widened from one gfn to a range
+     * in 07-29-01 T2. Both ends are compile-time constants now, so this is exactly
+     * the temp memfd's range. The PERSISTENT segment is deliberately outside it:
+     * it is diffed and rolled back like ordinary RAM, which is what makes it ride
+     * the tree. Window not established yet ⇒ sf_shm_len 0 = "none". */
+    g_ahdr->ignore_base = (SF_SHM_GPA + SF_SHM_TEMP_OFF) >> 12;
     g_ahdr->ignore_n = sf_shm_len >> 12;
     g_ava = (uint64_t *)((uint8_t *)g_arena + off_va);
     g_asrc = (uint64_t *)((uint8_t *)g_arena + off_src);
@@ -171,7 +171,7 @@ void sf_track_arena_register(void)
  * the [new_start,new_count) segment. sf_wpcold_plan() then builds the restore
  * plan straight from the arena. Every failure here is fail-loud: an incomplete
  * dirty set rolled back = silent stale, worse than a crash. */
-/* track.spill_at_round=N (teeth only): right before the Nth doorbell, zap every
+/* track.fault_inject_spill_at_round=N (teeth only): right before the Nth doorbell, zap every
  * candidate's NPT leaf with an mprotect flip (RO -> RW back) — the mmu_notifier
  * invalidate fires and KVM drops the leaves, but the page CONTENT survives,
  * exactly like the real host-side zap sources (reclaim swap-out, file-page
@@ -190,26 +190,26 @@ void sf_track_arena_register(void)
  * that arm too. */
 static void sf_spill_at_round_maybe(void)
 {
-    if ((long)g_round == sf_config()->spill_at_round && g_ahdr->n_cand) {
+    if ((long)g_round == sf_config()->fault_inject_spill_at_round && g_ahdr->n_cand) {
         size_t psize = qemu_real_host_page_size();
         if (sf_config()->mlock) {
             if (madvise((void *)(uintptr_t)g_ava[0], psize, MADV_DONTNEED) < 0) {
-                fprintf(stderr, "sf-teeth: spill_at_round madvise blocked by mlock "
+                fprintf(stderr, "sf-teeth: fault_inject_spill_at_round madvise blocked by mlock "
                         "— madvise-class zap impossible, proceeding to mprotect zap\n");
             } else {
-                fprintf(stderr, "sf-teeth: spill_at_round mlock FAILED to block "
+                fprintf(stderr, "sf-teeth: fault_inject_spill_at_round mlock FAILED to block "
                         "madvise — protection broken\n");
                 abort();
             }
         }
-        fprintf(stderr, "sf-teeth: spill_at_round fired at round %zu — mprotect-zapping "
+        fprintf(stderr, "sf-teeth: fault_inject_spill_at_round fired at round %zu — mprotect-zapping "
                 "%llu candidates (content-preserving leaf loss)\n",
                 g_round, (unsigned long long)g_ahdr->n_cand);
         for (uint64_t i = 0; i < g_ahdr->n_cand; i++) {
             void *p = (void *)(uintptr_t)g_ava[i];
             if (mprotect(p, psize, PROT_READ) ||
                 mprotect(p, psize, PROT_READ | PROT_WRITE)) {
-                fprintf(stderr, "sf-teeth: spill_at_round mprotect failed: %s\n",
+                fprintf(stderr, "sf-teeth: fault_inject_spill_at_round mprotect failed: %s\n",
                         strerror(errno));
                 abort();   /* a tooth that cannot bite must not pass silently */
             }
@@ -534,7 +534,7 @@ void sf_track_end(void)
     }
 }
 
-/* snap.tripwire_inject_at_drain=N (teeth only): at the Nth drain, emulate a QEMU-side
+/* snap.fault_inject_tripwire_at_drain=N (teeth only): at the Nth drain, emulate a QEMU-side
  * (userspace) write to snapshot RAM through the memory API — the path device
  * models / DMA would take (F13). It must land in invalidate_and_set_dirty and
  * trip the armed tripwire (default: abort). A silent pass = the userspace-write
@@ -543,14 +543,14 @@ void sf_track_end(void)
 static void sf_tripwire_inject_at_drain_maybe(void)
 {
     static size_t drains;
-    int64_t at_drain = sf_config()->tripwire_inject_at_drain;
+    int64_t at_drain = sf_config()->fault_inject_tripwire_at_drain;
 
     if (at_drain <= 0) {   /* drains count from 1, so 0 is the off value */
         return;
     }
     if ((int64_t)++drains == at_drain) {
         uint64_t junk = 0xabababababababab;
-        fprintf(stderr, "sf-teeth: tripwire_inject_at_drain fired at drain %zu "
+        fprintf(stderr, "sf-teeth: fault_inject_tripwire_at_drain fired at drain %zu "
                 "— host-writing gpa 0x100000\n", drains);
         (void)address_space_write(&address_space_memory, 0x100000,
                                   MEMTXATTRS_UNSPECIFIED, &junk, sizeof(junk));
