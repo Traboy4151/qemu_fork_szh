@@ -52,4 +52,15 @@
  */
 #define SF_CP_SITE_MAX 32
 
+/**
+ * 边界应答 `'c'` 的 payload 里,**意图**那一格的「这不是一个意图」取值。
+ *
+ * 什么时候会出现:从超时停车发起的 restore 把 vCPU 留在 checkpoint 的那发 `outl` 上
+ * (它不在 I/O handler 里,没人替它补完 PIO),resume 于是**重新执行**那条 outl,而
+ * `%eax` 里还烤着 restore baked 进去的 node id —— 这正是那种 restore 能走到下一条边界的
+ * 原因。那个数是 node id 不是意图,所以引擎在这一格填本值,而不是把 node id 塞进一个
+ * host 会按 `SF_CP_*` 解码的字段。
+ */
+#define SF_CP_INTENT_UNRECOGNIZED 255
+
 #endif  /* SF_CP_WIRE_H */

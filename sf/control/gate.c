@@ -264,6 +264,32 @@ static bool sf_gate_snapshot_ok_locked(void)
         || sf_gate_state == SF_CS_PARKED_EXIT;
 }
 
+/* The 'c' payload: low 8 bits = the guest's intent at this boundary, next 8 = its
+ * SEMANTIC ID, high 16 stay 0. Both halves used to be unreadable — every parked
+ * boundary arrived as a naked 'c', so a guest that asked to SNAPSHOT and one that
+ * merely yielded looked identical, and nothing said WHICH trap site it was. The
+ * first is what pays back retiring STRICT (its whole value was catching an
+ * unsanctioned self-drive); the second turns "did the guest land where I think it
+ * did" from a counted-boundaries convention into an assertion on identity.
+ *
+ * 'f' (OFFER, payload = byte count) and 'q' (EXIT, payload = rc) have their payload
+ * spoken for and cannot carry this — a registered gap, plan 2026-08-17-01 §7. */
+static uint32_t sf_gate_cp_payload(uint64_t intent, uint32_t site)
+{
+    /* Anything outside the intent set is NOT an intent, and must not be shipped in
+     * a field the host decodes as SF_CP_*. The live case: a restore issued from a
+     * timeout stop leaves the vcpu ON the checkpoint outl (it is not inside the I/O
+     * handler, so nothing completes the PIO for it), and resuming re-executes that
+     * outl with the node id still baked in %eax — which is precisely how such a
+     * restore reaches the next boundary at all. That number is a node id, not an
+     * intent; report SF_CP_INTENT_UNRECOGNIZED and let the host see it for what it
+     * is instead of decoding a node id as a command. */
+    uint32_t code = intent <= SF_CP_OFFER ? (uint32_t)intent
+                                          : SF_CP_INTENT_UNRECOGNIZED;
+
+    return code | ((site & 0xFFu) << 8);
+}
+
 /*
  * Apply the gate to the guest's port-write value and emit the boundary's initial
  * response. Returns true if the guest resumes (a let-through self-restore), false if it
@@ -273,6 +299,7 @@ static bool sf_gate_snapshot_ok_locked(void)
  */
 bool sf_gate_boundary_enter(uint64_t val)
 {
+    uint32_t site;
     bool allow;
 
     qemu_mutex_lock(&sf_gate_mtx);
@@ -293,7 +320,8 @@ bool sf_gate_boundary_enter(uint64_t val)
      * The id is already range-checked at the single entry in sf/checkpoint.c, so the
      * shift is in range. Bit 0 catches every boundary that carries no id, which is
      * what "the old global mode" collapsed to. */
-    allow = (sf_config()->gate_mask >> sf_cp_guest_site()) & 1u;
+    site = sf_cp_guest_site();
+    allow = (sf_config()->gate_mask >> site) & 1u;
 
     sf_gate_guest_intent = val;   /* what the guest asked for at this boundary (①b) */
     bool resume = false;
@@ -331,7 +359,11 @@ bool sf_gate_boundary_enter(uint64_t val)
                  * the next `X`/`D`/`s` is legal right away. Intent goes back to NOP:
                  * the guest asked for the OFFER, not for this stop. */
                 sf_gate_guest_intent = SF_CP_NOP;
-                sf_gate_park_boundary(SF_CS_PARKED_SNAPSHOT, SF_ST_CHECKPOINT, 0);
+                /* The site is the one the restore landed on, not this OFFER's: the
+                 * vcpu now sits on that node's outl, and "where does it stand" is
+                 * what the host reads this field for. */
+                sf_gate_park_boundary(SF_CS_PARKED_SNAPSHOT, SF_ST_CHECKPOINT,
+                                      sf_gate_cp_payload(SF_CP_NOP, sf_cp_guest_site()));
             }
             return false;
         }
@@ -378,12 +410,15 @@ bool sf_gate_boundary_enter(uint64_t val)
              * the vcpu parked (resume stays false → command loop). */
         } else {
             /* stop (0) or any unrecognized value: park as a checkpoint */
-            sf_gate_park_boundary(SF_CS_PARKED_CHECKPOINT, SF_ST_CHECKPOINT, 0);
+            sf_gate_park_boundary(SF_CS_PARKED_CHECKPOINT, SF_ST_CHECKPOINT,
+                                  sf_gate_cp_payload(val, site));
         }
     } else {
         /* This boundary's bit is clear: whatever the guest asked for, it yields
-         * -> 'c' and the host decides (EXIT was taken above). */
-        sf_gate_park_boundary(SF_CS_PARKED_CHECKPOINT, SF_ST_CHECKPOINT, 0);
+         * -> 'c' and the host decides (EXIT was taken above). The payload says what
+         * it asked for and where, so "yielded" and "asked to snapshot" stay apart. */
+        sf_gate_park_boundary(SF_CS_PARKED_CHECKPOINT, SF_ST_CHECKPOINT,
+                              sf_gate_cp_payload(val, site));
     }
 
     /* No trailing flush: every parking branch above went through the park exit,
@@ -391,6 +426,7 @@ bool sf_gate_boundary_enter(uint64_t val)
      * notify-policy restore failure) already replied 'e' itself. */
     return resume;
 }
+
 
 /* The pipe verb `g` and the config key `ctl.gate_mask` are two doors onto ONE
  * value, so the verb goes through the config table rather than assigning the
@@ -778,7 +814,13 @@ static void sf_gate_cold_park(CPUState *cpu, run_on_cpu_data unused)
     vm_start();   /* resumes THIS vcpu, which is about to park in the loop below */
     bql_unlock();
     sf_gate_guest_intent = SF_CP_NOP;   /* no guest asked for this stop: `c` is free */
-    sf_gate_park_boundary(SF_CS_PARKED_SNAPSHOT, SF_ST_CHECKPOINT, 0);
+    /* Intent NOP (nobody asked), but the site is real: the restored vcpu sits on the
+     * outl the snapshot was taken at, so %ecx still holds that site's id — which is
+     * exactly the "where did cold-start land me" the host wants to assert. */
+    sf_gate_park_boundary(SF_CS_PARKED_SNAPSHOT, SF_ST_CHECKPOINT,
+                          sf_gate_cp_payload(SF_CP_NOP,
+                                             kvm_enabled()
+                                             ? (uint32_t)sf_kvm_get_rcx(cpu) : 0));
     sf_gate_park_wait();
     bql_lock();
 }
