@@ -31,6 +31,13 @@
  * readback). Call on the vcpu thread inside the exit handler (current_cpu). */
 uint32_t sf_cp_guest_arg(void);
 
+/* The boundary's SEMANTIC ID: %ecx — an EXPERIMENT-layer number naming which trap
+ * site the guest fell out of. The engine never interprets it; it only carries it
+ * (out in the boundary reply's payload) and indexes the gate mask with it. 0 = no
+ * semantic id, 1..SF_CP_SITE_MAX-1 usable; out of range is a build error and takes
+ * the same loud dead end as an unknown intent. 0 under TCG. */
+uint32_t sf_cp_guest_site(void);
+
 /* Reply the guest reads back (in %rax on KVM, inl readback on TCG): the active
  * node id for every cmd. It is baked into %rax before the snapshot capture, so
  * snapshot() returns the id uniformly whether the guest just snapshotted, was

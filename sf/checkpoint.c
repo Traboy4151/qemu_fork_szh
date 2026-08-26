@@ -94,6 +94,23 @@ uint32_t sf_cp_guest_arg(void)
     return kvm_enabled() ? (uint32_t)sf_kvm_get_rbx(current_cpu) : 0;
 }
 
+uint32_t sf_cp_guest_site(void)
+{
+    return kvm_enabled() ? (uint32_t)sf_kvm_get_rcx(current_cpu) : 0;
+}
+
+/* THE loud dead end for "the two sides do not agree on the ABI": an unknown
+ * intent, or a semantic id outside the id space. Neither is a runtime state the
+ * host could sensibly act on — both mean the guest binary in this tree and this
+ * engine were built against different definitions, so say which and hand back a
+ * reply no caller can mistake for a node id. Sets g_sf_cp_reply; the caller
+ * pushes it. */
+static void sf_cp_abi_mismatch(const char *what, uint32_t v)
+{
+    fprintf(stderr, "sf-cp: %s %u — guest and host disagree on the ABI\n", what, v);
+    g_sf_cp_reply = 0xFFFFFFFFu;
+}
+
 /* Terminal state capture: the guest yields an ordinary checkpoint boundary BEFORE
  * it asks to exit — the host takes `S` there and gets a MB-sized diff node the
  * microscope reads on its main path. See tools/sf/doc/usage/control.md「exit」. */
@@ -161,8 +178,7 @@ bool sf_cp_execute_and_reply(uint32_t val)
         if (take_bql) { bql_lock(); }
         sf_exit_now((int)id);
     default:
-        fprintf(stderr, "sf-cp: unknown cmd %u\n", val);
-        g_sf_cp_reply = 0xFFFFFFFFu;
+        sf_cp_abi_mismatch("unknown cmd", val);
         break;
     }
 
@@ -180,6 +196,23 @@ static void sf_cp_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
         fprintf(stderr, "sf-cp: cmd=%" PRIu64 " on NON-VCPU-THREAD — ignored\n",
                 val);
         return;
+    }
+
+    /* The semantic id rides %ecx (sf/checkpoint.h). Validate it HERE, at the one
+     * entry every boundary passes through, before anything else looks at this
+     * boundary: an out-of-range id means the guest names sites this engine has no
+     * bit for, and every downstream decision (the gate mask, the reply payload)
+     * would be made against a number neither side agrees on. */
+    {
+        uint32_t site = sf_cp_guest_site();
+
+        if (site >= SF_CP_SITE_MAX) {
+            sf_cp_abi_mismatch("semantic id", site);
+            if (kvm_enabled()) {
+                sf_kvm_put_rax(current_cpu, g_sf_cp_reply);
+            }
+            return;
+        }
     }
 
     /* plan 2026-08-09-01: THE trigger-change point. Every checkpoint the guest

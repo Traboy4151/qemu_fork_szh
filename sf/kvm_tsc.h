@@ -49,6 +49,9 @@ void sf_kvm_put_rax(CPUState *cs, uint64_t value);
 /* Read the guest's %RBX (pull from KVM first). */
 uint64_t sf_kvm_get_rbx(CPUState *cs);
 
+/* Read the guest's %RCX (pull from KVM first) — the boundary's semantic id. */
+uint64_t sf_kvm_get_rcx(CPUState *cs);
+
 /* Read the guest's %RIP (pull from KVM first). At a PIO exit it still points AT the
  * outl; the dump detour uses it to assert the ACK site and the restored site are the
  * same instruction (sf/dump.c). */

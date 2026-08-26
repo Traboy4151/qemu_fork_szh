@@ -3968,6 +3968,17 @@ uint64_t sf_kvm_get_rbx(CPUState *cs)
     return X86_CPU(cs)->env.regs[R_EBX];
 }
 
+/* Read the guest's %RCX (pull from KVM first). Carries the CHECKPOINT boundary's
+ * SEMANTIC ID — an experiment-layer number naming which trap site the guest fell
+ * out of; the engine never interprets it. Free to read: cpu_synchronize_state
+ * above already pulled the whole register set down, so this is one more field
+ * read, not one more ioctl. */
+uint64_t sf_kvm_get_rcx(CPUState *cs)
+{
+    cpu_synchronize_state(cs);
+    return X86_CPU(cs)->env.regs[R_ECX];
+}
+
 /* Read the guest's %RIP (pull from KVM first). At a PIO exit this is the outl
  * instruction itself — KVM skips it on the way back in, not before the exit — so
  * the dump detour can compare its ACK site against the site the closing restore
