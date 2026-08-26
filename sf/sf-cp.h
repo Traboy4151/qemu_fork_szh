@@ -27,7 +27,7 @@
 #define SF_CP_EXIT 3
 
 /**
- * 「(VA,len) 写好了框架控制段,来读」—— 大块数据出境。发完裸 continue 正常收尾,不像 EXIT
+ * 「(VA,len) 写好了临时段引擎区,来读」—— 大块数据出境。发完裸 continue 正常收尾,不像 EXIT
  * 那样调用点不可达。
  */
 #define SF_CP_OFFER 5

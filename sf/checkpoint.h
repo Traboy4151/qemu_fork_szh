@@ -22,7 +22,7 @@
  * (gate.c sf_gate_boundary_enter)。它共用那一发 outl:那条规矩护的是 RESTORE 的 longjmp
  * 目标,而 EXIT 既不返回也不碰树。
  *
- * OFFER:「(VA,len) 已 stage 在 sf-shm 框架控制段,来读」。共用同一发 outl(理由同 EXIT:
+ * OFFER:「(VA,len) 已 stage 在 sf-shm 临时段引擎区,来读」。共用同一发 outl(理由同 EXIT:
  * 不新增机械),而且 dump 绕行额外依赖它 —— 绕行以 restore 回 dump 节点收尾,vcpu 落回**这
  * 一发** outl,KVM 的 complete_fast_pio_out 才看得到 RIP 没动、把挂着的 PIO 补完。 */
 
