@@ -46,7 +46,11 @@ static bool      sf_gate_have_cmd;
 static SfCtlCmd  sf_gate_cmd;
 
 static SfCtlState sf_gate_state = SF_CS_RUNNING;
-static QEMUTimer *sf_gate_timer;
+/* One timer per clock: a QEMUTimer's clock is fixed at creation, and
+ * ctl.flight_timeout_clock is a runtime knob. Arm whichever the config names,
+ * disarm both — nothing else has to know which one is live. */
+static QEMUTimer *sf_gate_timer_host;    /* QEMU_CLOCK_REALTIME */
+static QEMUTimer *sf_gate_timer_guest;   /* QEMU_CLOCK_VIRTUAL */
 /* The gate mask + resume timeout live in sf_config() (§2.1) and are read at point of
  * use, so an HMP sf_config change takes effect on the next boundary/resume. The
  * reads race benignly with the main-loop writer (int/enum config knobs; a stale
@@ -82,14 +86,24 @@ static uint32_t sf_gate_exit_rc;
 static void sf_gate_arm_locked(void)
 {
     int64_t ms = sf_config()->flight_timeout_ms;
+    bool guest_clock = sf_config()->flight_timeout_clock == SF_FLIGHT_CLOCK_GUEST;
+    QEMUClockType clk = guest_clock ? QEMU_CLOCK_VIRTUAL : QEMU_CLOCK_REALTIME;
+    QEMUTimer *t = guest_clock ? sf_gate_timer_guest : sf_gate_timer_host;
+
     if (ms > 0) {
-        timer_mod(sf_gate_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + ms);
+        timer_mod(t, qemu_clock_get_ms(clk) + ms);
     }
 }
 
+/* Both, always: the knob can flip between an arm and the disarm that answers it,
+ * and a timer left armed on the other clock would fire into a boundary that has
+ * already been claimed. (Harmless — sf_gate_timer_fire no-ops unless the state is
+ * RUNNING — but leaving it live is the kind of thing that is only harmless until
+ * it is not.) */
 static void sf_gate_disarm_locked(void)
 {
-    timer_del(sf_gate_timer);
+    timer_del(sf_gate_timer_host);
+    timer_del(sf_gate_timer_guest);
 }
 
 /* Record the owed reply (status + payload + optional fd) for the parked/stopped
@@ -990,9 +1004,13 @@ void sf_gate_stopped_cmd(const SfCtlCmd *cmd)
 
 /*
  * vm_stop can't run inside a QEMUTimer callback: pause_all_vcpus ->
- * qemu_clock_enable(QEMU_CLOCK_VIRTUAL, false) waits on the timer list's
- * timers_done_ev, which is only set after this timerlist_run_timers iteration
- * returns — i.e. after we return — so a direct vm_stop here self-deadlocks. So
+ * qemu_clock_enable(QEMU_CLOCK_VIRTUAL, false) waits on the VIRTUAL timer list's
+ * timers_done_ev, which is only set after that list's timerlist_run_timers
+ * iteration returns — i.e. after we return, when the guest-clock timer is the one
+ * that fired — so a direct vm_stop here self-deadlocks. The deferral below is
+ * unconditional rather than per-clock: the host-clock timer runs on another list
+ * and would not deadlock, but one path through this callback is worth more than a
+ * saved hop, and "which list am I on" is not a thing this code should have to know. So
  * the timer just claims the stop (state + owed 't') and defers the vm_stop to
  * the main loop via qemu_system_vmstop_request; a vm_change_state_handler
  * (sf_gate_vm_state_cb) flushes 't' once the deferred vm_stop completes and the
@@ -1057,7 +1075,8 @@ void sf_gate_init(void)
 {
     qemu_mutex_init(&sf_gate_mtx);
     qemu_cond_init(&sf_gate_cond);
-    sf_gate_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, sf_gate_timer_fire, NULL);
+    sf_gate_timer_host = timer_new_ms(QEMU_CLOCK_REALTIME, sf_gate_timer_fire, NULL);
+    sf_gate_timer_guest = timer_new_ms(QEMU_CLOCK_VIRTUAL, sf_gate_timer_fire, NULL);
     sf_gate_state = SF_CS_RUNNING;
     /* gate mask + timeout are read live from sf_config() (§2.1) at each
      * boundary/arm — nothing to cache here. */

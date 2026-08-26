@@ -77,7 +77,10 @@ static SfCfgItem sf_cfg_table[] = {
       .help = "SF_CP_EXIT parks as PARKED_EXIT ('q' + the guest's rc, a full u32 the process exit code would truncate to 8 bits) instead of ending the process; the host then decides (snapshot/persist/restore back, or `c` = agree and exit with that rc). Only changes the allow mode — disable/strict already park an exit" },
     { .key = "ctl.flight_timeout_ms", .type = SF_T_I64, .def = "0", .runtime = true,
       .dst = &sf_cfg.flight_timeout_ms,
-      .help = "watchdog on the FLIGHT, not on the park: armed when a boundary resumes, disarmed at the next one, and if the guest fails to reach one within this many ms of VIRTUAL clock the VM stops and the host gets 't'. A parked boundary always waits for the host forever. 0 = no watchdog; a new value takes effect at the next resume" },
+      .help = "watchdog on the FLIGHT, not on the park: armed when a boundary resumes, disarmed at the next one, and if the guest fails to reach one within this many ms (of the clock ctl.flight_timeout_clock names) the VM stops and the host gets 't'. A parked boundary always waits for the host forever. 0 = no watchdog; a new value takes effect at the next resume" },
+    { .key = "ctl.flight_timeout_clock", .type = SF_T_ENUM, .def = "host", .runtime = true,
+      .dst = &sf_cfg.flight_timeout_clock, .vals = "host|guest",
+      .help = "which clock ctl.flight_timeout_ms counts in. host (default) = wall time, the watchdog's own job — it answers 'has this run wedged', and it must keep counting through work the host itself is doing. guest = the VM's virtual clock, which stops with the VM and which the engine freezes and rewinds at every snapshot/restore: on a self-driving snapshot loop a guest-clock deadline can sit unreached for unbounded wall time, which is a deliberate semantic, not a miss. Pick guest only when the deadline really is about guest-visible time" },
     { .key = "ctl.restore_fail_policy", .type = SF_T_ENUM, .def = "panic", .runtime = true,
       .dst = &sf_cfg.restore_fail_policy, .vals = "panic|notify|pause",
       .help = "a failed restore is fatal to the run and never a guest-visible sentinel, so this only picks HOW it dies: panic = report + abort (see ctl.restore_fatal_exit_code), notify = reply SF_ST_ERROR and stay parked so the host can act, falling back to panic when no sfctl chardev is attached, pause = deferred vm_stop for HMP/gdb triage, after which the guest leaves the park and the control pipe is effectively dead" },
@@ -553,6 +556,8 @@ void sf_config_load(void)
      * whole review. (track.apply_threads "auto|1|2" and snap.tripwire
      * "count|abort" have no C enum to drift against — their consumers read the
      * position itself, tracker.c sf_apply_threads / tripwire.c.) */
+    QEMU_BUILD_BUG_ON(SF_FLIGHT_CLOCK_HOST != 0 ||
+                      SF_FLIGHT_CLOCK_GUEST != 1);        /* ctl.flight_timeout_clock */
     QEMU_BUILD_BUG_ON(SF_RFP_PANIC != 0 || SF_RFP_NOTIFY != 1 ||
                       SF_RFP_PAUSE != 2);                  /* ctl.restore_fail_policy */
     QEMU_BUILD_BUG_ON(SF_WP_ALL != 0 || SF_WP_ALL_EVERY_N != 1 ||

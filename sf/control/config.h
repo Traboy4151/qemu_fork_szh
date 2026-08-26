@@ -41,6 +41,19 @@ typedef enum {
     SF_RFP_PAUSE,       /* vm_stop(PAUSED) — freeze the VM for manual triage (HMP/gdb) */
 } SfRestoreFailPolicy;
 
+/* ctl.flight_timeout_clock: which clock the flight watchdog counts in.
+ *
+ * HOST is the default because the watchdog is the HOST's backstop: it answers
+ * "has this run wedged", and the guest timeline is something the engine itself
+ * freezes and rewinds at every snapshot/restore — a deadline measured on it can
+ * sit unreached for unbounded wall time while the guest happily self-drives.
+ * GUEST is kept for the case where the question really is about guest-visible
+ * time (a deadline that must not count the host's own snapshot work). */
+typedef enum {
+    SF_FLIGHT_CLOCK_HOST = 0,   /* QEMU_CLOCK_REALTIME: wall time, never frozen */
+    SF_FLIGHT_CLOCK_GUEST,      /* QEMU_CLOCK_VIRTUAL: stops with the VM, moves with the guest */
+} SfFlightClock;
+
 /* snap.root_backing: where the root RAM shadow lives. */
 typedef enum { SF_ROOT_BACKING_FILE = 0, SF_ROOT_BACKING_ANON } SfRootBacking;
 
@@ -58,7 +71,8 @@ typedef enum { SF_IDENT_EXACT = 0, SF_IDENT_CACHED } SfIdentMode;
 typedef struct {
     char          common_dir[1024];
     char          private_dir[1024];
-    int64_t       flight_timeout_ms;   /* 0 = infinite */
+    int64_t       flight_timeout_ms;    /* 0 = infinite */
+    SfFlightClock flight_timeout_clock;
     uint32_t      gate_mask;
     bool          pause_on_exit;       /* SF_CP_EXIT parks instead of ending the process */
     SfRestoreFailPolicy restore_fail_policy;
