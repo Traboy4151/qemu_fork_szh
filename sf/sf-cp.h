@@ -55,12 +55,28 @@
 /**
  * 边界应答 `'c'` 的 payload 里,**意图**那一格的「这不是一个意图」取值。
  *
- * 什么时候会出现:从超时停车发起的 restore 把 vCPU 留在 checkpoint 的那发 `outl` 上
- * (它不在 I/O handler 里,没人替它补完 PIO),resume 于是**重新执行**那条 outl,而
- * `%eax` 里还烤着 restore baked 进去的 node id —— 这正是那种 restore 能走到下一条边界的
- * 原因。那个数是 node id 不是意图,所以引擎在这一格填本值,而不是把 node id 塞进一个
- * host 会按 `SF_CP_*` 解码的字段。
+ * 到达路径:guest 往 0x520 写了一个不在本模块取值集里的数 —— 退役的编号 4、比 host 新的
+ * guest 发出的编号、或者探针那种 `sf_gate_cmd=<任意数>` 的直驱。引擎对这类值的既定处置是
+ * **当普通停点 park 下来交给 host**(不是拒绝),所以它得有个说得出口的报法:填本值,而不是
+ * 把那个数塞进一个 host 会按 `SF_CP_*` 解码的字段。
  */
 #define SF_CP_INTENT_UNRECOGNIZED 255
+
+/**
+ * 那一发 `outl %eax, %dx` 的**机器码与长度**。三方共用一份:guest 侧发它(C 的内联汇编、
+ * Go 的 `OUTL`),host 侧在「把 vCPU 从这条指令上放过去」时要按它推进 RIP。
+ *
+ * 为什么 host 需要它:边界语境下的 restore 由 KVM 的 `complete_fast_pio_out` 替我们补完
+ * PIO、顺带跳过这条指令;而**非边界语境**(超时停车上发起的 restore、cold-start)的 vCPU
+ * 根本不在 I/O handler 里,没人替它补 —— 引擎必须自己推进 RIP,否则 resume 会**重新执行**
+ * 这条 outl,凭空多出一条 guest 从没发起过的边界。
+ *
+ * 推进之前先按 [`OUTL_OPCODE`] 验一眼:汇编器要是哪天换了别的编码(带 `0x66` 前缀的形式、
+ * 或 `outl %eax,$imm8` 的 `0xE7 imm8`),长度就不是 1 了 —— 验不过当场响亮地报,而不是
+ * 按错的长度把 RIP 推到指令中间。
+ */
+#define SF_CP_OUTL_OPCODE 239
+
+#define SF_CP_OUTL_LEN 1
 
 #endif  /* SF_CP_WIRE_H */

@@ -62,6 +62,7 @@
 #include "hw/i386/e820_memory_layout.h"
 
 #include "sf/kvm_tsc.h"
+#include "sf/sf-cp.h"   /* SF_CP_OUTL_OPCODE / SF_CP_OUTL_LEN */
 
 #include "hw/xen/xen.h"
 
@@ -3997,14 +3998,18 @@ int sf_kvm_skip_checkpoint_outl(CPUState *cs)
     if (!cs || kvm_vcpu_ioctl(cs, KVM_GET_REGS, &regs) < 0) {
         return -1;
     }
+    /* Verify before advancing: the length below is only right for THIS encoding,
+     * and the checkpoint outl's encoding is our own ABI (sf_layout::cp). If an
+     * assembler ever emitted another form, advancing by the wrong length would put
+     * RIP inside an instruction — say so instead. */
     if (cpu_memory_rw_debug(cs, regs.rip, &opcode, 1, false) < 0 ||
-        opcode != 0xef) {
-        error_report("sf: cold-start RIP 0x%" PRIx64
-                     " is not checkpoint outl (opcode=0x%02x)",
-                     (uint64_t)regs.rip, opcode);
+        opcode != SF_CP_OUTL_OPCODE) {
+        error_report("sf: restored RIP 0x%" PRIx64
+                     " is not the checkpoint outl (opcode=0x%02x, want 0x%02x)",
+                     (uint64_t)regs.rip, opcode, SF_CP_OUTL_OPCODE);
         return -1;
     }
-    regs.rip++;
+    regs.rip += SF_CP_OUTL_LEN;
     if (kvm_vcpu_ioctl(cs, KVM_SET_REGS, &regs) < 0) {
         return -1;
     }

@@ -26,7 +26,7 @@
 #include "qapi/error.h"
 #include "sf/sf.h"                /* sf_checkpoint_snapshot */
 #include "sf/checkpoint.h"        /* SF_CP_SNAPSHOT/RESTORE */
-#include "sf/kvm_tsc.h"           /* sf_kvm_get_rip: the cold-start park's tooth */
+#include "sf/kvm_tsc.h"           /* sf_kvm_get_rip / sf_kvm_skip_checkpoint_outl */
 #include "sf/shm.h"               /* sf_shm_stamp after a cold-start */
 #include "sf/snap/cold.h"         /* sf_cold_start: the `C` command */
 #include "sf/snap/node.h"         /* sf_snap_restore / sf_active / have_snapshot */
@@ -277,13 +277,11 @@ static bool sf_gate_snapshot_ok_locked(void)
 static uint32_t sf_gate_cp_payload(uint64_t intent, uint32_t site)
 {
     /* Anything outside the intent set is NOT an intent, and must not be shipped in
-     * a field the host decodes as SF_CP_*. The live case: a restore issued from a
-     * timeout stop leaves the vcpu ON the checkpoint outl (it is not inside the I/O
-     * handler, so nothing completes the PIO for it), and resuming re-executes that
-     * outl with the node id still baked in %eax — which is precisely how such a
-     * restore reaches the next boundary at all. That number is a node id, not an
-     * intent; report SF_CP_INTENT_UNRECOGNIZED and let the host see it for what it
-     * is instead of decoding a node id as a command. */
+     * a field the host decodes as SF_CP_*. It is reachable whenever the guest writes
+     * a value this engine does not know — the retired command 4, a newer guest, or a
+     * probe driving 0x520 with an arbitrary number — and the standing treatment for
+     * those is to park them as an ordinary checkpoint, so the reply needs a way to
+     * say so. */
     uint32_t code = intent <= SF_CP_OFFER ? (uint32_t)intent
                                           : SF_CP_INTENT_UNRECOGNIZED;
 
@@ -896,6 +894,28 @@ static bool sf_gate_stopped_resume(const SfCtlCmd *cmd)
             error_free(err);
             sf_restore_fail(id, "restore engine error");
             return false;   /* stopped stays stopped */
+        }
+        /* Step past the checkpoint outl the restore just landed on. THIS is what
+         * makes a restore taken here identical, as the guest sees it, to one taken
+         * at a boundary: there the vCPU sits inside the PIO exit handler and KVM's
+         * complete_fast_pio_out retires the instruction on the way back in, but a
+         * timeout stop left the vCPU in stock QEMU's run loop with nothing pending,
+         * so resuming would RE-EXECUTE the outl — a boundary the guest never issued,
+         * carrying the restore-baked node id in %eax as its command word. The guest
+         * resumes after the outl with that node id in %eax, exactly as the boundary
+         * path does. */
+        if (kvm_enabled() && sf_kvm_skip_checkpoint_outl(first_cpu) < 0) {
+            /* Same escape hatch, same reason as cold-start's: a node captured
+             * mid-userspace by an experimental smoke has no outl to step over. */
+            if (sf_config()->cold_allow_any_rip) {
+                warn_report("snap.cold_allow_any_rip: resume at non-checkpoint RIP");
+            } else {
+                if (take_bql) { bql_unlock(); }
+                fprintf(stderr, "sf-gate: stopped restore %u landed on a "
+                        "non-checkpoint RIP\n", id);
+                sf_restore_fail(id, "restored RIP is not the checkpoint outl");
+                return false;
+            }
         }
         /* vm_start with the BQL held (matches HMP); release before the gate
          * mutex to keep sf_gate_mtx never nested under the BQL. */

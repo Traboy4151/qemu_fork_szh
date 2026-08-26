@@ -65,9 +65,15 @@ uint64_t sf_kvm_get_rip(CPUState *cs);
  * target-only, and sf/ is compiled target-agnostic. */
 int sf_kvm_triggers(CPUState *cs, struct kvm_sf_triggers *t);
 
-/* Cold-start has already completed the checkpoint I/O in the host. Verify that
- * the restored RIP points at `outl %eax,%dx` (opcode 0xEF), then advance past
- * it so resume does not issue a second SNAPSHOT. */
+/* Step the vCPU past the checkpoint outl it was restored onto: verify the RIP
+ * points at `outl %eax,%dx` (SF_CP_OUTL_OPCODE), then advance by SF_CP_OUTL_LEN.
+ *
+ * Needed by every restore issued from OUTSIDE the boundary — cold-start, and a
+ * restore taken at a timeout stop. In those the vCPU is not in the I/O handler,
+ * so KVM's complete_fast_pio_out never runs and resume would RE-EXECUTE the outl,
+ * conjuring a boundary the guest never issued (with the restore-baked node id
+ * sitting in %eax as its command word). A restore taken AT a boundary needs none
+ * of this: the vCPU is inside the handler and KVM completes the PIO for it. */
 int sf_kvm_skip_checkpoint_outl(CPUState *cs);
 
 #endif /* SF_KVM_TSC_H */
