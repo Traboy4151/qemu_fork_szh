@@ -158,7 +158,7 @@ int sf_shm_temp_fd(void);
  * kept open for the mappings' lifetime — do NOT close them), and crossing time
  * goes through the tree (persistent) and the persist store (temporary). This
  * replaced the old named MAP_SHARED file, whose page-cache writeback was the
- * 2026-07 mmu_notifier lockup trigger (tools/sf/doc/design/control.md「memfd 后端」).
+ * 2026-07 mmu_notifier lockup trigger (tools/sf/doc/design/control.md「两 memfd」).
  *   @pers_seed  — SF_SHM_PERS_LEN bytes of initial content for the persistent
  *                 segment. Setup and cold start both pass the bytes already at
  *                 that address (PRESERVE: on cold start root.ram's MAP_PRIVATE
