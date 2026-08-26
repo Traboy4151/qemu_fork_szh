@@ -11,7 +11,7 @@
  *   - hand-off (default): a freshly built memfd -> park at a checkpoint boundary,
  *     reply SF_ST_OFFER with the memfd riding the same frame via SCM_RIGHTS ->
  *     host recvmsg's the fd, mmaps, reads, closes;
- *   - self-execute (offer.dir set + gate ALLOW): an O_EXCL-created file
+ *   - self-execute (offer.dir set + the gate mask letting this boundary through): an O_EXCL-created file
  *     <dir>/offer-n<node>-i<seq>.bin -> no reply frame, no park, the guest
  *     resumes — saves the per-round host round-trip for self-driven dump loops
  *     (arch/control-channel.md「大块数据出境」落盘落法).
@@ -53,7 +53,7 @@ void sf_offer_boundary(void);
  * `X`/`D` must be accepted there. */
 void sf_offer_boundary_exec(void);
 
-/* The self-execute sink (offer.dir + ALLOW; caller = the same OFFER intercept,
+/* The self-execute sink (offer.dir + a let-through boundary; caller = the same OFFER intercept,
  * which then resumes the boundary itself — this one does NOT park). Same vcpu-
  * thread requirement and the same fail-loud discipline as sf_offer_boundary;
  * additionally an existing target file is a fail-stop (O_EXCL — never mix runs). */

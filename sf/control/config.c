@@ -69,9 +69,9 @@ static SfCfgItem sf_cfg_table[] = {
     /* ---- ctl.*: control-plane behaviour at a guest boundary. The whole group
      * is inert without `-chardev id=sfctl`: with no host attached every
      * boundary self-executes and gate / park / watchdog never run. ---- */
-    { .key = "ctl.gate", .type = SF_T_ENUM, .def = "allow", .runtime = true,
-      .dst = &sf_cfg.gate_mode, .vals = "allow|disable|strict",
-      .help = "who drives a GUEST-initiated boundary (host commands never pass here): allow = the guest self-executes snapshot/restore/exit, plus OFFER once offer.dir is set — attaching a host changes nothing, which is why it is the default; disable = every boundary parks for the host; strict = a guest snapshot/restore parks as PARKED_CRASH and can no longer be persisted, while exit/OFFER/unknown still park normally" },
+    { .key = "ctl.gate_mask", .type = SF_T_U32, .def = "4294967295", .runtime = true,
+      .dst = &sf_cfg.gate_mask,
+      .help = "who drives a GUEST-initiated boundary (host commands never pass here), one bit per boundary: bit i = a boundary carrying semantic id i is let through — the guest self-executes snapshot/restore/exit there, plus OFFER once offer.dir is set, so attaching a host changes nothing; bit 0 = the boundary that carries no semantic id. A clear bit parks that boundary and hands it to the host. Default all ones because 'attached but guest-driven' is the common shape; the pipe verb `g` is the same edit without a monitor round trip, and an init script line is how a run sets the starting value before the guest's first instruction" },
     { .key = "ctl.pause_on_exit", .type = SF_T_BOOL, .def = "0", .runtime = true,
       .dst = &sf_cfg.pause_on_exit,
       .help = "SF_CP_EXIT parks as PARKED_EXIT ('q' + the guest's rc, a full u32 the process exit code would truncate to 8 bits) instead of ending the process; the host then decides (snapshot/persist/restore back, or `c` = agree and exit with that rc). Only changes the allow mode — disable/strict already park an exit" },
@@ -242,7 +242,7 @@ static SfCfgItem sf_cfg_table[] = {
     /* ---- offer.*: the OFFER sink — bulk output handed from guest to host. ---- */
     { .key = "offer.dir", .type = SF_T_STR, .def = "", .runtime = true,
       .dst = sf_cfg.offer_dir, .cap = sizeof(sf_cfg.offer_dir),
-      .help = "OFFER self-execute sink, taken only while ctl.gate is allow (empty, or any other gate mode = park and hand the memfd to the host)" },
+      .help = "OFFER self-execute sink, taken only at a boundary the gate mask lets through (empty, or a boundary the mask parks = hand the memfd to the host instead)" },
     { .key = "offer.max_bytes", .type = SF_T_U32, .def = "67108864", .runtime = true,
       .dst = &sf_cfg.offer_max_bytes,
       .help = "trust boundary: the guest declares the OFFER length, so a length outside (0, this] stops the run instead of being clamped. Raising it is the wrong answer to a big payload — segment the payload instead" },
@@ -539,7 +539,6 @@ void sf_config_load(void)
         return;
     }
     /* SF_T_ENUM writes its rows through `unsigned *`. */
-    QEMU_BUILD_BUG_ON(sizeof(SfCtlGateMode) != sizeof(unsigned));
     QEMU_BUILD_BUG_ON(sizeof(SfRestoreFailPolicy) != sizeof(unsigned));
     QEMU_BUILD_BUG_ON(sizeof(SfRootBacking) != sizeof(unsigned));
     QEMU_BUILD_BUG_ON(sizeof(SfPrefault) != sizeof(unsigned));
@@ -554,8 +553,6 @@ void sf_config_load(void)
      * whole review. (track.apply_threads "auto|1|2" and snap.tripwire
      * "count|abort" have no C enum to drift against — their consumers read the
      * position itself, tracker.c sf_apply_threads / tripwire.c.) */
-    QEMU_BUILD_BUG_ON(SF_CTL_GATE_ALLOW != 0 || SF_CTL_GATE_DISABLE != 1 ||
-                      SF_CTL_GATE_STRICT != 2);                       /* ctl.gate */
     QEMU_BUILD_BUG_ON(SF_RFP_PANIC != 0 || SF_RFP_NOTIFY != 1 ||
                       SF_RFP_PAUSE != 2);                  /* ctl.restore_fail_policy */
     QEMU_BUILD_BUG_ON(SF_WP_ALL != 0 || SF_WP_ALL_EVERY_N != 1 ||

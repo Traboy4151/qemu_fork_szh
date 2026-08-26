@@ -60,8 +60,10 @@ static void sf_ctl_decode(const uint8_t *frame, SfCtlCmd *c)
     case SF_CTL_TRIG_MASK:
     case SF_CTL_TRIG_MASK_OR:
     case SF_CTL_TRIG_MASK_AND:
+    case SF_CTL_GATE_MASK:
         /* arg is a MASK, not a node id: 0xffffffff is the legitimate "everything
-         * registered", so it must not be swallowed by the no-id sentinel. */
+         * registered" / "every site let through", so it must not be swallowed by
+         * the no-id sentinel. */
         c->kind = (SfCtlCmdKind)frame[0];
         c->has_id = true;
         c->id = arg;

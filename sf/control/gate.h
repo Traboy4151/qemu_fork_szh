@@ -45,13 +45,16 @@ typedef enum {
                                 * restore, and the cold-start park (both owed a bare 'c' — they
                                 * add no node). An ALLOW self-snapshot never reaches it: that
                                 * path replies and resumes without parking. */
-    SF_CS_PARKED_CRASH,        /* vcpu at boundary after STRICT panic; snapshot rejected; owed 'x' */
     SF_CS_PARKED_EXIT,         /* vcpu at boundary after guest EXIT; snapshot OK; continue = agree,
                                 * exit with the guest's rc (gate.c SF_CTL_CONTINUE); owed 'q <code>' */
     SF_CS_STOPPED_TIMEOUT,     /* timer fired -> vm_stop; main-loop dispatch; snapshot rejected; owed 't' */
 } SfCtlState;
 
-/* Gate mode = SfCtlGateMode (channel.h): a=SF_CTL_GATE_ALLOW / d=DISABLE / s=STRICT. */
+/* The gate is ONE u32 mask (`ctl.gate_mask`, and the pipe verb `g`): bit i = a
+ * boundary carrying semantic id i is let through — the guest self-executes it,
+ * exactly as if no host were attached; bit 0 = the boundary that carries no
+ * semantic id. A clear bit parks that boundary and hands it to the host.
+ * Polarity 1 = let through, same as the sampler's trigger enable mask. */
 
 /* One-time init (timer_new + defaults: ALLOW, timeout 0 = infinite). Called from
  * sf_control_init once the chardev is attached. */

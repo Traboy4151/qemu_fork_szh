@@ -67,6 +67,15 @@ typedef enum {
      * With these two, a party touches its own bits and no others. */
     SF_CTL_TRIG_MASK_OR  = '|',   /* mask |= arg          (enable these)      */
     SF_CTL_TRIG_MASK_AND = '&',   /* mask &= arg          (disable = &= ~bits)*/
+    /* Gate mask (sf/control/gate.h): arg = the whole mask, bit i = boundaries
+     * carrying semantic id i are let through (the guest self-executes); bit 0 =
+     * boundaries with no semantic id. Same two-path shape as the trigger mask —
+     * the slow path is the runtime config key `ctl.gate_mask` (so HMP `sf_config`
+     * and an init script line both reach it), this is the cheap frequent half.
+     * Unlike `m` there is no hardware to program and no registry to drop bits
+     * against, so it is legal in every state and the reply is 'o' with the mask
+     * now in effect. */
+    SF_CTL_GATE_MASK = 'g',       /* mask  = arg          (replace outright)  */
     /* Exec detour (sf/exec.h): run the command the host already staged in the
      * sf-shm control segment, at THIS parked snapshot node, and put the guest back
      * here afterwards. Only valid at SF_CS_PARKED_SNAPSHOT, same reason as `D`.
@@ -77,13 +86,6 @@ typedef enum {
     SF_CTL_BAD      = 0,     /* unknown op */
 } SfCtlCmdKind;
 
-/* Guest-agency gate at a checkpoint boundary. Startup config (ctl.gate); no longer
- * a pipe command. */
-typedef enum {
-    SF_CTL_GATE_ALLOW,     /* default: guest may self snapshot/restore/stop */
-    SF_CTL_GATE_DISABLE,    /* any guest cmd yields -> 'c' (host decides) */
-    SF_CTL_GATE_STRICT,     /* non-stop guest cmd panics -> 'x' */
-} SfCtlGateMode;
 
 /* arg sentinel: "no id, use active". Safe because sf_node_new refuses to mint
  * the all-ones composite id (sf/snap/node.h «Composite node id»). */
@@ -99,7 +101,6 @@ typedef struct {
 typedef enum {
     SF_ST_CHECKPOINT = 'c',   /* parked at boundary; host decides next */
     SF_ST_TIMEOUT    = 't',   /* mid-flight timeout stop */
-    SF_ST_CRASH      = 'x',   /* STRICT panic / crash */
     SF_ST_SNAPSHOT   = 's',   /* snapshot done; payload = new node id */
     SF_ST_EXIT       = 'q',   /* guest asked to exit; payload = its exit code */
     SF_ST_OK         = 'o',   /* config-class ok (persist/promote) */

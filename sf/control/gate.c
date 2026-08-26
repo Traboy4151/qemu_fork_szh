@@ -47,7 +47,7 @@ static SfCtlCmd  sf_gate_cmd;
 
 static SfCtlState sf_gate_state = SF_CS_RUNNING;
 static QEMUTimer *sf_gate_timer;
-/* Gate mode + resume timeout live in sf_config() (§2.1) and are read at point of
+/* The gate mask + resume timeout live in sf_config() (§2.1) and are read at point of
  * use, so an HMP sf_config change takes effect on the next boundary/resume. The
  * reads race benignly with the main-loop writer (int/enum config knobs; a stale
  * value costs at most one boundary). ponytail: no lock for config knobs. */
@@ -65,7 +65,7 @@ static bool sf_gate_connected;
  * same thread. Two stops no guest asked for reset it to NOP: the cold-start park and
  * the exec detour's park-back (both land the vcpu somewhere by restore, so whatever
  * intent the last boundary recorded no longer describes where it stands).
- * Guards a host-driven (DISABLE) self-drive guest from having its setjmp
+ * Guards a self-driving guest whose boundary the mask parked from having its setjmp
  * assumptions silently broken (plan 2026-07-13-03 ①b). */
 static uint64_t sf_gate_guest_intent;
 
@@ -166,7 +166,7 @@ static void sf_gate_park_boundary_fd(SfCtlState state, uint8_t status,
     sf_gate_state = state;
     sf_gate_owe_fd_locked(status, payload, fd);
     qemu_mutex_unlock(&sf_gate_mtx);
-    sf_gate_flush();   /* emit this boundary's response ('c'/'s <id>'/'x'/'q <code>'/'f <len>') */
+    sf_gate_flush();   /* emit this boundary's response ('c'/'s <id>'/'q <code>'/'f <len>') */
 }
 
 static void sf_gate_park_boundary(SfCtlState state, uint8_t status, uint32_t payload)
@@ -266,14 +266,14 @@ static bool sf_gate_snapshot_ok_locked(void)
 
 /*
  * Apply the gate to the guest's port-write value and emit the boundary's initial
- * response. Returns true if the guest resumes (ALLOW self-restore), false if it
+ * response. Returns true if the guest resumes (a let-through self-restore), false if it
  * stays parked. The claim (set a non-RUNNING state + disarm the timer) happens
  * under the lock first so the timer fire callback can't race-claim; the heavy
  * BQL save/restore runs outside the lock.
  */
 bool sf_gate_boundary_enter(uint64_t val)
 {
-    SfCtlGateMode mode;
+    bool allow;
 
     qemu_mutex_lock(&sf_gate_mtx);
     if (sf_gate_state != SF_CS_RUNNING) {
@@ -286,21 +286,26 @@ bool sf_gate_boundary_enter(uint64_t val)
     sf_gate_disarm_locked();            /* we reached a boundary before it fired */
     sf_gate_state = SF_CS_PARKED_CHECKPOINT;   /* tentative claim */
     sf_gate_have_cmd = false;           /* no command may predate this boundary */
-    mode = sf_config()->gate_mode;
     qemu_mutex_unlock(&sf_gate_mtx);
+
+    /* The gate is one mask indexed by THIS boundary's semantic id (sf/control/gate.h):
+     * bit set = let the guest drive it, bit clear = park and hand it to the host.
+     * The id is already range-checked at the single entry in sf/checkpoint.c, so the
+     * shift is in range. Bit 0 catches every boundary that carries no id, which is
+     * what "the old global mode" collapsed to. */
+    allow = (sf_config()->gate_mask >> sf_cp_guest_site()) & 1u;
 
     sf_gate_guest_intent = val;   /* what the guest asked for at this boundary (①b) */
     bool resume = false;
 
     if (val == SF_CP_OFFER) {
         /* Guest-initiated bulk export (arch/control-channel.md「大块数据出境」):
-         * the fifth guest intent. It does not touch the state tree, so it never
-         * crashes STRICT. Two sinks (sf/offer.h):
-         * - offer.dir set + ALLOW: self-execute — the range lands as a file on
-         *   this vcpu thread, no reply frame, no park; resume exactly like ALLOW's
-         *   SNAPSHOT/RESTORE self-execution (the「落盘落法」: a self-driven dump
+         * the fifth guest intent. Two sinks (sf/offer.h):
+         * - offer.dir set + this boundary let through: self-execute — the range lands as a file on
+         *   this vcpu thread, no reply frame, no park; resume exactly like a
+         *   let-through SNAPSHOT/RESTORE self-execution (the「落盘落法」: a self-driven dump
          *   loop pays no per-round host round-trip).
-         * - otherwise (DISABLE/STRICT, or ALLOW without the dir): park as a
+         * - otherwise (the mask parks this boundary, or there is no dir): park as a
          *   checkpoint like any unrecognized boundary value, just with a richer
          *   reply (status + memfd fd) instead of the bare 'c'.
          * Both read (VA,len) from the sf-shm framework control segment on this
@@ -310,9 +315,9 @@ bool sf_gate_boundary_enter(uint64_t val)
         if (sf_exec_in_flight()) {
             /* The exec detour: the sink is picked exactly as below, only the CLOSE
              * differs — restore back to the node and stay parked there (sf/exec.h).
-             * Note it does NOT resume even under ALLOW+offer.dir: the close axis is
+             * Note it does NOT resume even with the bit set + offer.dir: the close axis is
              * the requester's, not the sink's. */
-            if (mode == SF_CTL_GATE_ALLOW && sf_config()->offer_dir[0]) {
+            if (allow && sf_config()->offer_dir[0]) {
                 sf_offer_selfexec();
             } else {
                 sf_offer_boundary_exec();
@@ -330,7 +335,7 @@ bool sf_gate_boundary_enter(uint64_t val)
             }
             return false;
         }
-        if (mode == SF_CTL_GATE_ALLOW && sf_config()->offer_dir[0]) {
+        if (allow && sf_config()->offer_dir[0]) {
             sf_offer_selfexec();
             sf_gate_resume_boundary();
             return true;
@@ -342,29 +347,26 @@ bool sf_gate_boundary_enter(uint64_t val)
     /* The exit boundary (arch/control-channel.md「退出边界」). Whether this run ENDS in
      * the host's hands is its own knob, `ctl.pause_on_exit`, orthogonal to the gate:
      * "who decides how this run finishes" and "who may drive control flow mid-run" are
-     * two axes, and folding them into one would leave neither sayable. DISABLE/STRICT
-     * park EXIT regardless (those two never let the guest drive control flow); the knob
-     * pulls ALLOW in as well, so all three modes then answer the same 'q' + the guest's
-     * rc and the host owns what comes next (snapshot/persist here, restore back, or a
-     * bare `c` = agreed, exit with that rc).
-     * STRICT does NOT judge this a crash: its 'x' is for a guest changing the state tree
-     * behind the host's back, and EXIT changes nothing. Judging it 'x' would only cost
-     * STRICT the ability to finish cleanly (T3b S5). */
-    if (val == SF_CP_EXIT &&
-        (mode != SF_CTL_GATE_ALLOW || sf_config()->pause_on_exit)) {
+     * two axes, and folding them into one would leave neither sayable. A boundary the
+     * mask parks parks its EXIT too (a bit that says "the host drives here" cannot let
+     * the guest end the run); the knob pulls a let-through boundary in as well, so both
+     * then answer the same 'q' + the guest's rc and the host owns what comes next
+     * (snapshot/persist here, restore back, or a bare `c` = agreed, exit with that rc).
+     * A parked EXIT is not a fault: the mask only says who drives the boundary, and
+     * a guest that asked to finish changed nothing behind the host's back. */
+    if (val == SF_CP_EXIT && (!allow || sf_config()->pause_on_exit)) {
         sf_gate_exit_rc = sf_cp_guest_arg();
         sf_gate_park_boundary(SF_CS_PARKED_EXIT, SF_ST_EXIT, sf_gate_exit_rc);
         return false;
     }
 
-    switch (mode) {
-    case SF_CTL_GATE_ALLOW:
+    if (allow) {
         /* Guest agency: snapshot/restore self-execute exactly like the standalone
-         * path (id/gen pushed to %rax, self-return, restore failure → policy) so an
-         * ALLOW guest with the chardev attached is indistinguishable from no host.
-         * Only a STOP/yield parks, so the host still gets that boundary. The timer
-         * was disarmed above; begin_resume re-arms it, so a host-set deadline still
-         * fires during the next spin.
+         * path (id/gen pushed to %rax, self-return, restore failure → policy) so a
+         * guest whose boundary the mask lets through, with the chardev attached, is
+         * indistinguishable from no host. Only a STOP/yield parks, so the host still
+         * gets that boundary. The timer was disarmed above; begin_resume re-arms it,
+         * so a host-set deadline still fires during the next spin.
          * EXIT reaches here only with ctl.pause_on_exit off (the block above took it
          * otherwise): it self-executes into exit(rc) and never returns. */
         if (val == SF_CP_SNAPSHOT || val == SF_CP_RESTORE || val == SF_CP_EXIT) {
@@ -378,27 +380,38 @@ bool sf_gate_boundary_enter(uint64_t val)
             /* stop (0) or any unrecognized value: park as a checkpoint */
             sf_gate_park_boundary(SF_CS_PARKED_CHECKPOINT, SF_ST_CHECKPOINT, 0);
         }
-        break;
-
-    case SF_CTL_GATE_DISABLE:
-        /* any guest cmd yields -> 'c', host decides (EXIT was taken above) */
+    } else {
+        /* This boundary's bit is clear: whatever the guest asked for, it yields
+         * -> 'c' and the host decides (EXIT was taken above). */
         sf_gate_park_boundary(SF_CS_PARKED_CHECKPOINT, SF_ST_CHECKPOINT, 0);
-        break;
-
-    case SF_CTL_GATE_STRICT:
-        if (val == SF_CP_SNAPSHOT || val == SF_CP_RESTORE) {
-            /* non-stop intent -> panic -> 'x' (snapshot now rejected) */
-            sf_gate_park_boundary(SF_CS_PARKED_CRASH, SF_ST_CRASH, 0);
-        } else {
-            sf_gate_park_boundary(SF_CS_PARKED_CHECKPOINT, SF_ST_CHECKPOINT, 0);
-        }
-        break;
     }
 
     /* No trailing flush: every parking branch above went through the park exit,
      * which emits the response; the one non-parking, non-resuming path (a
      * notify-policy restore failure) already replied 'e' itself. */
     return resume;
+}
+
+/* The pipe verb `g` and the config key `ctl.gate_mask` are two doors onto ONE
+ * value, so the verb goes through the config table rather than assigning the
+ * field: same parse, same runtime-tier check, same "who set it" record that
+ * `sf_config` with no args prints. The reply carries the mask now in effect —
+ * read back out of the config, not echoed from the request, so a rejected write
+ * cannot look like a successful one. */
+static void sf_gate_set_mask(uint32_t mask)
+{
+    char buf[16];
+    Error *err = NULL;
+
+    snprintf(buf, sizeof(buf), "%u", mask);
+    if (sf_config_set("ctl.gate_mask", buf, &err) < 0) {
+        fprintf(stderr, "sf-gate: gate mask %u rejected: %s\n",
+                mask, error_get_pretty(err));
+        error_free(err);
+        sf_control_reply(SF_ST_ERROR, SF_ERR_BAD_COMMAND);
+        return;
+    }
+    sf_control_reply(SF_ST_OK, sf_config()->gate_mask);
 }
 
 /* ---- persist / promote to the configured private_dir (host-side disk ops;
@@ -675,6 +688,10 @@ static bool sf_gate_boundary_cmd(const SfCtlCmd *cmd)
         return false;
     }
 
+    case SF_CTL_GATE_MASK:
+        sf_gate_set_mask(cmd->id);
+        return false;
+
     case SF_CTL_BAD:
     default:
         sf_control_reply(SF_ST_ERROR, SF_ERR_BAD_COMMAND);
@@ -893,6 +910,13 @@ void sf_gate_stopped_cmd(const SfCtlCmd *cmd)
         sf_gate_do_promote(cmd);
         break;
 
+    case SF_CTL_GATE_MASK:
+        /* Legal here too, unlike the trigger masks above: this one programs no
+         * hardware and needs no parked vCPU — it writes a config value that the
+         * next boundary reads. */
+        sf_gate_set_mask(cmd->id);
+        break;
+
     case SF_CTL_BAD:
     default:
         sf_control_reply(SF_ST_ERROR, SF_ERR_BAD_COMMAND);
@@ -973,7 +997,7 @@ void sf_gate_init(void)
     qemu_cond_init(&sf_gate_cond);
     sf_gate_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, sf_gate_timer_fire, NULL);
     sf_gate_state = SF_CS_RUNNING;
-    /* gate mode + timeout are read live from sf_config() (§2.1) at each
+    /* gate mask + timeout are read live from sf_config() (§2.1) at each
      * boundary/arm — nothing to cache here. */
     sf_gate_have_cmd = false;
     sf_gate_connected = false;
@@ -1007,7 +1031,7 @@ void sf_gate_route(const SfCtlCmd *cmd)
     qemu_mutex_lock(&sf_gate_mtx);
     st = sf_gate_state;
     if (st == SF_CS_PARKED_CHECKPOINT || st == SF_CS_PARKED_SNAPSHOT
-        || st == SF_CS_PARKED_CRASH || st == SF_CS_PARKED_EXIT) {
+        || st == SF_CS_PARKED_EXIT) {
         /* hand the command to the parked vcpu via the condvar */
         sf_gate_cmd = *cmd;
         sf_gate_have_cmd = true;

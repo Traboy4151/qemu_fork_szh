@@ -31,7 +31,6 @@
 #ifndef SF_CONTROL_CONFIG_H
 #define SF_CONTROL_CONFIG_H
 
-#include "sf/control/channel.h"   /* SfCtlGateMode */
 
 /* How a restore failure is handled (ctl.restore_fail_policy). A failed restore
  * (bad id / engine error) is fatal to the run — never a guest-visible sentinel:
@@ -60,7 +59,7 @@ typedef struct {
     char          common_dir[1024];
     char          private_dir[1024];
     int64_t       flight_timeout_ms;   /* 0 = infinite */
-    SfCtlGateMode gate_mode;
+    uint32_t      gate_mask;
     bool          pause_on_exit;       /* SF_CP_EXIT parks instead of ending the process */
     SfRestoreFailPolicy restore_fail_policy;
     /* ctl.restore_fatal_exit_code: 0 = a fatal aborts (core dump, the default). Non-zero =
