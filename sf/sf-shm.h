@@ -20,13 +20,13 @@
 #define SF_SHM_PAGE 4096
 
 /**
- * 固定 GPA + `memmap=` 挖的窗口大小。guest cmdline `memmap=0x40000$0x10000000`。
+ * 固定 GPA + `memmap=` 挖的窗口大小。guest cmdline `memmap=0x400000$0x10000000`。
  * 不放 RAM 顶端:那里被 `-initrd` 顶满,且 initrd 是 machine_done **之后**写的 ROM,会盖掉
  * 刚 stamp 的布局描述(理由全文在 `sf/shm.h`)。
  */
 #define SF_SHM_GPA 268435456
 
-#define SF_SHM_MAX_SIZE 262144
+#define SF_SHM_MAX_SIZE 4194304
 
 /**
  * 持久段:窗口前半,从偏移 0 起。随快照回滚,不被脏页追踪排除。

@@ -42,7 +42,7 @@
 #include "qapi/error.h"
 
 /* Fixed guest-physical address; the guest reserves a CONSTANT 256K window via
- * `memmap=0x40000$0x10000000`, and the window is now a compile-time constant on
+ * `memmap=0x400000$0x10000000`, and the window is now a compile-time constant on
  * both sides (there is no size knob). QEMU sees the window as ordinary RAM
  * (memmap only edits the guest E820), so sf_gpa_to_host resolves it. 256M + 256K
  * ⇒ inside RAM for every MEM profile (phase1.5 512M .. phase2 6G) and clear of
