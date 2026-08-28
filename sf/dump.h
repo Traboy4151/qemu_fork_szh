@@ -21,8 +21,10 @@
  *
  * ENABLING is the `sf_dump maps [tag=<value>]` command (never issued = disabled).
  * maps is a property of the snapshot it was taken at, so the artifact is keyed there:
- * <tree>/derived/<node>/maps, where <tree> is this run's base dir (snap.common_dir,
- * else snap.private_dir) and <node> is the node the detour restores back to. `tag=`
+ * <tree>/derived/<node>/maps, where <tree> is this process's OWN write domain
+ * (snap.private_dir — a run that only shares somebody else's snap.common_dir writes
+ * nothing into it and has its dump refused; a reader looks private first, then common)
+ * and <node> is the node the detour restores back to. `tag=`
  * additionally ARMS AN AUTO-DUMP: a node minted carrying that exact byte string takes a
  * dump right where it was taken, so building a tree produces the maps on the way (plan
  * 2026-08-24-02 §2). The engine interprets no tag value and reserves no range — it

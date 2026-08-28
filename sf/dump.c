@@ -22,10 +22,11 @@
 
 /* Enabled by one command (`sf_dump maps [tag=<value>]`, see dump.h): every artifact is
  * keyed to the snapshot it was taken at — <tree>/derived/<node>/maps, computed per dump
- * from the node the detour restores back to. g_tree is that tree's base dir; g_auto_tag,
+ * from the node the detour restores back to. g_tree is this process's own write domain
+ * (snap.private_dir, see sf_dump_enable_tree below); g_auto_tag,
  * when set, is the byte string a freshly minted node must carry for the dump to fire on
  * its own. */
-static char *g_tree;            /* the tree the derived artifacts hang off */
+static char *g_tree;            /* this process's write domain: derived artifacts hang off it */
 static char *g_auto_tag;        /* auto-dump on this tag (NULL = none) */
 static bool g_enabled;          /* the detour is armed */
 
@@ -300,23 +301,30 @@ static void sf_dump_exit_check(Notifier *n, void *unused)
 static Notifier sf_dump_exit_notifier = { .notify = sf_dump_exit_check };
 
 /* Tree-keyed enable (`sf_dump maps [tag=<value>]`): the artifact keys onto the node
- * the dump is taken at, so the only thing to settle now is WHICH tree — this run's
- * base dir, i.e. the one holding manifest.json / root.ram (snap.common_dir, falling
- * back to snap.private_dir for a tree with no separate common base). @tag NULL = no
- * auto-dump, the host asks with `D`. */
+ * the dump is taken at, so the only thing to settle now is WHICH tree — this process's
+ * OWN write domain, snap.private_dir. A run carrying only snap.common_dir shares
+ * somebody else's base read-only and writes nothing into it, so its dump is refused
+ * instead of landing in the shared tree; single-dir (private_dir naming the same
+ * directory as common_dir — the process that built the tree) writes there as usual.
+ * @tag NULL = no auto-dump, the host asks with `D`. */
 static bool sf_dump_enable_tree(const char *tag)
 {
     const SfConfig *c = sf_config();
-    const char *tree = c->common_dir[0] ? c->common_dir : c->private_dir;
+    const char *tree = c->private_dir;
 
     if (g_enabled) {
         error_report("sf-dump: the maps detour is already enabled");
         return false;
     }
     if (!tree[0]) {
-        error_report("sf-dump: a tree-keyed maps dump needs a snapshot tree — the "
-                     "artifact lands at <tree>/derived/<node>/maps, and neither "
-                     "snap.common_dir nor snap.private_dir is set");
+        error_report(c->common_dir[0]
+                     ? "sf-dump: this run only has snap.common_dir — it shares that base "
+                       "read-only and writes nothing into it, so a maps dump has nowhere "
+                       "of its own to land <tree>/derived/<node>/maps. Give this process "
+                       "its own snap.private_dir"
+                     : "sf-dump: a tree-keyed maps dump needs a snapshot tree — the "
+                       "artifact lands at <tree>/derived/<node>/maps, and "
+                       "snap.private_dir is not set");
         return false;
     }
     if (tag && !tag[0]) {
