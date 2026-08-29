@@ -18,6 +18,7 @@ system_ss.add(files(
   'track/flat_store.c',
   'track/tracker.c',
   'snap/node.c',
+  'snap/backing.c',
   'snap/restore.c',
   'snap/tripwire.c',
   'snap/persist.c',

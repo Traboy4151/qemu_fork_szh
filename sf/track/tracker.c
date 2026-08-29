@@ -48,14 +48,19 @@ static uint64_t                 *g_arena;        /* mmap base (owns) */
 static size_t                    g_arena_bytes;
 static struct kvm_sf_arena_hdr  *g_ahdr;
 static uint64_t                 *g_ava;          /* arena va[]  (candidate host VAs) */
-static uint64_t                 *g_asrc;         /* arena src[] (golden ptrs; we fill) */
+/* arena src[]: RETIRED (plan 2026-08-29-03 T1). The resident backing table makes
+ * resolving a candidate an O(1) array read, so the per-candidate golden-pointer
+ * cache — and the full re-resolve it forced whenever the restore target moved —
+ * bought nothing and cost a whole invalidation rule. Userspace neither reads nor
+ * writes the slot now; the kernel-side arena layout still carries it, and P2 of
+ * that plan removes it there in one separate cut. */
+static uint64_t                 *g_asrc;
 static uint32_t                 *g_aout;         /* arena out_idx[] (dirty old candidates) */
 static size_t                    g_acap;         /* va/src/out capacity = total guest pages */
 static size_t                    g_round;
 
 /* wp-cold plan builder (Stage A): the tracker owns the wp-cold restore plan,
  * built from the arena each drain and returned by sf_track_plan(). */
-static void                     *g_wp_target;    /* node the arena src[] is resolved to */
 static SfPlanPage               *g_wp_plan;      /* built plan buffer */
 static size_t                    g_wp_plan_cap;
 static SfRestorePlan             g_wp_out;
@@ -118,7 +123,6 @@ static void sf_track_arena_init(size_t total_pages)
      * skipping it to copy the union instead is a net loss; re-add a kernel
      * skip-harvest flag if a future workload shows otherwise. */
     g_round = 0;
-    g_wp_target = NULL;
 }
 
 /*
@@ -279,26 +283,15 @@ static inline uint64_t sf_wp_resolve(void *target, uint64_t va)
 }
 
 /* Stage A wp-cold plan builder: build the restore plan straight from the arena.
- * src[] is resolved lazily — all of it when @target changes (cross restore), else
- * just this round's new segment (the persistent src cache the kernel carried over
- * compaction stays valid for a stable target). out_idx = old scattered dirty; the
- * [new_start,new_count) segment = this round's new pages. */
+ * out_idx = old scattered dirty; the [new_start,new_count) segment = this round
+ * new pages. Every entry resolves through g_resolve on the spot: that is one
+ * backing-table read per page (plan 2026-08-29-03 T1), so there is no arena src
+ * cache to keep and no "target moved, re-resolve all n_cand" cliff any more. */
 static const SfRestorePlan *sf_wpcold_plan(void *target)
 {
-    uint64_t n_cand = g_ahdr->n_cand, out_n = g_ahdr->out_n;
+    uint64_t out_n = g_ahdr->out_n;
     uint64_t new_start = g_ahdr->new_start, new_count = g_ahdr->new_count;
     size_t k = 0, need;
-
-    if (target != g_wp_target) {
-        for (uint64_t i = 0; i < n_cand; i++) {
-            g_asrc[i] = sf_wp_resolve(target, g_ava[i]);
-        }
-        g_wp_target = target;
-    } else {
-        for (uint64_t i = new_start; i < new_start + new_count; i++) {
-            g_asrc[i] = sf_wp_resolve(target, g_ava[i]);
-        }
-    }
 
     need = out_n + new_count;
     if (g_wp_plan_cap < need) {
@@ -313,7 +306,7 @@ static const SfRestorePlan *sf_wpcold_plan(void *target)
             continue;   /* selftest teeth: keep the dropped page out */
         }
         g_wp_plan[k].dst = dst;
-        g_wp_plan[k].src = (uint8_t *)(uintptr_t)g_asrc[i];
+        g_wp_plan[k].src = (uint8_t *)(uintptr_t)sf_wp_resolve(target, g_ava[i]);
         k++;
     }
     for (uint64_t i = new_start; i < new_start + new_count; i++) {
@@ -322,7 +315,7 @@ static const SfRestorePlan *sf_wpcold_plan(void *target)
             continue;
         }
         g_wp_plan[k].dst = dst;
-        g_wp_plan[k].src = (uint8_t *)(uintptr_t)g_asrc[i];
+        g_wp_plan[k].src = (uint8_t *)(uintptr_t)sf_wp_resolve(target, g_ava[i]);
         k++;
     }
     g_wp_out.unsure_n = 0;   /* every entry is a definite this-round write (D-bit) */
@@ -331,11 +324,12 @@ static const SfRestorePlan *sf_wpcold_plan(void *target)
     return &g_wp_out;
 }
 
-/* Stage A wp-cold baseline switch: re-write-protect all RAM (next writes fault
- * back in as new pages) and clear the arena candidate set. In-place restore hits
- * the node==active fast path in sf_track_set_active, so this runs only on real
- * switches (snapshot create / cross restore), not every steady round. */
-static void sf_wpcold_baseline_reset(void)
+/* Stage A wp-cold ARM: write-protect all RAM once and clear the arena candidate
+ * set. Write-protecting is what publishes the round bitmap, i.e. what arms the
+ * kernel fault/host-write hooks, and it defines t=0 for the candidate set.
+ * This is the ONLY REPROTECT_ALL of a session (plan 2026-08-29-03 T2) —
+ * see sf_track_set_active for why switching the active node needs none. */
+static void sf_wpcold_arm(void)
 {
     if (sf_kvm_reprotect_all() < 0) {
         /* Failure leaves the kernel hooks DISARMED (bmap NULL): every page
@@ -348,7 +342,6 @@ static void sf_wpcold_baseline_reset(void)
     g_ahdr->new_start = 0;
     g_ahdr->new_count = 0;
     g_ahdr->out_n = 0;
-    g_wp_target = NULL;   /* candidate set cleared → src cache invalid */
 }
 
 void sf_track_inject_drop(void *host)
@@ -461,14 +454,14 @@ void sf_track_begin(const SfBlockReg *blocks, size_t n_blocks,
              * The 4K gate has been on since machine_init_done either way. */
             sf_track_arena_init(cap);
             /* Baseline discard: one doorbell to drop anything appended between
-             * arena registration and now (n_cand=0). sf_track_set_active(active)
-             * then REPROTECT_ALLs, which arms the hooks and defines t=0 for the
-             * candidate set. */
+             * arena registration and now (n_cand=0), then the one REPROTECT_ALL
+             * of the session (sf_wpcold_arm) to arm the hooks and set t=0. */
             if (sf_kvm_harvest_list() < 0) {
                 error_report("sf: wp-cold baseline doorbell failed");
                 abort();
             }
             g_ahdr->n_cand = 0;
+            sf_wpcold_arm();
         } else {
             /* track.dbit1_log (diagnostic, plan 2026-07-16-01): enable memslot
              * bitmap dirty logging under dbit=1 even though the full scan never
@@ -526,7 +519,6 @@ void sf_track_end(void)
             g_wp_plan = NULL;
             g_wp_plan_cap = 0;
             g_wp_active = NULL;
-            g_wp_target = NULL;
         } else if (!sf_track_dbit(mode)) {
             sf_kvm_dirty_ring_set_owned(false);
         }
@@ -607,20 +599,18 @@ void sf_track_after_drain(void)
     }
 }
 
-uint8_t *sf_track_resolve(void *target, void *host)
-{
-    return g_resolve ? g_resolve(target, host, g_user) : NULL;
-}
-
 void sf_track_set_active(void *node)
 {
     if (sf_track_mode() == SF_WP_COLD) {
-        /* Baseline switch only (node != current): reprotect + clear the arena.
-         * Steady in-place restore keeps node == g_wp_active → no reset. */
-        if (node != g_wp_active) {
-            sf_wpcold_baseline_reset();
-            g_wp_active = node;
-        }
+        /* Switching the active node is an ordinary round boundary (plan
+         * 2026-08-29-03 T2): the candidate set and the writable leaves stay,
+         * only the D bits were consumed by the harvest. No reprotect is needed
+         * because "dirty relative to the NEW baseline" is empty by construction
+         * at every switch point — a save has just harvested and copied live RAM
+         * into the node, so RAM == node; a cross restore ends with RAM == dst,
+         * and its memcpy runs on the host, which does not go through NPT and so
+         * sets no D bit. */
+        g_wp_active = node;
         return;
     }
     if (g_store) {
@@ -631,9 +621,6 @@ void sf_track_set_active(void *node)
 void sf_track_invalidate(void *target)
 {
     if (sf_track_mode() == SF_WP_COLD) {
-        if (g_wp_target == target) {
-            g_wp_target = NULL;   /* force src re-resolve */
-        }
         if (g_wp_active == target) {
             g_wp_active = NULL;   /* deleted node: next set_active re-bases */
         }

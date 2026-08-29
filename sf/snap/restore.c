@@ -22,6 +22,7 @@
 #include "qemu/osdep.h"
 #include "qapi/error.h"
 #include "qemu/thread.h"
+#include "qemu/bitmap.h"
 #include "qemu/error-report.h"
 #include "monitor/monitor.h"
 #include "system/runstate.h"
@@ -37,6 +38,7 @@
 #include "sf/vmstate_replay/preparse.h"
 #include "sf/vmstate_replay/replay.h"
 #include "sf/snap/node.h"
+#include "sf/snap/backing.h"   /* the resident owner_active table */
 #include "sf/perf/stacks.h"   /* sf_stacks_ident_flush: identity cache is per-timeline */
 #include "sf/shm.h"
 #include "sf/snap/persist.h"   /* sf_snap_promote (op `S` durable snapshot) */
@@ -306,6 +308,10 @@ static int sf_root_selfcheck(Monitor *mon)
 
 static FlatStore      *g_snap_store;
 static SfBlockReg     *g_snap_blockregs;   /* borrowed by g_snap_store */
+/* Cross-node restore scratch: dense page bitmap that dedups the two LCA legs and
+ * the live-dirty set into one copy per page. Allocated on the first cross
+ * restore, freed at disarm — the in-place path never touches it. */
+static unsigned long  *g_cross_seen;
 
 static void sf_snap_set_active_node(SfSnapNode *node)
 {
@@ -325,12 +331,22 @@ static uint8_t *sf_snap_resolve_cb(void *target, void *host, void *user)
     if (!sf_host_to_key_safe(host, &key)) {
         return NULL;
     }
+    /* The resident table IS owner_active, so the hot case — every in-place
+     * restore, and the plan of every cross restore, both resolved to the active
+     * node — is one array read. Any other target still walks the tree, which
+     * keeps sf_resolve general (sf_root_selfcheck leans on it). */
+    if ((SfSnapNode *)target == sf_active && sf_backing_armed()) {
+        return sf_backing_page(key);
+    }
     return sf_resolve((SfSnapNode *)target, key);
 }
 
 void sf_snap_tracker_disarm(void)
 {
     sf_track_end();
+    sf_backing_free();
+    g_free(g_cross_seen);
+    g_cross_seen = NULL;
     if (g_snap_store) {
         sf_flat_free(g_snap_store);
         g_snap_store = NULL;
@@ -353,6 +369,11 @@ int sf_snap_tracker_arm(SfSnapNode *active, Error **errp)
         g_snap_blockregs[i].host = sf_blocks[i].host;
         g_snap_blockregs[i].len  = sf_blocks[i].len;
     }
+    /* Build the owner_active table before anything can resolve through it. Two
+     * shapes reach here: a tree that is only a fresh root (production save_root,
+     * selftest), and a whole tree just loaded from disk with @active = its root
+     * (cold start). One derivation walk covers both. */
+    sf_backing_build(active);
     /* wp-cold (Stage A) is store-less — the kernel-owned arena IS the candidate
      * store; the tracker builds the plan from it. The other modes use flat_store
      * (member/plan + ring/full-scan drain). Resolve is injected either way. */
@@ -649,11 +670,19 @@ SfSnapNode *sf_snap_build_diff(SfSnapNode *parent, bool activate,
         }
     }
     g_free(keys);
+    /* Version chain + table patch (plan 2026-08-29-03 §2): each saved page
+     * displaces whatever owned it, and the displaced ref is the next-older
+     * version of that page. Pages the memcmp above dropped are absent from the
+     * diff, and the table rightly does not move for them. */
+    sf_backing_note_diff(node, activate);
     if (timing) { t_save1 = sf_now_ns(); }
 
-    /* Re-baseline the tracker to this new node (reprotect + clear) so the next
-     * generation tracks dirt relative to @node. set_active (not after_restore) so
-     * BLIND re-bases too. @activate=false leaves the tracked baseline on the parent. */
+    /* Re-baseline the tracker to this new node so the next generation tracks dirt
+     * relative to @node. set_active (not after_restore) so BLIND re-bases too.
+     * @activate=false leaves the tracked baseline on the parent. Under wp-cold
+     * this costs nothing but the assignment: the harvest just consumed the D
+     * bits and live RAM equals @node, so the dirt relative to the new baseline
+     * is empty by construction (tracker.c sf_track_set_active). */
     if (activate) {
         sf_track_set_active(node);
     }
@@ -665,40 +694,6 @@ SfSnapNode *sf_snap_build_diff(SfSnapNode *parent, bool activate,
         timing_out->rebase_ns = t_rebase1 - t_save1;
     }
     return node;
-}
-
-/* ---- restore apply (RAM) -------------------------------------------------- *
- * The tracker's plan(dst) gives the live-dirty set already resolved to dst. For
- * a cross-node restore (src != dst) the src/dst-side path layers must also roll
- * to dst — append those pages (resolved to dst) into a scratch array.
- *
- * KNOWN COST (roadmap I.4, deferred — do NOT read this as "fine"): this appends
- * every path layer's whole index WITHOUT dedup, so a page appearing in several
- * layers (or in both plan and path) is resolved + copied once per occurrence.
- * Work is ∝ Σ(path-layer index sizes) × chain depth, NOT ∝ distinct divergent
- * pages — this drops the old sort_uniq dedup and thereby violates Agamotto
- * Delta-Restore (∝ divergent pages, depth-independent). Copies stay correct
- * (idempotent: same src for the same dst). Left unoptimized only because
- * cross-node is the non-hot rebuild path; its speed is UNMEASURED. Redesign per
- * roadmap I.4 (reference Agamotto) when it turns hot or R5 shows it drags
- * rounds/s — not with a bolt-on dedup. */
-static size_t sf_push_path_pages(SfSnapNode *target, const SfRamStore *s,
-                                 SfPlanPage *out)
-{
-    size_t k = 0;
-    if (!s->index) {
-        return 0;
-    }
-    for (uint32_t i = 0; i < s->n_pages; i++) {
-        uint8_t *host = sf_key_to_host(s->index[i]);
-        if (!host || sf_shm_contains(host)) {
-            continue;
-        }
-        out[k].dst = host;
-        out[k].src = sf_track_resolve(target, host);
-        k++;
-    }
-    return k;
 }
 
 /*
@@ -761,14 +756,79 @@ static void sf_src_stat_pages(SfSnapNode *dst, const SfPlanPage *pages, size_t n
     }
 }
 
-/* Apply the plan (+ cross-node path pages) rolling live RAM back to dst; returns
- * the number of pages applied. */
+/* ---- restore apply (RAM) -------------------------------------------------- *
+ * In-place (src == dst): the tracker plan is already resolved through the
+ * backing table, so it is a straight memcpy.
+ *
+ * Cross-node (src != dst), plan 2026-08-29-03 T3. Let L = LCA(src, dst). Live
+ * RAM currently holds owner_src(p) for every page except the live-dirty ones,
+ * and the table holds owner_src. A page needs a copy exactly when its dst
+ * content differs from what RAM holds, i.e. when it is live-dirty or when
+ * owner_src(p) != owner_dst(p). The owners differ only for pages some node
+ * strictly below L owns, so the candidate set is precisely
+ *   T leg   dst -> L (L exclusive): the first node from dst upward that owns p
+ *           IS owner_dst(p). None of those nodes sits on the root->src chain, so
+ *           owner_src(p) != owner_dst(p) for every page the leg enumerates.
+ *   A leg   src -> L (L exclusive): owner_dst(p) sits at or above L; the
+ *           alternating walk finds it. The LOWEST owner from src reaches each
+ *           page first and its table entry is below L, so again always different.
+ *   dirty   whatever live-dirty pages neither leg covered: both sides agree on
+ *           the owner, so the source is table[p] and the table does not move.
+ * Both legs therefore copy every page they claim — no table[p] != want test is
+ * needed, the proof above says it can never be equal — and a `seen` bitmap makes
+ * it ONE copy per distinct page. That is the point of the rewrite: work is
+ * proportional to the divergent pages, not to sum(index) x chain depth, and the
+ * old sf_push_path_pages KNOWN COST (roadmap I.4) is gone with it.
+ *
+ * Afterwards live RAM == dst and the table == owner_dst.
+ */
+typedef struct {
+    size_t t_pages;       /* pages the dst-side leg claimed */
+    size_t a_pages;       /* pages the src-side leg claimed */
+    size_t dirty_pages;   /* live-dirty pages neither leg had already claimed */
+    size_t up_steps;      /* alternating walk: upward-from-L steps */
+    size_t chain_steps;   /* alternating walk: version-chain hops */
+    SfPlanPage *scratch;  /* the applied page set, kept for the A2 source split */
+    size_t n;
+} SfCrossStat;
+
+/* Claim @p for this cross restore; false = some earlier leg already had it. */
+static bool sf_cross_claim(size_t p)
+{
+    if (test_bit(p, g_cross_seen)) {
+        return false;
+    }
+    set_bit(p, g_cross_seen);
+    return true;
+}
+
+/* host + dense index of a page worth restoring; false = shm / not guest RAM. */
+static bool sf_cross_page(SfPageKey key, uint8_t **host_out, size_t *p_out)
+{
+    uint8_t *host = sf_key_to_host(key);
+
+    if (!host || sf_shm_contains(host)) {
+        return false;
+    }
+    if (!sf_key_to_pidx(key, p_out)) {
+        return false;
+    }
+    *host_out = host;
+    return true;
+}
+
+/* Apply the plan (cross-node: plus the two LCA legs) rolling live RAM back to
+ * dst; returns the number of pages applied. @st (optional, timing only) collects
+ * the cross read-out AND hands the caller the scratch page set so the A2 source
+ * split does not enumerate the same thing a second time — the caller frees
+ * st->scratch. */
 static size_t sf_restore_apply_ram(SfSnapNode *dst, SfSnapNode *src,
-                                   const SfRestorePlan *plan)
+                                   const SfRestorePlan *plan, SfCrossStat *st)
 {
     SfSnapNode *L;
     SfPlanPage *scratch;
-    size_t cap, ns;
+    size_t cap, ns = 0, nbits;
+    size_t t_pages = 0, a_pages = 0, dirty_pages = 0, up = 0, chain = 0;
 
     if (src == dst) {
         sf_track_apply(plan->pages, plan->n);   /* in-place fast path */
@@ -779,57 +839,110 @@ static size_t sf_restore_apply_ram(SfSnapNode *dst, SfSnapNode *src,
     cap = plan->n;
     for (SfSnapNode *n = src; n != L; n = n->parent) { cap += n->ram.n_pages; }
     for (SfSnapNode *n = dst; n != L; n = n->parent) { cap += n->ram.n_pages; }
-
     scratch = g_new(SfPlanPage, cap ? cap : 1);
-    memcpy(scratch, plan->pages, plan->n * sizeof(SfPlanPage));
-    ns = plan->n;
-    for (SfSnapNode *n = src; n != L; n = n->parent) {
-        ns += sf_push_path_pages(dst, &n->ram, scratch + ns);
+
+    /* ponytail: one bitmap_zero of the whole page space per cross restore
+     * (~128KiB at 4GiB of guest RAM). Cheap next to the page copies it dedups;
+     * if a workload ever makes cross restores both frequent and tiny, switch to
+     * a generation-stamped byte array. */
+    nbits = MAX(sf_backing_n_pages(), 1);
+    if (!g_cross_seen) {
+        g_cross_seen = bitmap_new(nbits);
     }
+    bitmap_zero(g_cross_seen, nbits);
+
+    /* T leg: dst -> L. First owner from dst upward IS owner_dst. */
     for (SfSnapNode *n = dst; n != L; n = n->parent) {
-        ns += sf_push_path_pages(dst, &n->ram, scratch + ns);
+        if (sf_node_inject_skipped(n)) {
+            continue;   /* injection: this layer owns nothing, so it claims nothing */
+        }
+        for (uint32_t i = 0; i < n->ram.n_pages; i++) {
+            SfPageKey key = n->ram.index[i];
+            SfPageRef want;
+            uint8_t *host;
+            size_t p;
+
+            if (!sf_cross_page(key, &host, &p) || !sf_cross_claim(p)) {
+                continue;
+            }
+            want = SF_REF(n->seq, i);
+            scratch[ns].dst = host;
+            scratch[ns].src = sf_ref_page(want, key);
+            ns++;
+            t_pages++;
+            sf_backing_set(p, want);
+        }
     }
+
+    /* A leg: src -> L. owner_dst is at or above L — alternating walk finds it. */
+    for (SfSnapNode *n = src; n != L; n = n->parent) {
+        for (uint32_t i = 0; i < n->ram.n_pages; i++) {
+            SfPageKey key = n->ram.index[i];
+            SfPageRef want;
+            uint8_t *host;
+            size_t p;
+
+            if (!sf_cross_page(key, &host, &p) || !sf_cross_claim(p)) {
+                continue;
+            }
+            want = sf_backing_resolve_at_or_above(L, key, sf_backing_get(p),
+                                                  &up, &chain);
+            scratch[ns].dst = host;
+            scratch[ns].src = sf_ref_page(want, key);
+            ns++;
+            a_pages++;
+            sf_backing_set(p, want);
+        }
+    }
+
+    /* Live-dirty pages neither leg covered: the owner is the same on both sides,
+     * only the RAM is wrong. */
+    for (size_t i = 0; i < plan->n; i++) {
+        void *host = plan->pages[i].dst;
+        SfPageKey key;
+        size_t p;
+
+        if (!host || sf_shm_contains(host) ||
+            !sf_host_to_key_safe(host, &key) ||
+            !sf_key_to_pidx(key, &p) || !sf_cross_claim(p)) {
+            continue;
+        }
+        scratch[ns].dst = host;
+        scratch[ns].src = sf_ref_page(sf_backing_get(p), key);
+        ns++;
+        dirty_pages++;
+    }
+
     sf_track_apply(scratch, ns);
-    g_free(scratch);
+    if (st) {
+        st->t_pages = t_pages;
+        st->a_pages = a_pages;
+        st->dirty_pages = dirty_pages;
+        st->up_steps = up;
+        st->chain_steps = chain;
+        st->scratch = scratch;
+        st->n = ns;
+    } else {
+        g_free(scratch);
+    }
     return ns;
 }
 
 /*
- * A2 source split for the page set apply just used. Outside the ram timing
- * window (call after t3). In-place = plan only; cross = rebuild plan∪path
- * (setup path, rare vs steady inplace).
+ * A2 source split for the page set just applied. Outside the ram timing window
+ * (call after t3). In-place = the plan; cross = the page set apply_ram already
+ * built, handed over in @cross.
  */
 static void sf_src_stat_for_restore(SfSnapNode *dst, SfSnapNode *src,
                                     const SfRestorePlan *plan,
+                                    const SfCrossStat *cross,
                                     SfRestoreSrcStat *st)
 {
     memset(st, 0, sizeof(*st));
     if (src == dst) {
         sf_src_stat_pages(dst, plan->pages, plan->n, st);
-        return;
-    }
-    {
-        SfSnapNode *L = sf_node_lca(src, dst);
-        size_t cap = plan->n, ns;
-        SfPlanPage *scratch;
-
-        for (SfSnapNode *n = src; n != L; n = n->parent) {
-            cap += n->ram.n_pages;
-        }
-        for (SfSnapNode *n = dst; n != L; n = n->parent) {
-            cap += n->ram.n_pages;
-        }
-        scratch = g_new(SfPlanPage, cap ? cap : 1);
-        memcpy(scratch, plan->pages, plan->n * sizeof(SfPlanPage));
-        ns = plan->n;
-        for (SfSnapNode *n = src; n != L; n = n->parent) {
-            ns += sf_push_path_pages(dst, &n->ram, scratch + ns);
-        }
-        for (SfSnapNode *n = dst; n != L; n = n->parent) {
-            ns += sf_push_path_pages(dst, &n->ram, scratch + ns);
-        }
-        sf_src_stat_pages(dst, scratch, ns, st);
-        g_free(scratch);
+    } else {
+        sf_src_stat_pages(dst, cross->scratch, cross->n, st);
     }
 }
 
@@ -854,8 +967,11 @@ int sf_snap_delta_restore(uint32_t dst_id, Error **errp)
     }
 
     sf_track_drain();
-    plan = sf_track_plan(dst);
-    sf_restore_apply_ram(dst, src, plan);
+    /* Resolve the live-dirty plan against the CURRENT baseline: that is the one
+     * target the backing table answers in O(1), and a cross restore recomputes
+     * the sources it needs anyway (sf_restore_apply_ram). */
+    plan = sf_track_plan(src);
+    sf_restore_apply_ram(dst, src, plan, NULL);
     sf_track_after_restore(dst);
     sf_snap_set_active_node(dst);
     return 0;
@@ -1075,6 +1191,7 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
     uint64_t exit_all_cyc = 0, exit_npf_cyc = 0, exit_io_cyc = 0;  /* sf exit-timing (per-class) */
     uint64_t halt_wait_us = 0, halt_poll_us = 0, guest_only_cpu_us = 0;
     SfRestoreSrcStat src_stat = {0};
+    SfCrossStat cross = {0};   /* cross-node page accounting; scratch freed below */
     SfHwCounts hw_guest = {0}, hw_rst = {0};   /* guest-run + restore-memcpy deltas */
     SfHwCounts hw_rst0 = {0};   /* restore memcpy: DRAM/L3/cross-CCX fill hierarchy */
 
@@ -1155,7 +1272,9 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
     if (timing) {
         t_drain = sf_now_ns();
     }
-    plan = sf_track_plan(dst);
+    /* Resolved against the CURRENT baseline (the O(1) table target), not @dst:
+     * a cross restore recomputes what it needs in sf_restore_apply_ram. */
+    plan = sf_track_plan(src);
     if (timing) {
         t1 = sf_now_ns();
         c1 = sf_now_thread_ns();
@@ -1176,7 +1295,7 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
     }
 
     /* Step 3: RAM delta-restore — plan (+ cross-node path pages) → live guest. */
-    n = sf_restore_apply_ram(dst, src, plan);
+    n = sf_restore_apply_ram(dst, src, plan, timing ? &cross : NULL);
     if (timing) {
         SfHwCounts hw_h_now;
         sf_hw_read_hier(sf_hw_host, &hw_h_now);
@@ -1187,7 +1306,7 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
          * ram_cpu AND restore_cpu so both count all apply threads, not just caller. */
         ram_bg_cpu = sf_track_last_apply_bg_cpu_ns();
         /* A2: outside ram bucket — does not pollute ram/ram_cpu. */
-        sf_src_stat_for_restore(dst, src, plan, &src_stat);
+        sf_src_stat_for_restore(dst, src, plan, &cross, &src_stat);
     }
 
     /* Step 4: push the replayed CPUState into the KVM vCPU, then force the TSC
@@ -1265,10 +1384,25 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
                 hw_guest.insns, hw_guest.cycles, hw_guest.dram_fill,
                 hw_guest.aperf, hw_guest.mperf,
                 hw_rst.dram_fill, hw_rst.l3_fill, hw_rst.ccx_fill);
+        if (src != dst) {
+            /* Cross-node accounting (plan 2026-08-29-03 T5). Its own line so the
+             * restore line above keeps the field set the read-out scripts parse.
+             * t/a = the two LCA legs, dirty_only = live-dirty pages neither leg
+             * had, copied = after dedup, up/chain = the alternating walk steps
+             * that found the owner at or above the LCA. */
+            fprintf(stderr,
+                    "sf-time: cross dst=%u src=%u lca_depth=%u "
+                    "t_pages=%zu a_pages=%zu live_dirty=%zu dirty_only=%zu "
+                    "copied=%zu up_steps=%zu chain_steps=%zu\n",
+                    dst->id, src->id, sf_node_lca(src, dst)->depth,
+                    cross.t_pages, cross.a_pages, plan->n, cross.dirty_pages,
+                    cross.n, cross.up_steps, cross.chain_steps);
+        }
         if (sf_config()->mmu_stats) {   /* hugepage vs 4K diagnostic */
             sf_kvm_vm_pagestats_dump(src == dst ? "inplace" : "cross");
         }
     }
+    g_free(cross.scratch);   /* NULL unless timing kept the applied page set */
     monitor_printf(NULL, "sf: restore ok: dst=%u device=%s ram W=%zu\n",
                    dst->id, dst->dev.have ? "replayed" : "SKIPPED", n);
 }

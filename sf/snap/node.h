@@ -34,6 +34,24 @@ typedef uint64_t SfPageKey;
 #define SF_KEY_PFN(k)     ((k) & 0xFFFFFFFFFFULL)
 
 /*
+ * Page-copy reference = (node_seq << 32) | idx: WHICH snapshot copy of a page,
+ * named indirectly. node_seq is the slot a node holds in the per-process seq
+ * registry (sf_node_seq_register); idx is the position in that store index.
+ * For the root, idx is unused and the page comes from the key
+ * (sf_rootstore_page) — the root store is addressed by key, not by an index.
+ *
+ * A ref is deliberately NOT a raw page pointer: promote swaps a whole
+ * SfRamStore for a file-backed one (sf/snap/persist.c), so ram.data moves while
+ * the (node, idx) pair keeps naming the same page. seq counts from 1, so 0 =
+ * "no ref".
+ */
+typedef uint64_t SfPageRef;
+#define SF_REF(seq, idx)  (((uint64_t)(uint32_t)(seq) << 32) | (uint32_t)(idx))
+#define SF_REF_SEQ(r)     ((uint32_t)((r) >> 32))
+#define SF_REF_IDX(r)     ((uint32_t)(r))
+#define SF_REF_NONE       0ULL
+
+/*
  * Composite node id = (worker_id << SF_ID_LOCAL_BITS) | local_id. The on-disk
  * id stored in nodes.log is this full uint32; the per-worker local_id is the
  * process-monotonic counter. root is the shared main-tree node and takes the
@@ -163,12 +181,19 @@ typedef struct SfKvmCapture {
 
 typedef struct SfSnapNode {
     uint32_t              id;       /* process-monotonic; root = 0 */
+    uint32_t              seq;      /* seq-registry slot = the SfPageRef node name */
     uint32_t              depth;    /* for LCA two-pointer walk */
     struct SfSnapNode    *parent;   /* root's parent = NULL */
     QLIST_HEAD(, SfSnapNode) children;
     QLIST_ENTRY(SfSnapNode) sibling;
     SfSnapState           state;
     SfRamStore            ram;
+    /* Version chain (plan 2026-08-29-03 §2): prev[i] = the ref that owned
+     * ram.index[i] before this node claimed it, i.e. the next-older copy of that
+     * page. ram.n_pages entries, parallel to ram.index; NULL when n_pages == 0.
+     * Filled at save (sf_backing_note_diff) or, for a tree loaded cold, by the
+     * arm-time derivation walk (sf/snap/backing.c). */
+    SfPageRef            *prev;
     SfDevCapture          dev;
     SfKvmCapture          kvm;
 } SfSnapNode;
@@ -246,8 +271,24 @@ uint32_t sf_node_worker_id(void);
 /* Id the next non-root sf_node_new will assign (peek, no advance). */
 uint32_t sf_node_peek_next_id(void);
 
-/* Owner resolution (design §3): ≤dst 的最近 owner 的 data page; root 兜底. */
+/* Owner resolution (design §3): ≤dst 的最近 owner 的 data page; root 兜底.
+ * The generic walk — O(chain depth). A restore to the ACTIVE node reads the
+ * resident backing table instead (sf/snap/backing.h). */
 uint8_t *sf_resolve(SfSnapNode *dst, SfPageKey key);
+
+/* ---- Page refs: node seq registry + deref ---- */
+/* A node takes a seq slot the moment it exists — sf_node_new for a freshly built
+ * node, sf_load_node_rec for one read back from a manifest — and releases it on
+ * destroy. Slots are recycled: a live ref only ever names an ancestor of the
+ * node (or of the active chain) that holds it, and ancestors outlive it. */
+void        sf_node_seq_register(SfSnapNode *n);
+void        sf_node_seq_release(SfSnapNode *n);
+SfSnapNode *sf_ref_node(SfPageRef r);            /* NULL if the slot is empty */
+uint8_t    *sf_ref_page(SfPageRef r, SfPageKey key);
+/* The verdict of sf_resolve_inject_skip_node for one node, so every resolver
+ * (generic walk, alternating walk, cross-restore legs) honours the same
+ * injection instead of quietly repairing the tooth. */
+bool        sf_node_inject_skipped(const SfSnapNode *n);
 
 /* ---- Top-level save/restore (HMP + terminal route here) ---- */
 /* @persist_dir != NULL (op `S`, non-root only) builds the diff straight into its

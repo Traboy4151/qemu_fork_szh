@@ -763,6 +763,55 @@ static bool sf_snap_root(Monitor *mon, const char *root_dir)
     return true;
 }
 
+static uint64_t sf_st_thread_cpu_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+/* Deep-chain micro-benchmark (plan 2026-08-29-03 T5), READ-OUT ONLY — no
+ * verdict, it only prints. Build the dst node, stack @depth layers on top of it
+ * while the guest is stopped (so each one saves nothing), then let the guest
+ * dirty one working set and time the cross restore back down to dst. The
+ * divergent set is identical at every depth, so the pair of numbers answers one
+ * question: does the cost follow the chain length. */
+static void sf_snap_deep_chain_bench(Monitor *mon, unsigned depth)
+{
+    Error *err = NULL;
+    bool ok = true;
+    SfSnapNode *dst;
+    uint64_t w0, w1, c0, c1;
+
+    if (!sf_snap_root(mon, NULL)) {
+        return;
+    }
+    sf_run_guest_ms(20);
+    dst = sf_make_layer(mon, &ok);
+    if (!dst) {
+        return;
+    }
+    for (unsigned k = 0; k < depth; k++) {
+        SfSnapNode *n = sf_snap_build_diff(sf_active, true, NULL, NULL, &err);
+
+        if (!n) {
+            error_free(err);
+            return;
+        }
+        sf_active = n;
+    }
+    sf_run_guest_ms(20);       /* the divergent set, identical at every depth */
+    w0 = g_get_monotonic_time();
+    c0 = sf_st_thread_cpu_ns();
+    sf_snap_delta_restore(dst->id, &err);
+    c1 = sf_st_thread_cpu_ns();
+    w1 = g_get_monotonic_time();
+    error_free(err);
+    monitor_printf(mon, "sf: selftest[G deep-chain depth=%u]: restore wall=%.1fus "
+                   "restore_cpu=%.1fus (read-out only, no verdict)\n",
+                   depth, (double)(w1 - w0), (c1 - c0) / 1000.0);
+}
+
 static void sf_selftest_snap(Monitor *mon, bool *all_ok)
 {
     char buf[192];
@@ -903,6 +952,64 @@ static void sf_selftest_snap(Monitor *mon, bool *all_ok)
                  got, v1, v0);
         report(mon, all_ok, "E tree fork cross-sibling", cross && teeth, buf);
     }
+
+    /* ---- Case F (plan 2026-08-29-03 T2): switching the active node costs no
+     * reprotect. Window 1 pays the one arm-time REPROTECT_ALL, so every page the
+     * guest writes faults in once; window 2 sits right after a
+     * build_diff(activate=true) boundary and must fault ~none, because the
+     * candidate set and the writable leaves survive the switch. The same case
+     * shows the dirty bookkeeping did not go missing with the reprotect: write
+     * then snapshot then write then restore lands back on the snapshot values.
+     * wp-cold only, since the other modes reprotect by design. */
+    if (sf_track_mode() == SF_WP_COLD) {
+        uint32_t *exp = g_new(uint32_t, SF_ST_WATCH);
+        uint64_t pf0, pf1, pf2, pf3, first, after;
+        SfSnapNode *L1;
+        uint32_t mism;
+        bool ok;
+
+        if (!sf_snap_root(mon, NULL)) {
+            *all_ok = false;
+            g_free(exp);
+            return;
+        }
+        pf0 = sf_kvm_vcpu_stat_sum("pf_taken");
+        sf_run_guest_ms(20);
+        pf1 = sf_kvm_vcpu_stat_sum("pf_taken");
+
+        L1 = sf_make_layer(mon, all_ok);   /* the active switch under test */
+        if (!L1) {
+            g_free(exp);
+            return;
+        }
+        for (uint32_t i = 0; i < SF_ST_WATCH; i++) {
+            exp[i] = sf_rd32(SF_ST_BASE + (hwaddr)i * SF_ST_PAGE);
+        }
+        pf2 = sf_kvm_vcpu_stat_sum("pf_taken");
+        sf_run_guest_ms(20);
+        pf3 = sf_kvm_vcpu_stat_sum("pf_taken");
+
+        sf_snap_delta_restore(L1->id, &err); error_free(err); err = NULL;
+        mism = sf_count_mismatch(exp, SF_ST_WATCH);
+        first = pf1 - pf0;
+        after = pf3 - pf2;
+        ok = (first > 0) && (after * 4 < first) && (mism == 0);
+        snprintf(buf, sizeof(buf), "%s: pf first-window=%llu after-switch=%llu, "
+                 "rollback-wrong=%u",
+                 ok ? "candidates survived the switch" : "BUG",
+                 (unsigned long long)first, (unsigned long long)after, mism);
+        report(mon, all_ok, "F active-switch keeps candidates", ok, buf);
+        g_free(exp);
+    } else {
+        monitor_printf(mon, "sf: selftest[F active-switch keeps candidates]: "
+                       "SKIPPED (wp-cold only)\n");
+    }
+
+    /* ---- G (plan 2026-08-29-03 T5): deep-chain micro-benchmark. Read-out only
+     * (no verdict): same divergent set, chain depth 10 vs 300 between src and
+     * dst. The cross restore must not follow the depth. */
+    sf_snap_deep_chain_bench(mon, 10);
+    sf_snap_deep_chain_bench(mon, 300);
 }
 
 /* ---- M3 NO_RESTORE + tripwire (T5, plan 2026-07-06-06 §3 case 7) -------- */

@@ -912,6 +912,7 @@ static SfSnapNode *sf_load_node_rec(const SfNodeRec *rec, GHashTable *byid,
 
     n->id = rec->id;
     sf_node_observe_id(n->id);
+    sf_node_seq_register(n);   /* the other mint point: a page ref names it too */
     n->depth = rec->depth;
     n->kvm.tsc = rec->tsc;
     n->state = SF_SNAP_PERSISTED;
@@ -1416,7 +1417,9 @@ void sf_snap_free_loaded(SfSnapNode *root)
     QLIST_FOREACH_SAFE(child, &root->children, sibling, tmp) {
         sf_snap_free_loaded(child);
     }
+    sf_node_seq_release(root);
     sf_ramstore_destroy(&root->ram);
+    g_free(root->prev);
     g_free(root->dev.stream);    /* NULL for loaded trees (stream freed after parse) */
     if (root->dev.have) {
         sf_replay_tables_destroy(&root->dev.tables);

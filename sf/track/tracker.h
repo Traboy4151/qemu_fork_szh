@@ -146,7 +146,8 @@ void sf_flat_free(FlatStore *f);
 /* ---- tracker glue (defined in tracker.c at R4; declared here for wiring) ---- */
 /*
  * Fine-grained surface: production restore interleaves device replay between the
- * plan and the memcpy, and adds cross-node path pages, so it drives the steps
+ * plan and the memcpy, and a cross-node restore rebuilds its own page set from
+ * the two LCA legs (sf/snap/restore.c), so it drives the steps
  * rather than a monolithic restore. RAM-only callers just do drain→plan→apply→
  * after_restore. begin arms KVM dirty tracking + a clean slate; end disarms.
  */
@@ -160,7 +161,6 @@ void sf_track_apply(const SfPlanPage *pages, size_t n);  /* memcpy; threads auto
 uint64_t sf_track_last_apply_bg_cpu_ns(void); /* bg-thread CPU of last apply (0=single) */
 size_t sf_track_after_restore(void *target);      /* per-mode reset policy; #reprotect */
 void sf_track_after_drain(void);                  /* ring-full slot reclaim */
-uint8_t *sf_track_resolve(void *target, void *host); /* for the snap layer's path pages */
 void sf_track_set_active(void *node);
 void sf_track_invalidate(void *target);
 bool sf_track_active(void);                       /* is a tracker session armed? */

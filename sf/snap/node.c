@@ -16,6 +16,7 @@
 #include "system/ramblock.h"
 #include "system/ramlist.h"
 #include "sf/snap/node.h"
+#include "sf/snap/backing.h"    /* hand back table entries on destroy */
 #include "sf/snap/tripwire.h"   /* disarm on root teardown */
 #include "sf/snap/persist.h"    /* sf_snap_tag_bind: a mint spends the standing tag claim */
 #include "sf/control/config.h"   /* vm.worker_id / snap.store_verify */
@@ -87,6 +88,72 @@ static uint32_t g_inject_skip_node = 0xFFFFFFFFU;
 void sf_resolve_inject_skip_node(uint32_t node_id)
 {
     g_inject_skip_node = node_id;
+}
+
+bool sf_node_inject_skipped(const SfSnapNode *n)
+{
+    return n && n->id == g_inject_skip_node;
+}
+
+/* ---- Node seq registry (SfPageRef node names) ----------------------------
+ * seq -> node, so a page ref survives everything that moves a store: promote
+ * replaces node->ram wholesale, cold-start maps a different file. Slot 0 is
+ * reserved for SF_REF_NONE. Released slots are pushed on a free list and reused,
+ * which keeps the table proportional to the LIVE tree rather than to how many
+ * nodes the process has ever minted (a long run deletes whole branches). */
+static SfSnapNode **g_seq_tab;
+static uint32_t      g_seq_cap;
+static uint32_t      g_seq_next = 1;
+static uint32_t     *g_seq_free;      /* stack of released slots */
+static uint32_t      g_seq_free_n, g_seq_free_cap;
+
+void sf_node_seq_register(SfSnapNode *n)
+{
+    if (g_seq_free_n) {
+        n->seq = g_seq_free[--g_seq_free_n];
+    } else {
+        if (g_seq_next >= g_seq_cap) {
+            g_seq_cap = g_seq_cap ? g_seq_cap * 2 : 256;
+            g_seq_tab = g_renew(SfSnapNode *, g_seq_tab, g_seq_cap);
+        }
+        n->seq = g_seq_next++;
+    }
+    g_seq_tab[n->seq] = n;
+}
+
+void sf_node_seq_release(SfSnapNode *n)
+{
+    if (!n->seq || n->seq >= g_seq_cap || g_seq_tab[n->seq] != n) {
+        return;   /* never registered, or already released */
+    }
+    g_seq_tab[n->seq] = NULL;
+    if (g_seq_free_n == g_seq_free_cap) {
+        g_seq_free_cap = g_seq_free_cap ? g_seq_free_cap * 2 : 256;
+        g_seq_free = g_renew(uint32_t, g_seq_free, g_seq_free_cap);
+    }
+    g_seq_free[g_seq_free_n++] = n->seq;
+    n->seq = 0;
+}
+
+SfSnapNode *sf_ref_node(SfPageRef r)
+{
+    uint32_t s = SF_REF_SEQ(r);
+    return (s && s < g_seq_cap) ? g_seq_tab[s] : NULL;
+}
+
+uint8_t *sf_ref_page(SfPageRef r, SfPageKey key)
+{
+    SfSnapNode *n = sf_ref_node(r);
+
+    if (!n) {
+        return NULL;
+    }
+    if (!n->parent) {
+        return sf_rootstore_page(&n->ram, key);   /* root: by key, idx unused */
+    }
+    return n->ram.data ? n->ram.data +
+                         (size_t)SF_REF_IDX(r) * qemu_real_host_page_size()
+                       : NULL;
 }
 
 /* Worker 0 reserves local 0 for the root (root.id == SF_ROOT_ID == 0); a non-zero
@@ -174,6 +241,7 @@ SfSnapNode *sf_node_new(SfSnapNode *parent)
     n->parent = parent;
     n->depth = parent ? parent->depth + 1 : 0;
     n->state = SF_SNAP_TEMP;
+    sf_node_seq_register(n);
     QLIST_INIT(&n->children);
     n->ram.fd = -1;
     if (parent) {
@@ -199,7 +267,10 @@ static void sf_node_destroy_rec(SfSnapNode *n)
     if (n->parent) {
         QLIST_REMOVE(n, sibling);
     }
+    sf_backing_forget(n);      /* give back any table entry this node still owns */
+    sf_node_seq_release(n);
     sf_ramstore_destroy(&n->ram);
+    g_free(n->prev);
     g_free(n->dev.stream);       /* NULL when absent, dropped, or capture failed */
     if (n->dev.have) {
         sf_replay_tables_destroy(&n->dev.tables);
@@ -843,8 +914,8 @@ uint8_t *sf_resolve(SfSnapNode *dst, SfPageKey key)
     size_t psize = qemu_real_host_page_size();
 
     for (SfSnapNode *n = dst; n; n = n->parent) {
-        if (n->id == g_inject_skip_node) {
-            continue;   /* test injection: pretend this layer doesn't own key */
+        if (sf_node_inject_skipped(n)) {
+            continue;   /* test injection: pretend this layer owns nothing */
         }
         int idx = sf_ramstore_lookup(&n->ram, key);
         if (idx >= 0 && n->ram.data) {
