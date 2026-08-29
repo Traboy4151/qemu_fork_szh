@@ -771,29 +771,49 @@ static uint64_t sf_st_thread_cpu_ns(void)
 }
 
 /* Deep-chain micro-benchmark (plan 2026-08-29-03 T5), READ-OUT ONLY — no
- * verdict, it only prints. Build the dst node, stack @depth layers on top of it
- * while the guest is stopped (so each one saves nothing), then let the guest
- * dirty one working set and time the cross restore back down to dst. The
- * divergent set is identical at every depth, so the pair of numbers answers one
- * question: does the cost follow the chain length. */
-static void sf_snap_deep_chain_bench(Monitor *mon, unsigned depth)
+ * verdict, it only prints. One group = one point on two independent axes:
+ *   ancestor / @sibling — the restore target is below the chain (LCA = dst), or
+ *     on the other leg of a fork at the root (LCA = root, both legs walked).
+ *   cold / @hot — the @depth layers in between save nothing (built with the
+ *     guest stopped), or each save the whole working set (a guest slice runs
+ *     before every layer). Those are the two ends of the alternating walk's
+ *     range: cold pages resolve in one hop, hot pages hop per layer.
+ * The divergent set is the same at every depth, so a shallow/deep pair of
+ * numbers within one group answers one question: does the cost follow the
+ * chain length.
+ */
+static void sf_snap_deep_chain_bench(Monitor *mon, const char *group,
+                                     unsigned depth, bool hot, bool sibling)
 {
     Error *err = NULL;
     bool ok = true;
-    SfSnapNode *dst;
+    SfSnapNode *dst, *root;
     uint64_t w0, w1, c0, c1;
 
     if (!sf_snap_root(mon, NULL)) {
         return;
     }
+    root = sf_active;
+    while (root->parent) { root = root->parent; }
     sf_run_guest_ms(20);
-    dst = sf_make_layer(mon, &ok);
+    dst = sf_make_layer(mon, &ok);      /* the restore target */
     if (!dst) {
         return;
     }
+    if (sibling) {
+        /* Stack the chain on the OTHER leg: back to root first, so the restore
+         * at the end has LCA = root and walks both legs. */
+        sf_snap_delta_restore(root->id, &err);
+        error_free(err);
+        err = NULL;
+    }
     for (unsigned k = 0; k < depth; k++) {
-        SfSnapNode *n = sf_snap_build_diff(sf_active, true, NULL, NULL, &err);
+        SfSnapNode *n;
 
+        if (hot) {
+            sf_run_guest_ms(2);   /* so this layer saves the working set too */
+        }
+        n = sf_snap_build_diff(sf_active, true, NULL, NULL, &err);
         if (!n) {
             error_free(err);
             return;
@@ -807,9 +827,9 @@ static void sf_snap_deep_chain_bench(Monitor *mon, unsigned depth)
     c1 = sf_st_thread_cpu_ns();
     w1 = g_get_monotonic_time();
     error_free(err);
-    monitor_printf(mon, "sf: selftest[G deep-chain depth=%u]: restore wall=%.1fus "
+    monitor_printf(mon, "sf: selftest[G deep-chain %s depth=%u]: restore wall=%.1fus "
                    "restore_cpu=%.1fus (read-out only, no verdict)\n",
-                   depth, (double)(w1 - w0), (c1 - c0) / 1000.0);
+                   group, depth, (double)(w1 - w0), (c1 - c0) / 1000.0);
 }
 
 static void sf_selftest_snap(Monitor *mon, bool *all_ok)
@@ -1006,10 +1026,19 @@ static void sf_selftest_snap(Monitor *mon, bool *all_ok)
     }
 
     /* ---- G (plan 2026-08-29-03 T5): deep-chain micro-benchmark. Read-out only
-     * (no verdict): same divergent set, chain depth 10 vs 300 between src and
-     * dst. The cross restore must not follow the depth. */
-    sf_snap_deep_chain_bench(mon, 10);
-    sf_snap_deep_chain_bench(mon, 300);
+     * (no verdict — the verdict is the plan's): same divergent set, chain depth
+     * 10 vs 300 between src and dst, in four groups (cold/hot × ancestor/
+     * sibling). The cold groups say whether the cost follows the depth; the hot
+     * ones say what it costs when every layer on the path stores the whole
+     * working set, i.e. when the legs have depth × |set| indices to enumerate. */
+    sf_snap_deep_chain_bench(mon, "cold-ancestor", 10,  false, false);
+    sf_snap_deep_chain_bench(mon, "cold-ancestor", 300, false, false);
+    sf_snap_deep_chain_bench(mon, "hot-ancestor",  10,  true,  false);
+    sf_snap_deep_chain_bench(mon, "hot-ancestor",  300, true,  false);
+    sf_snap_deep_chain_bench(mon, "cold-sibling",  10,  false, true);
+    sf_snap_deep_chain_bench(mon, "cold-sibling",  300, false, true);
+    sf_snap_deep_chain_bench(mon, "hot-sibling",   10,  true,  true);
+    sf_snap_deep_chain_bench(mon, "hot-sibling",   300, true,  true);
 }
 
 /* ---- M3 NO_RESTORE + tripwire (T5, plan 2026-07-06-06 §3 case 7) -------- */

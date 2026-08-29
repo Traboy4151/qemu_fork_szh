@@ -41,6 +41,12 @@ typedef enum {
      * dispatch (by enum name) follows automatically. */
     SF_CTL_PROMOTE  = 'p',   /* promote [arg=id/active] to private_dir; stay parked */
     SF_CTL_PERSIST  = 'P',   /* persist tree to configured private_dir; stay parked */
+    /* Drop node [arg=id] and its whole subtree (sf_snap_delete: root, the active
+     * node and its ancestors are refused). An experiment line releases the previous
+     * example's branch with it so the tree does not grow with the example count
+     * (plan 2026-08-29-03 T4). Touches no vCPU state, so legal parked or stopped;
+     * reply o / e. */
+    SF_CTL_DELETE   = 'd',
     /* Dump detour (sf/dump.h): drive the framework's get-one-thing-from-the-guest
      * round trip from THIS parked snapshot node. Only valid at SF_CS_PARKED_SNAPSHOT
      * — that state is what "the guest is stopped at a node we can restore it back to"
@@ -126,6 +132,8 @@ typedef enum {
      * registers (KVM_SF_TRIG_MAX). Refused whole — arming an arbitrary four of
      * them would be a profile of something nobody asked for. */
     SF_ERR_TRIG_TOO_MANY,
+    /* `d` named root, the active node or one of its ancestors. */
+    SF_ERR_DELETE_REFUSED,
 } SfCtlErr;
 
 /* Look for the control chardev (id "sfctl") and attach handlers. Called once at

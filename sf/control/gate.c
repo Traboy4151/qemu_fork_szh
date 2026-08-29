@@ -520,6 +520,25 @@ static void sf_gate_do_promote(const SfCtlCmd *cmd)
     sf_control_reply(SF_ST_OK, 0);
 }
 
+/* `d`: sf_snap_delete on cmd->id (whole subtree). No id → the engine's own
+ * "not found" (SF_CTL_NO_ID is never minted). EPERM = refused (root / active /
+ * ancestor); anything else = no such node or no tree. */
+static void sf_gate_do_delete(const SfCtlCmd *cmd)
+{
+    Error *err = NULL;
+    int rc = sf_snap_delete(cmd->id, &err);
+
+    if (rc < 0) {
+        fprintf(stderr, "sf-gate: delete %u failed: %s\n", cmd->id,
+                error_get_pretty(err));
+        error_free(err);
+        sf_control_reply(SF_ST_ERROR, rc == -EPERM ? SF_ERR_DELETE_REFUSED
+                                                   : SF_ERR_NO_SNAPSHOT);
+        return;
+    }
+    sf_control_reply(SF_ST_OK, 0);
+}
+
 /* One command in the boundary loop (vcpu parked). Returns true if the guest
  * resumes (c/r/D), false to stay parked. */
 static bool sf_gate_boundary_cmd(const SfCtlCmd *cmd)
@@ -701,6 +720,10 @@ static bool sf_gate_boundary_cmd(const SfCtlCmd *cmd)
 
     case SF_CTL_PROMOTE:
         sf_gate_do_promote(cmd);
+        return false;
+
+    case SF_CTL_DELETE:
+        sf_gate_do_delete(cmd);
         return false;
 
     case SF_CTL_TRIG_MASK:
@@ -984,6 +1007,10 @@ void sf_gate_stopped_cmd(const SfCtlCmd *cmd)
 
     case SF_CTL_PROMOTE:
         sf_gate_do_promote(cmd);
+        break;
+
+    case SF_CTL_DELETE:
+        sf_gate_do_delete(cmd);   /* tree-only op; valid at a timeout stop too */
         break;
 
     case SF_CTL_GATE_MASK:
