@@ -141,14 +141,17 @@ static char *sf_shm_store_lookup(const char *overlay, const char *base)
  *   TEMPORARY — FILL. The tree holds no copy of it, so the seed is built from
  *     scratch: this run's parameters, a zeroed traffic zone (its consume-and-clear
  *     instructions must not come back to life in a later run), and the temporary
- *     experiment zone taken from the store's shm.buf.
+ *     experiment zone taken from the store's shm.buf when the tree carries one.
  *
  * Where is a constant (SF_SHM_GPA plus the compile-time segment offsets), so
  * sf_gpa_to_host resolves it directly; how big is a constant too.
  *
- * fail-loud (07-29-01 T4): every tree is expected to carry shm.buf, so a missing or
- * unusable store copy is a broken tree, not a case to skip. Silently leaving the
- * plain pages hands the worker root.ram's stale bytes.
+ * No shm.buf under either dir = the experiment zone comes up ZEROED. The zone is
+ * the application's own state: whoever wants content across processes writes it
+ * (the store copy the exit hook leaves), and whoever does not want any starts from
+ * zero rather than from root.ram's stale bytes. A store copy that IS there but
+ * unreadable or the wrong size stays fail-loud — that is a broken tree, not an
+ * absent one.
  */
 static int sf_cold_rebuild_shm(const char *overlay, const char *base, Error **errp)
 {
@@ -160,12 +163,7 @@ static int sf_cold_rebuild_shm(const char *overlay, const char *base, Error **er
     int ret;
 
     path = sf_shm_store_lookup(overlay, base);
-    if (!path) {
-        error_setg(errp, "sf_cold_start: no shm store copy (shm.buf) under %s%s%s",
-                   base, overlay ? " or " : "", overlay ? overlay : "");
-        return -1;
-    }
-    if (!g_file_get_contents(path, &content, &len, NULL)) {
+    if (path && !g_file_get_contents(path, &content, &len, NULL)) {
         error_setg(errp, "sf_cold_start: read %s", path);
         g_free(path);
         return -1;
@@ -177,7 +175,7 @@ static int sf_cold_rebuild_shm(const char *overlay, const char *base, Error **er
         g_free(path);
         return -1;
     }
-    if (len != SF_SHM_TEMP_EXP_LEN) {
+    if (path && len != SF_SHM_TEMP_EXP_LEN) {
         /* The zone is a compile-time constant now, so a differently sized shm.buf
          * is a tree built by another engine — loud, not padded. */
         error_setg(errp, "sf_cold_start: %s is %zu bytes, the temporary experiment "
@@ -192,10 +190,12 @@ static int sf_cold_rebuild_shm(const char *overlay, const char *base, Error **er
     pers_seed = g_memdup2(w + SF_SHM_PERS_OFF, SF_SHM_PERS_LEN);
     sf_shm_fill_desc(pers_seed);
 
-    /* FILL. */
+    /* FILL. No store copy = the experiment zone stays as g_malloc0 left it. */
     temp_seed = g_malloc0(SF_SHM_TEMP_LEN);
     sf_shm_fill_params(temp_seed);
-    memcpy(temp_seed + SF_SHM_TEMP_EXP_OFF, content, len);
+    if (content) {
+        memcpy(temp_seed + SF_SHM_TEMP_EXP_OFF, content, len);
+    }
 
     sf_shm_register((uint64_t)(uintptr_t)(w + SF_SHM_TEMP_OFF), SF_SHM_TEMP_LEN);
     ret = sf_shm_map_segments(pers_seed, temp_seed, true, errp);
