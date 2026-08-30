@@ -11,6 +11,7 @@
 #include "qobject/qstring.h"
 #include "qemu/error-report.h"
 #include "sf/snap/node.h"
+#include "sf/snap/backing.h"   /* SF_SLOT_NONE: a loaded store takes a slot range */
 #include "sf/snap/tripwire.h"
 #include "sf/snap/persist.h"
 #include "sf/snap/cold.h"        /* sf_cold_loaded_tree: which tree `sf_manifest update` writes */
@@ -703,40 +704,25 @@ static int sf_promote_node_ram(SfSnapNode *n, const char *dir, Error **errp)
     size_t psize = qemu_real_host_page_size();
     char name[32];
     char *path;
-    SfRamStore fs;
+    bool sealed_in_place;
     int ret;
 
     snprintf(name, sizeof(name), "nodes/%u.ram", n->id);
     path = g_build_filename(dir, name, NULL);
-    if (n->ram.backing == SF_BACKING_FILE && n->ram.path &&
-        !strcmp(n->ram.path, path)) {
-        ret = sf_ramstore_seal(&n->ram, errp);
-        if (ret == 0) {
-            n->state = SF_SNAP_PERSISTED;
-        }
-        g_free(path);
-        return ret;
-    }
-
-    ret = sf_ramstore_create_file(&fs, n->ram.n_pages, path, errp);
-    if (ret == 0 && n->ram.n_pages) {
-        memcpy(fs.index, n->ram.index,
-               (size_t)n->ram.n_pages * sizeof(SfPageKey));   /* staging block */
-        ret = sf_ramstore_pwrite_contig(&fs, 0, n->ram.data, n->ram.n_pages,
-                                        errp);   /* 方案Y: no write mapping */
-        if (ret == 0) {
+    /* A store that already IS this file only gets sealed (op `S` built it
+     * there); anything else pays memcpy② — that difference is what S7.4
+     * measures, so decide it here, before the store changes under us. */
+    sealed_in_place = n->ram.backing == SF_BACKING_FILE && n->ram.path &&
+                      !strcmp(n->ram.path, path);
+    /* Materialize in place: the store keeps its slot range, because every
+     * versions[] entry and every anchor_prev naming one of these copies names
+     * it by slot number (plan 2026-08-29-03 §7). */
+    ret = sf_ramstore_to_file(&n->ram, path, errp);
+    if (ret == 0) {
+        if (!sealed_in_place) {
             sf_promote_copy_bytes += (uint64_t)n->ram.n_pages * psize;
         }
-    }
-    if (ret == 0) {
-        ret = sf_ramstore_seal(&fs, errp);
-    }
-    if (ret == 0) {
-        sf_ramstore_destroy(&n->ram);
-        n->ram = fs;
         n->state = SF_SNAP_PERSISTED;
-    } else {
-        sf_ramstore_destroy(&fs);
     }
     g_free(path);
     return ret;
@@ -912,11 +898,11 @@ static SfSnapNode *sf_load_node_rec(const SfNodeRec *rec, GHashTable *byid,
 
     n->id = rec->id;
     sf_node_observe_id(n->id);
-    sf_node_seq_register(n);   /* the other mint point: a page ref names it too */
     n->depth = rec->depth;
     n->kvm.tsc = rec->tsc;
     n->state = SF_SNAP_PERSISTED;
     n->ram.fd = -1;
+    n->ram.s0 = SF_SLOT_NONE;
     QLIST_INIT(&n->children);
 
     if (rec->parent >= 0) {
@@ -945,7 +931,7 @@ static int sf_load_node_ram(const char *dir, SfSnapNode *n, Error **errp)
 
     snprintf(name, sizeof(name), "nodes/%u.ram", n->id);
     rpath = g_build_filename(dir, name, NULL);
-    r = sf_ramstore_open_file(&n->ram, rpath, errp);
+    r = sf_ramstore_open_file(&n->ram, n, rpath, errp);
     g_free(rpath);
     return r;
 }
@@ -1417,9 +1403,8 @@ void sf_snap_free_loaded(SfSnapNode *root)
     QLIST_FOREACH_SAFE(child, &root->children, sibling, tmp) {
         sf_snap_free_loaded(child);
     }
-    sf_node_seq_release(root);
     sf_ramstore_destroy(&root->ram);
-    g_free(root->prev);
+    g_free(root->bloom);
     g_free(root->dev.stream);    /* NULL for loaded trees (stream freed after parse) */
     if (root->dev.have) {
         sf_replay_tables_destroy(&root->dev.tables);

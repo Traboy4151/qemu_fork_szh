@@ -31,6 +31,7 @@
 #include "sf/snap/cold.h"         /* sf_cold_start: the `C` command */
 #include "sf/snap/node.h"         /* sf_snap_restore / sf_active / have_snapshot */
 #include "sf/snap/persist.h"      /* sf_snap_persist / sf_snap_promote */
+#include "sf/snap/backing.h"      /* sf_anchor_declare: the `A` command */
 #include "sf/control/channel.h"   /* sf_control_reply */
 #include "sf/control/config.h"    /* sf_config: default gate/timeout */
 #include "sf/control/gate.h"
@@ -539,6 +540,32 @@ static void sf_gate_do_delete(const SfCtlCmd *cmd)
     sf_control_reply(SF_ST_OK, 0);
 }
 
+/* `A`: anchor the active node. An explicit id must BE the active node — the
+ * verb is "remember where I am", and naming another node is a caller who thinks
+ * it is somewhere it is not, which is worth a loud 'e' rather than a silently
+ * relocated anchor. */
+static void sf_gate_do_anchor(const SfCtlCmd *cmd)
+{
+    Error *err = NULL;
+    int rc;
+
+    if (cmd->has_id && (!sf_active || cmd->id != sf_active->id)) {
+        fprintf(stderr, "sf-gate: anchor %u refused: active is %u\n", cmd->id,
+                sf_active ? sf_active->id : SF_CTL_NO_ID);
+        sf_control_reply(SF_ST_ERROR, SF_ERR_ANCHOR_REFUSED);
+        return;
+    }
+    rc = sf_anchor_declare(&err);
+    if (rc < 0) {
+        fprintf(stderr, "sf-gate: anchor failed: %s\n", error_get_pretty(err));
+        error_free(err);
+        sf_control_reply(SF_ST_ERROR, rc == -EPERM ? SF_ERR_ANCHOR_REFUSED
+                                                   : SF_ERR_NO_SNAPSHOT);
+        return;
+    }
+    sf_control_reply(SF_ST_OK, 0);
+}
+
 /* One command in the boundary loop (vcpu parked). Returns true if the guest
  * resumes (c/r/D), false to stay parked. */
 static bool sf_gate_boundary_cmd(const SfCtlCmd *cmd)
@@ -724,6 +751,10 @@ static bool sf_gate_boundary_cmd(const SfCtlCmd *cmd)
 
     case SF_CTL_DELETE:
         sf_gate_do_delete(cmd);
+        return false;
+
+    case SF_CTL_ANCHOR:
+        sf_gate_do_anchor(cmd);
         return false;
 
     case SF_CTL_TRIG_MASK:
@@ -1011,6 +1042,10 @@ void sf_gate_stopped_cmd(const SfCtlCmd *cmd)
 
     case SF_CTL_DELETE:
         sf_gate_do_delete(cmd);   /* tree-only op; valid at a timeout stop too */
+        break;
+
+    case SF_CTL_ANCHOR:
+        sf_gate_do_anchor(cmd);   /* tree-only op; valid at a timeout stop too */
         break;
 
     case SF_CTL_GATE_MASK:

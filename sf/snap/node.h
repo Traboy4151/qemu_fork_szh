@@ -34,24 +34,6 @@ typedef uint64_t SfPageKey;
 #define SF_KEY_PFN(k)     ((k) & 0xFFFFFFFFFFULL)
 
 /*
- * Page-copy reference = (node_seq << 32) | idx: WHICH snapshot copy of a page,
- * named indirectly. node_seq is the slot a node holds in the per-process seq
- * registry (sf_node_seq_register); idx is the position in that store index.
- * For the root, idx is unused and the page comes from the key
- * (sf_rootstore_page) — the root store is addressed by key, not by an index.
- *
- * A ref is deliberately NOT a raw page pointer: promote swaps a whole
- * SfRamStore for a file-backed one (sf/snap/persist.c), so ram.data moves while
- * the (node, idx) pair keeps naming the same page. seq counts from 1, so 0 =
- * "no ref".
- */
-typedef uint64_t SfPageRef;
-#define SF_REF(seq, idx)  (((uint64_t)(uint32_t)(seq) << 32) | (uint32_t)(idx))
-#define SF_REF_SEQ(r)     ((uint32_t)((r) >> 32))
-#define SF_REF_IDX(r)     ((uint32_t)(r))
-#define SF_REF_NONE       0ULL
-
-/*
  * Composite node id = (worker_id << SF_ID_LOCAL_BITS) | local_id. The on-disk
  * id stored in nodes.log is this full uint32; the per-worker local_id is the
  * process-monotonic counter. root is the shared main-tree node and takes the
@@ -113,8 +95,8 @@ typedef struct SfBlockDesc {
     uint64_t root_off;    /* offset in root.ram/root backing (block-order) */
 } SfBlockDesc;
 
-/* On-disk-ish header of a non-root SfRamStore (memory layout == file layout,
- * design §3/§5). root has no header (index=NULL, data via SfBlockDesc shadows). */
+/* On-disk header of a non-root SfRamStore (memory layout == file layout,
+ * design §3/§5). root has no header — its data is the block-order shadow. */
 typedef struct SfStoreHdr {
     uint32_t magic;
     uint32_t version;
@@ -124,23 +106,28 @@ typedef struct SfStoreHdr {
 } SfStoreHdr;
 
 /*
- * RAM store (design §3 layout): a single contiguous allocation/mapping
- *   [hdr][index: n_pages × SfPageKey, ascending][data: n_pages × PAGE]
- * root特例: hdr=NULL, index=NULL, data=NULL — the root shadow lives in the
- * dirty engine's per-block shadows; sf_resolve falls through to it.
+ * RAM store (design §3 layout): the file layout is
+ *   [hdr][page_of: n_pages × u32, ascending][pad -> page][data: n_pages × PAGE]
+ * In memory the two halves live apart: the page numbers land in the global
+ * page_of array (sf/snap/backing.h) at this store's slot range, and the payload
+ * is mapped INTO that range, so data == sf_slot_page(s0) and a page copy is
+ * addressed by its slot number alone.
+ * root特例: hdr=NULL, s0=0 (it owns slots [0,N) by identity), data = the
+ * block-order shadow the dirty engine borrows.
  */
 #define SF_STORE_MAGIC   0x53465254u   /* "SFRT" */
-#define SF_STORE_VERSION 1u
+#define SF_STORE_VERSION 2u            /* v2: u32 page_of index (was u64 keys) */
 
 typedef struct SfRamStore {
     SfStoreHdr *hdr;
-    SfPageKey  *index;     /* ascending; NULL for root */
-    uint8_t    *data;      /* n_pages × page; NULL for root */
+    uint32_t   *page_of;   /* creator staging only (written into the file); else NULL */
+    uint8_t    *data;      /* n_pages × page; NULL for an empty store */
+    uint32_t    s0;        /* first slot of this store's range; SF_SLOT_NONE if none */
     SfBacking   backing;
     uint32_t    n_pages;
     int         fd;        /* FILE backing fd; -1 for ANON */
-    void       *map_base;  /* FILE/root contiguous mmap base */
-    size_t      map_len;   /* FILE: contiguous mmap length; 0 for ANON */
+    void       *map_base;  /* root: contiguous mmap base */
+    size_t      map_len;   /* root: contiguous mmap length; 0 otherwise */
     char       *path;      /* FILE backing path, for root.ram persist fast path */
     void       *stage;     /* FILE creator only (方案Y, plan 2026-07-17-03): anon
                             * hdr+index staging block, pwritten to the file at
@@ -181,19 +168,18 @@ typedef struct SfKvmCapture {
 
 typedef struct SfSnapNode {
     uint32_t              id;       /* process-monotonic; root = 0 */
-    uint32_t              seq;      /* seq-registry slot = the SfPageRef node name */
     uint32_t              depth;    /* for LCA two-pointer walk */
     struct SfSnapNode    *parent;   /* root's parent = NULL */
     QLIST_HEAD(, SfSnapNode) children;
     QLIST_ENTRY(SfSnapNode) sibling;
     SfSnapState           state;
     SfRamStore            ram;
-    /* Version chain (plan 2026-08-29-03 §2): prev[i] = the ref that owned
-     * ram.index[i] before this node claimed it, i.e. the next-older copy of that
-     * page. ram.n_pages entries, parallel to ram.index; NULL when n_pages == 0.
-     * Filled at save (sf_backing_note_diff) or, for a tree loaded cold, by the
-     * arm-time derivation walk (sf/snap/backing.c). */
-    SfPageRef            *prev;
+    /* Blocked Bloom over this node's own pages (sf/snap/backing.h): one cache
+     * line answers "did you store p?", which is what makes walking up the chain
+     * cheap enough to be the general locate path. Built from the page_of range,
+     * never persisted. */
+    uint64_t             *bloom;
+    uint32_t              bloom_blocks;
     SfDevCapture          dev;
     SfKvmCapture          kvm;
 } SfSnapNode;
@@ -215,7 +201,6 @@ int        sf_blocks_enumerate(Error **errp);    /* RAMBLOCK_FOREACH → sf_bloc
 void       sf_blocks_destroy(void);
 bool       sf_host_to_key_safe(void *host_page, SfPageKey *out);  /* false if unknown */
 uint8_t   *sf_key_to_host(SfPageKey key);        /* key → live host page base; NULL if bad */
-int        sf_key_cmp(const void *a, const void *b);  /* qsort/bsearch SfPageKey order */
 
 /* Host address backing guest-physical @gpa (RAM only); NULL if not RAM. The
  * result is the same host pointer save/restore walks, so it feeds
@@ -223,9 +208,8 @@ int        sf_key_cmp(const void *a, const void *b);  /* qsort/bsearch SfPageKey
 void      *sf_gpa_to_host(hwaddr gpa);
 
 /* ---- Ramstore ---- */
-int   sf_ramstore_create_anon(SfRamStore *s, uint32_t n_pages);
+int   sf_ramstore_create_anon(SfRamStore *s, SfSnapNode *owner, uint32_t n_pages);
 void  sf_ramstore_destroy(SfRamStore *s);
-int   sf_ramstore_lookup(const SfRamStore *s, SfPageKey key);  /* bsearch; -1 if absent */
 
 /* FILE backing (T6 persistence, plan 07 §2). Layout == on-disk == in-mmap:
  *   [hdr][index n_pages×key][pad→page][data n_pages×page]  (data page-aligned).
@@ -245,10 +229,15 @@ int   sf_ramstore_pwrite_contig(SfRamStore *s, uint32_t i0, const uint8_t *buf,
                                 uint32_t cnt, Error **errp);
 int   sf_rootstore_pwrite(SfRamStore *s, uint64_t off, const void *buf,
                           uint64_t len, Error **errp);
-int   sf_ramstore_create_file(SfRamStore *s, uint32_t n_pages, const char *path,
-                              Error **errp);
+int   sf_ramstore_create_file(SfRamStore *s, SfSnapNode *owner, uint32_t n_pages,
+                              const char *path, Error **errp);
 int   sf_ramstore_seal(SfRamStore *s, Error **errp);
-int   sf_ramstore_open_file(SfRamStore *s, const char *path, Error **errp);
+/* promote: write this store into @path and remap it there, keeping its slot
+ * range (slot numbers are what versions/anchor_prev name). Sealing in place
+ * when the store already IS that file. */
+int   sf_ramstore_to_file(SfRamStore *s, const char *path, Error **errp);
+int   sf_ramstore_open_file(SfRamStore *s, SfSnapNode *owner, const char *path,
+                            Error **errp);
 
 /* Root backing: raw block-order contiguous bytes (no SfStoreHdr/index). This is
  * root.ram's in-memory form. create_* copies no RAM; caller fills data using
@@ -271,20 +260,11 @@ uint32_t sf_node_worker_id(void);
 /* Id the next non-root sf_node_new will assign (peek, no advance). */
 uint32_t sf_node_peek_next_id(void);
 
-/* Owner resolution (design §3): ≤dst 的最近 owner 的 data page; root 兜底.
- * The generic walk — O(chain depth). A restore to the ACTIVE node reads the
- * resident backing table instead (sf/snap/backing.h). */
+/* Owner resolution (design §3): the copy of @key that @dst sees; root 兜底.
+ * The generic walk — one Bloom test per level. A restore to the ACTIVE node
+ * reads versions[] instead (sf/snap/backing.h). */
 uint8_t *sf_resolve(SfSnapNode *dst, SfPageKey key);
 
-/* ---- Page refs: node seq registry + deref ---- */
-/* A node takes a seq slot the moment it exists — sf_node_new for a freshly built
- * node, sf_load_node_rec for one read back from a manifest — and releases it on
- * destroy. Slots are recycled: a live ref only ever names an ancestor of the
- * node (or of the active chain) that holds it, and ancestors outlive it. */
-void        sf_node_seq_register(SfSnapNode *n);
-void        sf_node_seq_release(SfSnapNode *n);
-SfSnapNode *sf_ref_node(SfPageRef r);            /* NULL if the slot is empty */
-uint8_t    *sf_ref_page(SfPageRef r, SfPageKey key);
 /* The verdict of sf_resolve_inject_skip_node for one node, so every resolver
  * (generic walk, alternating walk, cross-restore legs) honours the same
  * injection instead of quietly repairing the tooth. */
@@ -339,6 +319,9 @@ SfSnapNode *sf_snap_build_diff(SfSnapNode *parent, bool activate,
                                /* collect ∪ HOT → non-root diff node (RAM only);
                                 * activate=re-baseline tracker to the new node */
 int   sf_snap_delta_restore(uint32_t dst_id, Error **errp);  /* RAM delta-restore (no device/clock) */
+/* Read-out: pages the last cross restore took off an anchor's divergence set
+ * (0 = it enumerated the LCA legs). Tells R3 from R4. */
+size_t sf_restore_last_anchor_pages(void);
 
 /* ---- selftest fault injection (test-only; production never calls these) ----
  * Each forces the RAM diff/delta machinery down a wrong path so a correctness

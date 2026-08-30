@@ -47,6 +47,15 @@ typedef enum {
      * (plan 2026-08-29-03 T4). Touches no vCPU state, so legal parked or stopped;
      * reply o / e. */
     SF_CTL_DELETE   = 'd',
+    /* Declare the ACTIVE node an anchor (arg = its id, or SF_CTL_NO_ID for
+     * "whatever is active"): "we will come back here, keep it cheap". The engine
+     * then tracks the pages written since, so a later `r` back to it copies just
+     * those instead of enumerating the chain (plan 2026-08-29-03 §7). Only the
+     * active node can be anchored — an anchor's divergence set is built by the
+     * writes that come after it, and there are none to reconstruct for a node
+     * the guest already left. Touches no vCPU state, so legal parked or stopped;
+     * reply o / e. */
+    SF_CTL_ANCHOR   = 'A',
     /* Dump detour (sf/dump.h): drive the framework's get-one-thing-from-the-guest
      * round trip from THIS parked snapshot node. Only valid at SF_CS_PARKED_SNAPSHOT
      * — that state is what "the guest is stopped at a node we can restore it back to"
@@ -134,6 +143,8 @@ typedef enum {
     SF_ERR_TRIG_TOO_MANY,
     /* `d` named root, the active node or one of its ancestors. */
     SF_ERR_DELETE_REFUSED,
+    /* `A` named something other than the active node (or named the root). */
+    SF_ERR_ANCHOR_REFUSED,
 } SfCtlErr;
 
 /* Look for the control chardev (id "sfctl") and attach handlers. Called once at

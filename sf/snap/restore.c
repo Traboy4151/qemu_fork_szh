@@ -316,6 +316,7 @@ static unsigned long  *g_cross_seen;
 static void sf_snap_set_active_node(SfSnapNode *node)
 {
     sf_active = node;
+    sf_backing_set_active(node);   /* versions[] is baselined to the active node */
     if (sf_track_active()) {
         sf_track_set_active(node);
     }
@@ -331,10 +332,11 @@ static uint8_t *sf_snap_resolve_cb(void *target, void *host, void *user)
     if (!sf_host_to_key_safe(host, &key)) {
         return NULL;
     }
-    /* The resident table IS owner_active, so the hot case — every in-place
+    /* versions[] IS the active baseline, so the hot case — every in-place
      * restore, and the plan of every cross restore, both resolved to the active
-     * node — is one array read. Any other target still walks the tree, which
-     * keeps sf_resolve general (sf_root_selfcheck leans on it). */
+     * node — is one array read (plus, once per page per session, the walk that
+     * fills it). Any other target walks the tree, which keeps sf_resolve
+     * general (sf_root_selfcheck leans on it). */
     if ((SfSnapNode *)target == sf_active && sf_backing_armed()) {
         return sf_backing_page(key);
     }
@@ -519,6 +521,14 @@ SfSnapNode *sf_snap_ram_root(const char *root_dir, Error **errp)
     return node;
 }
 
+/* Ascending dense page index, for the diff's own page_of segment. */
+static int sf_pidx_cmp(const void *a, const void *b)
+{
+    uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+
+    return (x > y) - (x < y);
+}
+
 /*
  * RAM-only non-root diff: the dirtied set since the parent (the tracker's
  * persistent plan) becomes this node's diff. Copy the live pages into a fresh
@@ -543,7 +553,7 @@ SfSnapNode *sf_snap_build_diff(SfSnapNode *parent, bool activate,
     bool timing = timing_out != NULL;
     SfSnapNode *node;
     const SfRestorePlan *plan;
-    SfPageKey *keys;
+    uint32_t *pidx;      /* this node's pages, dense index, ascending */
     size_t nk = 0;
     /* Buckets: plan | memcmp | save | rebase (diff_stat is outside all four). */
     uint64_t t_plan0 = 0, t_plan1 = 0, t_mc0 = 0, t_mc1 = 0;
@@ -588,7 +598,7 @@ SfSnapNode *sf_snap_build_diff(SfSnapNode *parent, bool activate,
     /* memcmp = key select (drop write-same) + qsort. The plan is already deduped
      * (membership bitmap), so a plain sort suffices — no uniq pass. */
     if (timing) { t_mc0 = sf_now_ns(); }
-    keys = g_new(SfPageKey, plan->n ? plan->n : 1);
+    pidx = g_new(uint32_t, plan->n ? plan->n : 1);
     for (size_t i = 0; i < plan->n; i++) {
         SfPageKey k;
         void *host = plan->pages[i].dst;
@@ -607,11 +617,15 @@ SfSnapNode *sf_snap_build_diff(SfSnapNode *parent, bool activate,
             memcmp(host, src, psize) == 0) {
             continue;
         }
-        if (sf_host_to_key_safe(host, &k)) {
-            keys[nk++] = k;
+        size_t p;
+        if (sf_host_to_key_safe(host, &k) && sf_key_to_pidx(k, &p)) {
+            pidx[nk++] = (uint32_t)p;
         }
     }
-    qsort(keys, nk, sizeof(SfPageKey), sf_key_cmp);
+    /* Ascending dense index == ascending page key (the dense space is the block
+     * registry in order), so this is the same ordering the old key index had —
+     * which is what lets a lookup bsearch the page_of range. */
+    qsort(pidx, nk, sizeof(uint32_t), sf_pidx_cmp);
     if (timing) { t_mc1 = sf_now_ns(); }
 
     /* save = ramstore create + page copies. When @persist_dir is set (op `S`) the
@@ -625,18 +639,23 @@ SfSnapNode *sf_snap_build_diff(SfSnapNode *parent, bool activate,
         char *path;
         snprintf(name, sizeof(name), "nodes/%u.ram", node->id);
         path = g_build_filename(persist_dir, name, NULL);
-        rc = sf_ramstore_create_file(&node->ram, (uint32_t)nk, path, errp);
+        rc = sf_ramstore_create_file(&node->ram, node, (uint32_t)nk, path, errp);
         g_free(path);
     } else {
-        rc = sf_ramstore_create_anon(&node->ram, (uint32_t)nk);
+        rc = sf_ramstore_create_anon(&node->ram, node, (uint32_t)nk);
         if (rc < 0) {
             error_setg(errp, "sf_snap_build_diff: ramstore oom");
         }
     }
     if (rc < 0) {
         sf_node_destroy(node);
-        g_free(keys);
+        g_free(pidx);
         return NULL;
+    }
+    /* page_of first: it is how every later reader (this function included)
+     * turns one of this node's slots back into a page number. */
+    for (size_t i = 0; i < nk; i++) {
+        sf_slot_set_page_of(node->ram.s0 + (uint32_t)i, pidx[i]);
     }
     if (node->ram.backing == SF_BACKING_FILE) {
         /* 方案Y: index into the staging block; page payloads pwritev'd in
@@ -649,31 +668,32 @@ SfSnapNode *sf_snap_build_diff(SfSnapNode *parent, bool activate,
             size_t nb = MIN(nk - i, ARRAY_SIZE(srcs));
 
             for (size_t j = 0; j < nb; j++) {
-                node->ram.index[i + j] = keys[i + j];
-                srcs[j] = sf_key_to_host(keys[i + j]);
+                node->ram.page_of[i + j] = pidx[i + j];   /* staging → file */
+                srcs[j] = sf_pidx_to_host(pidx[i + j]);
             }
             if (sf_ramstore_pwrite_pages(&node->ram, (uint32_t)i, srcs,
                                          (uint32_t)nb, errp) < 0) {
                 sf_node_destroy(node);
-                g_free(keys);
+                g_free(pidx);
                 return NULL;
             }
             i += nb;
         }
     } else {
         for (size_t i = 0; i < nk; i++) {
-            uint8_t *host = sf_key_to_host(keys[i]);
-            node->ram.index[i] = keys[i];
+            uint8_t *host = sf_pidx_to_host(pidx[i]);
+
             if (host) {
                 memcpy(node->ram.data + i * psize, host, psize);
             }
         }
     }
-    g_free(keys);
-    /* Version chain + table patch (plan 2026-08-29-03 §2): each saved page
-     * displaces whatever owned it, and the displaced ref is the next-older
-     * version of that page. Pages the memcmp above dropped are absent from the
-     * diff, and the table rightly does not move for them. */
+    g_free(pidx);
+    sf_bloom_build(node);
+    /* R1 (plan 2026-08-29-03 §7): record each copy's anchor_prev, grow every
+     * anchor's divergence set, and — when this node becomes the baseline — make
+     * its copies the versions. Pages the memcmp above dropped are absent from
+     * the diff, and their versions rightly do not move. */
     sf_backing_note_diff(node, activate);
     if (timing) { t_save1 = sf_now_ns(); }
 
@@ -757,40 +777,57 @@ static void sf_src_stat_pages(SfSnapNode *dst, const SfPlanPage *pages, size_t n
 }
 
 /* ---- restore apply (RAM) -------------------------------------------------- *
- * In-place (src == dst): the tracker plan is already resolved through the
- * backing table, so it is a straight memcpy.
+ * In-place (src == dst) — R2: the tracker plan is already resolved through
+ * versions[], so it is a straight memcpy of this round's dirty set.
  *
- * Cross-node (src != dst), plan 2026-08-29-03 T3. Let L = LCA(src, dst). Live
- * RAM currently holds owner_src(p) for every page except the live-dirty ones,
- * and the table holds owner_src. A page needs a copy exactly when its dst
- * content differs from what RAM holds, i.e. when it is live-dirty or when
- * owner_src(p) != owner_dst(p). The owners differ only for pages some node
- * strictly below L owns, so the candidate set is precisely
- *   T leg   dst -> L (L exclusive): the first node from dst upward that owns p
- *           IS owner_dst(p). None of those nodes sits on the root->src chain, so
- *           owner_src(p) != owner_dst(p) for every page the leg enumerates.
- *   A leg   src -> L (L exclusive): owner_dst(p) sits at or above L; the
- *           alternating walk finds it. The LOWEST owner from src reaches each
- *           page first and its table entry is below L, so again always different.
- *   dirty   whatever live-dirty pages neither leg covered: both sides agree on
- *           the owner, so the source is table[p] and the table does not move.
- * Both legs therefore copy every page they claim — no table[p] != want test is
- * needed, the proof above says it can never be equal — and a `seen` bitmap makes
- * it ONE copy per distinct page. That is the point of the rewrite: work is
- * proportional to the divergent pages, not to sum(index) x chain depth, and the
- * old sf_push_path_pages KNOWN COST (roadmap I.4) is gone with it.
+ * Cross-node (src != dst), plan 2026-08-29-03 §7. Let L = LCA(src, dst). Live
+ * RAM holds what src sees for every page except the live-dirty ones, and
+ * versions[] says the same. A page needs a copy exactly when what dst sees
+ * differs, i.e. when it is live-dirty or when some node strictly below L owns
+ * it. Two shapes:
  *
- * Afterwards live RAM == dst and the table == owner_dst.
+ *   R3 回锚 — dst has an anchor at or above it. Its divergence set already
+ *     names every page written since, so the whole src side costs |diverged|
+ *     copies with no enumeration of the chain: for each page, the version the
+ *     anchor sees is one anchor_prev hop away (one more per anchor level in
+ *     between). The dst side is the leg dst -> anchor, empty in the common case
+ *     where dst IS the anchor.
+ *   R4 回任意节点 — no anchor covers dst, so both legs are enumerated:
+ *     T leg  dst -> L: the first node from dst upward that owns p is what dst
+ *            sees. None of them is on the root->src chain, so every page it
+ *            enumerates really does differ.
+ *     A leg  src -> L: what dst sees sits at or above L, found by walking up
+ *            from L — one Bloom test per level, a bsearch only where the filter
+ *            says maybe.
+ *   dirty  live-dirty pages neither side covered: both sides agree on the
+ *          version, only RAM is wrong.
+ *
+ * A `seen` bitmap makes it ONE copy per distinct page, and whoever claims a
+ * page first is right: the dst side before the anchor rollback, the lower node
+ * before the higher one.
+ *
+ * Afterwards live RAM == dst and versions[] is dst's baseline.
  */
 typedef struct {
     size_t t_pages;       /* pages the dst-side leg claimed */
-    size_t a_pages;       /* pages the src-side leg claimed */
-    size_t dirty_pages;   /* live-dirty pages neither leg had already claimed */
-    size_t up_steps;      /* alternating walk: upward-from-L steps */
-    size_t chain_steps;   /* alternating walk: version-chain hops */
+    size_t a_pages;       /* pages the src-side leg claimed (R4) */
+    size_t anchor_pages;  /* pages the anchor's divergence set claimed (R3) */
+    size_t dirty_pages;   /* live-dirty pages nothing else had already claimed */
+    size_t up_steps;      /* R4: nodes the up-from-L walk tested */
+    size_t ap_steps;      /* R3: anchor_prev hops */
     SfPlanPage *scratch;  /* the applied page set, kept for the A2 source split */
     size_t n;
 } SfCrossStat;
+
+/* How many pages the last cross restore took off an anchor's divergence set
+ * (0 = it enumerated the legs instead). Always kept, not just under timing: it
+ * is how the selftest tells R3 from R4, and it costs one store per restore. */
+static size_t g_last_anchor_pages;
+
+size_t sf_restore_last_anchor_pages(void)
+{
+    return g_last_anchor_pages;
+}
 
 /* Claim @p for this cross restore; false = some earlier leg already had it. */
 static bool sf_cross_claim(size_t p)
@@ -802,43 +839,54 @@ static bool sf_cross_claim(size_t p)
     return true;
 }
 
-/* host + dense index of a page worth restoring; false = shm / not guest RAM. */
-static bool sf_cross_page(SfPageKey key, uint8_t **host_out, size_t *p_out)
+/* Live host page for a dense index worth restoring; false = shm / not RAM. */
+static bool sf_cross_page(uint32_t p, uint8_t **host_out)
 {
-    uint8_t *host = sf_key_to_host(key);
+    uint8_t *host = sf_pidx_to_host(p);
 
     if (!host || sf_shm_contains(host)) {
-        return false;
-    }
-    if (!sf_key_to_pidx(key, p_out)) {
         return false;
     }
     *host_out = host;
     return true;
 }
 
-/* Apply the plan (cross-node: plus the two LCA legs) rolling live RAM back to
- * dst; returns the number of pages applied. @st (optional, timing only) collects
- * the cross read-out AND hands the caller the scratch page set so the A2 source
- * split does not enumerate the same thing a second time — the caller frees
- * st->scratch. */
+/* Apply the plan (cross-node: plus the divergence set / the two LCA legs)
+ * rolling live RAM back to dst; returns the number of pages applied. @st
+ * (optional, timing only) collects the cross read-out AND hands the caller the
+ * scratch page set so the A2 source split does not enumerate the same thing a
+ * second time — the caller frees st->scratch. */
 static size_t sf_restore_apply_ram(SfSnapNode *dst, SfSnapNode *src,
                                    const SfRestorePlan *plan, SfCrossStat *st)
 {
-    SfSnapNode *L;
+    SfSnapNode *L, *anchor, *stop;
+    const uint32_t *diverged = NULL;
+    size_t n_diverged = 0;
     SfPlanPage *scratch;
     size_t cap, ns = 0, nbits;
-    size_t t_pages = 0, a_pages = 0, dirty_pages = 0, up = 0, chain = 0;
+    SfCrossStat acc = {0};
 
     if (src == dst) {
         sf_track_apply(plan->pages, plan->n);   /* in-place fast path */
+        g_last_anchor_pages = 0;
         return plan->n;
     }
 
     L = sf_node_lca(src, dst);
+    /* The anchor a restore to dst can start from. sf_anchor_check_target has
+     * already refused the shapes where using one would strand it, so an anchor
+     * here is always at or above dst, i.e. the dst side is the leg dst->anchor. */
+    anchor = sf_anchor_for(dst);
+    stop = anchor ? anchor : L;
+
     cap = plan->n;
-    for (SfSnapNode *n = src; n != L; n = n->parent) { cap += n->ram.n_pages; }
-    for (SfSnapNode *n = dst; n != L; n = n->parent) { cap += n->ram.n_pages; }
+    for (SfSnapNode *n = dst; n != stop; n = n->parent) { cap += n->ram.n_pages; }
+    if (anchor) {
+        diverged = sf_anchor_diverged(anchor, &n_diverged);
+        cap += n_diverged;
+    } else {
+        for (SfSnapNode *n = src; n != L; n = n->parent) { cap += n->ram.n_pages; }
+    }
     scratch = g_new(SfPlanPage, cap ? cap : 1);
 
     /* ponytail: one bitmap_zero of the whole page space per cross restore
@@ -851,52 +899,66 @@ static size_t sf_restore_apply_ram(SfSnapNode *dst, SfSnapNode *src,
     }
     bitmap_zero(g_cross_seen, nbits);
 
-    /* T leg: dst -> L. First owner from dst upward IS owner_dst. */
-    for (SfSnapNode *n = dst; n != L; n = n->parent) {
+    /* dst side: dst -> stop. First owner from dst upward IS what dst sees. */
+    for (SfSnapNode *n = dst; n != stop; n = n->parent) {
         if (sf_node_inject_skipped(n)) {
             continue;   /* injection: this layer owns nothing, so it claims nothing */
         }
         for (uint32_t i = 0; i < n->ram.n_pages; i++) {
-            SfPageKey key = n->ram.index[i];
-            SfPageRef want;
+            uint32_t slot = n->ram.s0 + i;
+            uint32_t p = sf_slot_page_of(slot);
             uint8_t *host;
-            size_t p;
 
-            if (!sf_cross_page(key, &host, &p) || !sf_cross_claim(p)) {
+            if (!sf_cross_page(p, &host) || !sf_cross_claim(p)) {
                 continue;
             }
-            want = SF_REF(n->seq, i);
             scratch[ns].dst = host;
-            scratch[ns].src = sf_ref_page(want, key);
+            scratch[ns].src = sf_slot_page(slot);
             ns++;
-            t_pages++;
-            sf_backing_set(p, want);
+            acc.t_pages++;
+            sf_version_set(p, slot);
         }
     }
 
-    /* A leg: src -> L. owner_dst is at or above L — alternating walk finds it. */
-    for (SfSnapNode *n = src; n != L; n = n->parent) {
-        for (uint32_t i = 0; i < n->ram.n_pages; i++) {
-            SfPageKey key = n->ram.index[i];
-            SfPageRef want;
+    if (anchor) {
+        /* R3: the divergence set is exactly the pages written since the anchor. */
+        for (size_t i = 0; i < n_diverged; i++) {
+            uint32_t p = diverged[i];
             uint8_t *host;
-            size_t p;
+            SfVersion v;
 
-            if (!sf_cross_page(key, &host, &p) || !sf_cross_claim(p)) {
+            if (!sf_cross_page(p, &host) || !sf_cross_claim(p)) {
                 continue;
             }
-            want = sf_backing_resolve_at_or_above(L, key, sf_backing_get(p),
-                                                  &up, &chain);
+            v = sf_version_at_or_above(p, anchor->depth, &acc.ap_steps);
             scratch[ns].dst = host;
-            scratch[ns].src = sf_ref_page(want, key);
+            scratch[ns].src = sf_slot_page(v.slot);
             ns++;
-            a_pages++;
-            sf_backing_set(p, want);
+            acc.anchor_pages++;
+        }
+    } else {
+        /* R4 A leg: src -> L. What dst sees is at or above L; walk up from L. */
+        for (SfSnapNode *n = src; n != L; n = n->parent) {
+            for (uint32_t i = 0; i < n->ram.n_pages; i++) {
+                uint32_t p = sf_slot_page_of(n->ram.s0 + i);
+                uint8_t *host;
+                SfVersion v;
+
+                if (!sf_cross_page(p, &host) || !sf_cross_claim(p)) {
+                    continue;
+                }
+                v = sf_version_walk(L, p, &acc.up_steps);
+                sf_version_set(p, v.slot);
+                scratch[ns].dst = host;
+                scratch[ns].src = sf_slot_page(v.slot);
+                ns++;
+                acc.a_pages++;
+            }
         }
     }
 
-    /* Live-dirty pages neither leg covered: the owner is the same on both sides,
-     * only the RAM is wrong. */
+    /* Live-dirty pages nothing above covered: the version is the same on both
+     * sides, only the RAM is wrong. */
     for (size_t i = 0; i < plan->n; i++) {
         void *host = plan->pages[i].dst;
         SfPageKey key;
@@ -908,20 +970,20 @@ static size_t sf_restore_apply_ram(SfSnapNode *dst, SfSnapNode *src,
             continue;
         }
         scratch[ns].dst = host;
-        scratch[ns].src = sf_ref_page(sf_backing_get(p), key);
+        scratch[ns].src = sf_slot_page(sf_version_of((uint32_t)p).slot);
         ns++;
-        dirty_pages++;
+        acc.dirty_pages++;
     }
 
     sf_track_apply(scratch, ns);
+    g_last_anchor_pages = acc.anchor_pages;
+    /* Anchors below dst (or off its path) are gone; the deepest surviving one
+     * keeps only the pages still diverged from it. */
+    sf_anchor_after_restore(dst);
     if (st) {
-        st->t_pages = t_pages;
-        st->a_pages = a_pages;
-        st->dirty_pages = dirty_pages;
-        st->up_steps = up;
-        st->chain_steps = chain;
-        st->scratch = scratch;
-        st->n = ns;
+        acc.scratch = scratch;
+        acc.n = ns;
+        *st = acc;
     } else {
         g_free(scratch);
     }
@@ -964,6 +1026,9 @@ int sf_snap_delta_restore(uint32_t dst_id, Error **errp)
     if (!dst) {
         error_setg(errp, "sf_snap_delta_restore: node id %u not found", dst_id);
         return -ENOENT;
+    }
+    if (sf_anchor_check_target(dst, errp) < 0) {
+        return -EPERM;
     }
 
     sf_track_drain();
@@ -1385,18 +1450,21 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
                 hw_guest.aperf, hw_guest.mperf,
                 hw_rst.dram_fill, hw_rst.l3_fill, hw_rst.ccx_fill);
         if (src != dst) {
-            /* Cross-node accounting (plan 2026-08-29-03 T5). Its own line so the
-             * restore line above keeps the field set the read-out scripts parse.
-             * t/a = the two LCA legs, dirty_only = live-dirty pages neither leg
-             * had, copied = after dedup, up/chain = the alternating walk steps
-             * that found the owner at or above the LCA. */
+            /* Cross-node accounting (plan 2026-08-29-03 §7). Its own line so
+             * the restore line above keeps the field set the read-out scripts
+             * parse. t/a = the two LCA legs (R4), anchor_pages = the divergence
+             * set (R3), dirty_only = live-dirty pages nothing else had, copied
+             * = after dedup, up_steps = nodes the up-from-L walk tested,
+             * ap_steps = anchor_prev hops. anchor = the node R3 started from
+             * (-1 = none, i.e. this was R4). */
             fprintf(stderr,
-                    "sf-time: cross dst=%u src=%u lca_depth=%u "
-                    "t_pages=%zu a_pages=%zu live_dirty=%zu dirty_only=%zu "
-                    "copied=%zu up_steps=%zu chain_steps=%zu\n",
+                    "sf-time: cross dst=%u src=%u lca_depth=%u anchor=%d "
+                    "t_pages=%zu a_pages=%zu anchor_pages=%zu live_dirty=%zu "
+                    "dirty_only=%zu copied=%zu up_steps=%zu ap_steps=%zu\n",
                     dst->id, src->id, sf_node_lca(src, dst)->depth,
-                    cross.t_pages, cross.a_pages, plan->n, cross.dirty_pages,
-                    cross.n, cross.up_steps, cross.chain_steps);
+                    sf_anchor_for(dst) ? (int)sf_anchor_for(dst)->id : -1,
+                    cross.t_pages, cross.a_pages, cross.anchor_pages, plan->n,
+                    cross.dirty_pages, cross.n, cross.up_steps, cross.ap_steps);
         }
         if (sf_config()->mmu_stats) {   /* hugepage vs 4K diagnostic */
             sf_kvm_vm_pagestats_dump(src == dst ? "inplace" : "cross");
@@ -1458,6 +1526,9 @@ int sf_snap_restore(uint32_t dst_id, const SfReplayDebug *debug, Error **errp)
     if (!dst) {
         error_setg(errp, "sf_snap_restore: node id %u not found", dst_id);
         return -ENOENT;
+    }
+    if (sf_anchor_check_target(dst, errp) < 0) {
+        return -EPERM;
     }
 
     sf_snap_restore_core(dst, (SfReplayDebug *)debug);

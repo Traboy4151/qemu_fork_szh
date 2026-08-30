@@ -1,24 +1,31 @@
 /*
- * sf/snap/backing — the resident backing table (plan 2026-08-29-03 T1/T3).
+ * sf/snap/backing — global slot space, per-page versions, anchors
+ * (plan 2026-08-29-03 §7). Design: tools/sf/doc/design/snapshot-tree.md.
  *
- * table[p] = owner_active(p): the SfPageRef naming the golden copy of dense
- * page p under the CURRENT sf_active baseline. It is never "unknown" — arm fills
- * every entry with the root — so a restore to the active node resolves a page in
- * one array read instead of a bsearch per chain level.
+ * A **slot** is one page copy. Slots are global and named by a u32; every
+ * reference in the snapshot tree is a slot number, so nothing has to be
+ * rewritten when a store moves (promote swaps a node's whole store for a
+ * file-backed one) or when a node is squashed away.
  *
- * The dense page-index space is the block registry laid end to end (prefix sum
- * over sf_blocks + pfn), i.e. structurally the same numbering flat_store uses.
+ *   data[s]         the 4 KB copy. Slots [0,N) are the root's full-RAM shadow
+ *                   (slot s IS dense page s); the rest live in one PROT_NONE VA
+ *                   reservation that each node's store maps its own range into.
+ *   page_of[s]      which dense page this copy is of. On disk with the node.
+ *   anchor_prev[s]  the copy of the same page that was current when this one was
+ *                   made, skipped forward past everything the deepest anchor of
+ *                   the moment cannot see. Derived, never on disk.
  *
- * Who moves it:
- *   arm      sf_backing_build — fill with root, derive every prev[] by one DFS,
- *            then replay the root->active chain so the table is owner_active.
- *   save     sf_backing_note_diff — record prev[] and, when the new node becomes
- *            active, claim its pages.
- *   restore  the cross-node path in sf/snap/restore.c writes back the owner it
- *            resolved for each page it moved.
- * Nothing else needs to: node deletion cannot touch it, because the table only
- * ever names the root or an ancestor of the active node, and sf_snap_delete
- * refuses exactly those.
+ * A **version** of page p is one such copy; versions[p] is the one the ACTIVE
+ * baseline sees, i.e. what a restore to active copies from. It is a lazily
+ * filled cache: SF_SLOT_NONE means "not asked yet", and the first ask walks up
+ * from active (one blocked-Bloom test per node, then a bsearch in the node that
+ * says maybe) and writes the answer back.
+ *
+ * An **anchor** is an ancestor of active declared (control channel `A`) as "we
+ * will want to come back here fast". The live anchors form a stack along the
+ * active root-path. Each carries its **divergence set**: the pages first written
+ * since it became an anchor. Coming back to it copies exactly those pages plus
+ * this round's dirty set — no enumeration of the chain in between.
  *
  * Include qemu/osdep.h and sf/snap/node.h before this header.
  */
@@ -27,50 +34,103 @@
 
 #include "sf/snap/node.h"
 
-/* Lifecycle — driven by sf_snap_tracker_arm / _disarm. */
-void   sf_backing_build(SfSnapNode *active);
-void   sf_backing_free(void);
-bool   sf_backing_armed(void);
-size_t sf_backing_n_pages(void);     /* dense page-index space size; 0 if unarmed */
+#define SF_SLOT_NONE 0xFFFFFFFFu
 
-/* key -> dense page index. false = key outside the block registry. */
-bool sf_key_to_pidx(SfPageKey key, size_t *out);
+/* versions[p]. 16 B: R1 needs slot+depth+anchor_prev off ONE cache line, and a
+ * 16 B record never straddles two. */
+typedef struct SfVersion {
+    uint32_t slot;
+    uint32_t anchor_prev;
+    uint32_t depth;
+    uint32_t pad;
+} SfVersion;
 
-/* Table access. @p must come from sf_key_to_pidx. */
-SfPageRef sf_backing_get(size_t p);
-void      sf_backing_set(size_t p, SfPageRef r);
-/* owner_active page for @key, or NULL when unarmed / key unknown / no backing. */
+/* ---- slot space: lives with the block registry, i.e. with the tree ---- */
+void   sf_slots_init(void);      /* sf_blocks_enumerate */
+void   sf_slots_destroy(void);   /* sf_blocks_destroy (tree already torn down) */
+size_t sf_backing_n_pages(void); /* N: dense page count = number of root slots */
+
+/* Dense page index <-> the rest of the world. The dense space is the block
+ * registry laid end to end (prefix sum over sf_blocks, each block rounded up to
+ * a page), so it is the same numbering root.ram is written in. */
+bool     sf_key_to_pidx(SfPageKey key, size_t *out);   /* false = not guest RAM */
+uint8_t *sf_pidx_to_host(uint32_t p);   /* live guest page; NULL if out of range */
+
+/* Allocate/free a contiguous slot range for @owner's store (@owner may be NULL
+ * for a store with no node behind it). Returns SF_SLOT_NONE if the reservation
+ * is exhausted. Freeing also drops the range's mapping back to PROT_NONE. */
+uint32_t sf_slots_alloc(SfSnapNode *owner, uint32_t n);
+void     sf_slots_free(uint32_t s0, uint32_t n);
+/* Map a store's page payload into its slot range. anon = writable; file = the
+ * PROT_READ MAP_PRIVATE view of @fd at @off (方案Y: writes go by pwrite). */
+uint8_t *sf_slots_map_anon(uint32_t s0, uint32_t n, Error **errp);
+uint8_t *sf_slots_map_file(uint32_t s0, uint32_t n, int fd, uint64_t off,
+                           Error **errp);
+
+uint8_t *sf_slot_page(uint32_t s);      /* data[s]; NULL if unmapped/no root */
+uint32_t sf_slot_page_of(uint32_t s);
+void     sf_slot_set_page_of(uint32_t s, uint32_t p);
+uint32_t sf_slot_ap(uint32_t s);        /* anchor_prev[s] */
+uint32_t sf_slot_depth(uint32_t s);     /* depth of the node holding s (root: 0) */
+
+/* Blocked Bloom over a node's own pages (one cache line per test), rebuilt from
+ * the node's page_of range. Called once per node, after its store is filled. */
+void sf_bloom_build(SfSnapNode *n);
+bool sf_bloom_test(const SfSnapNode *n, uint32_t p);
+
+/* Index of page @p inside @n's own store, or -1. bsearch over its page_of range
+ * — byte-for-byte the search the old per-node u32 index array was. */
+int sf_store_lookup(const SfSnapNode *n, uint32_t p);
+
+/* ---- versions + anchors: live with the tracker session ---- */
+void sf_backing_build(SfSnapNode *active);   /* arm: versions=unknown, DFS anchor_prev */
+void sf_backing_free(void);
+bool sf_backing_armed(void);
+
+/* versions[p], filling it in from the active chain on first ask. */
+SfVersion sf_version_of(uint32_t p);
+void      sf_version_set(uint32_t p, uint32_t slot);
+/* The version of @p that @from (or an ancestor) sees — the Bloom up-walk. Used
+ * for the lazy fill (from = active) and by a cross restore (from = LCA). */
+SfVersion sf_version_walk(SfSnapNode *from, uint32_t p, size_t *steps);
+/* owner_active page for @key, or NULL when unarmed / key unknown. */
 uint8_t  *sf_backing_page(SfPageKey key);
+/* The node versions[] is baselined to. Moves with the active node. */
+void sf_backing_set_active(SfSnapNode *n);
 
-/* Record this new node in the version chain: prev[i] = whatever owned page i
- * before it. @activate makes the node the table owner of those pages too (it is
- * the new baseline). No-op when the table is not armed. */
+/* R1: @n has just claimed the pages in its store. Records page_of/anchor_prev,
+ * grows every anchor's divergence set, and (when @activate) makes @n's copies
+ * the versions. No-op when the table is not armed. */
 void sf_backing_note_diff(SfSnapNode *n, bool activate);
 
-/* A node is going away: hand back any table entry it still owns (to whatever it
- * displaced). Called from the node destructor. */
+/* A node is going away: drop the versions naming its slots (they refill from
+ * the tree) and hand its slot range back. Called from the node destructor. */
 void sf_backing_forget(SfSnapNode *n);
 
-/*
- * Alternating owner walk, used by the cross-node restore for the pages whose new
- * owner must sit at or above @L. Two walks run one step each, whoever arrives
- * first wins:
- *   (a) upward from L, bsearch each store index — a page still owned near L
- *       (the hot case) is found in one or two steps;
- *   (b) down the version chain from @cur (= the table entry, i.e. owner_src),
- *       hopping prev[] — stops as soon as the ref names a node at depth <= L,
- *       which on the root->src chain means L itself or one of its ancestors.
- * So a hot page costs ~1-2 steps and a cold one costs "number of versions since
- * L", and neither is a function of how deep the tree got. @up_steps/@chain_steps
- * accumulate the two step counts for the sf-time cross read-out.
- *
- * Both walks honour sf_resolve_inject_skip_node: the up-walk passes over the
- * skipped node, the chain walk treats its refs as not owning and keeps hopping.
- * Without that the table would silently repair the injected fault and the
- * selftest resolve-skip teeth would stop biting.
- */
-SfPageRef sf_backing_resolve_at_or_above(SfSnapNode *L, SfPageKey key,
-                                         SfPageRef cur,
-                                         size_t *up_steps, size_t *chain_steps);
+/* ---- anchors ---- */
+/* Declare the active node an anchor (control `A`). Only the active node can be
+ * one: an anchor's divergence set is built by the writes that come after it. */
+int  sf_anchor_declare(Error **errp);
+/* The anchor a restore to @dst can start from: the deepest one that is @dst or
+ * an ancestor of it. NULL if there is none. */
+SfSnapNode *sf_anchor_for(SfSnapNode *dst);
+/* Refuse a restore that would strand an anchor (plan §7 fail-stop): moving onto
+ * a branch that is not @dst's own path while an anchor at or above the LCA is
+ * still live would leave that anchor's divergence set naming a branch nobody is
+ * on. -EPERM + errp; 0 = go ahead. */
+int  sf_anchor_check_target(SfSnapNode *dst, Error **errp);
+/* @a's divergence set: the pages to copy back when returning to it. */
+const uint32_t *sf_anchor_diverged(const SfSnapNode *a, size_t *n_out);
+/* The version of @p visible at depth @depth, following anchor_prev (one hop per
+ * anchor level in between). Writes the answer back into versions[p]. */
+SfVersion sf_version_at_or_above(uint32_t p, uint32_t depth, size_t *steps);
+/* Done restoring to @dst: drop anchors below it and re-filter the surviving
+ * divergence sets. */
+void sf_anchor_after_restore(SfSnapNode *dst);
+size_t sf_anchor_count(void);
+
+/* selftest only: forget every cached version, so the next ask re-walks the tree
+ * (what a cold start starts from). Production never calls it. */
+void sf_backing_forget_versions(void);
 
 #endif /* SF_SNAP_BACKING_H */

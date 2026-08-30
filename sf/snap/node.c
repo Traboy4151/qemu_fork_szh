@@ -95,67 +95,6 @@ bool sf_node_inject_skipped(const SfSnapNode *n)
     return n && n->id == g_inject_skip_node;
 }
 
-/* ---- Node seq registry (SfPageRef node names) ----------------------------
- * seq -> node, so a page ref survives everything that moves a store: promote
- * replaces node->ram wholesale, cold-start maps a different file. Slot 0 is
- * reserved for SF_REF_NONE. Released slots are pushed on a free list and reused,
- * which keeps the table proportional to the LIVE tree rather than to how many
- * nodes the process has ever minted (a long run deletes whole branches). */
-static SfSnapNode **g_seq_tab;
-static uint32_t      g_seq_cap;
-static uint32_t      g_seq_next = 1;
-static uint32_t     *g_seq_free;      /* stack of released slots */
-static uint32_t      g_seq_free_n, g_seq_free_cap;
-
-void sf_node_seq_register(SfSnapNode *n)
-{
-    if (g_seq_free_n) {
-        n->seq = g_seq_free[--g_seq_free_n];
-    } else {
-        if (g_seq_next >= g_seq_cap) {
-            g_seq_cap = g_seq_cap ? g_seq_cap * 2 : 256;
-            g_seq_tab = g_renew(SfSnapNode *, g_seq_tab, g_seq_cap);
-        }
-        n->seq = g_seq_next++;
-    }
-    g_seq_tab[n->seq] = n;
-}
-
-void sf_node_seq_release(SfSnapNode *n)
-{
-    if (!n->seq || n->seq >= g_seq_cap || g_seq_tab[n->seq] != n) {
-        return;   /* never registered, or already released */
-    }
-    g_seq_tab[n->seq] = NULL;
-    if (g_seq_free_n == g_seq_free_cap) {
-        g_seq_free_cap = g_seq_free_cap ? g_seq_free_cap * 2 : 256;
-        g_seq_free = g_renew(uint32_t, g_seq_free, g_seq_free_cap);
-    }
-    g_seq_free[g_seq_free_n++] = n->seq;
-    n->seq = 0;
-}
-
-SfSnapNode *sf_ref_node(SfPageRef r)
-{
-    uint32_t s = SF_REF_SEQ(r);
-    return (s && s < g_seq_cap) ? g_seq_tab[s] : NULL;
-}
-
-uint8_t *sf_ref_page(SfPageRef r, SfPageKey key)
-{
-    SfSnapNode *n = sf_ref_node(r);
-
-    if (!n) {
-        return NULL;
-    }
-    if (!n->parent) {
-        return sf_rootstore_page(&n->ram, key);   /* root: by key, idx unused */
-    }
-    return n->ram.data ? n->ram.data +
-                         (size_t)SF_REF_IDX(r) * qemu_real_host_page_size()
-                       : NULL;
-}
-
 /* Worker 0 reserves local 0 for the root (root.id == SF_ROOT_ID == 0); a non-zero
  * worker's local counter starts at 0 since its root is the shared worker-0 node. */
 static void sf_id_reset_local(void)
@@ -241,9 +180,9 @@ SfSnapNode *sf_node_new(SfSnapNode *parent)
     n->parent = parent;
     n->depth = parent ? parent->depth + 1 : 0;
     n->state = SF_SNAP_TEMP;
-    sf_node_seq_register(n);
     QLIST_INIT(&n->children);
     n->ram.fd = -1;
+    n->ram.s0 = SF_SLOT_NONE;
     if (parent) {
         QLIST_INSERT_HEAD(&parent->children, n, sibling);
     }
@@ -267,10 +206,9 @@ static void sf_node_destroy_rec(SfSnapNode *n)
     if (n->parent) {
         QLIST_REMOVE(n, sibling);
     }
-    sf_backing_forget(n);      /* give back any table entry this node still owns */
-    sf_node_seq_release(n);
-    sf_ramstore_destroy(&n->ram);
-    g_free(n->prev);
+    sf_backing_forget(n);      /* drop the versions naming this node's copies */
+    sf_ramstore_destroy(&n->ram);   /* hands the slot range back */
+    g_free(n->bloom);
     g_free(n->dev.stream);       /* NULL when absent, dropped, or capture failed */
     if (n->dev.have) {
         sf_replay_tables_destroy(&n->dev.tables);
@@ -296,17 +234,6 @@ void sf_node_destroy(SfSnapNode *n)
 static SfSnapNode *sf_tree_root(void)
 {
     SfSnapNode *n = sf_active;
-    if (!n) {
-        return NULL;
-    }
-    while (n->parent) {
-        n = n->parent;
-    }
-    return n;
-}
-
-static SfSnapNode *sf_root_of(SfSnapNode *n)
-{
     if (!n) {
         return NULL;
     }
@@ -375,7 +302,9 @@ int sf_blocks_enumerate(Error **errp)
             descs[n].root_off = root_off;
             g_strlcpy(descs[n].idstr, block->idstr ? block->idstr : "",
                       sizeof(descs[n].idstr));
-            root_off += descs[n].len;
+            /* Page-aligned per block, so block-order byte offset == dense page
+             * index × page: root.ram IS slots [0,N) laid out in order. */
+            root_off += ROUND_UP(descs[n].len, qemu_real_host_page_size());
             n++;
         }
     }
@@ -387,6 +316,7 @@ int sf_blocks_enumerate(Error **errp)
     }
     sf_blocks = descs;
     sf_n_blocks = n;
+    sf_slots_init();   /* dense page space + the slot VA reservation */
     return 0;
 }
 
@@ -394,13 +324,14 @@ uint64_t sf_blocks_root_len(void)
 {
     uint64_t total = 0;
     for (size_t i = 0; i < sf_n_blocks; i++) {
-        total += sf_blocks[i].len;
+        total += ROUND_UP(sf_blocks[i].len, qemu_real_host_page_size());
     }
     return total;
 }
 
 void sf_blocks_destroy(void)
 {
+    sf_slots_destroy();   /* the tree is already gone: nothing holds a slot */
     g_free(sf_blocks);
     sf_blocks = NULL;
     sf_n_blocks = 0;
@@ -461,46 +392,50 @@ uint8_t *sf_key_to_host(SfPageKey key)
 
 /* ---- Ramstore ---- */
 
-int sf_ramstore_create_anon(SfRamStore *s, uint32_t n_pages)
+int sf_ramstore_create_anon(SfRamStore *s, SfSnapNode *owner, uint32_t n_pages)
 {
-    size_t psize = qemu_real_host_page_size();
+    Error *err = NULL;
 
     memset(s, 0, sizeof(*s));
     s->backing = SF_BACKING_ANON;
     s->fd = -1;
     s->n_pages = n_pages;
+    s->s0 = SF_SLOT_NONE;
     if (n_pages == 0) {
-        s->hdr = NULL;
-        s->index = NULL;
-        s->data = NULL;
         return 0;
     }
-    s->hdr = g_new0(SfStoreHdr, 1);
-    s->index = g_new(SfPageKey, n_pages);
-    s->data = g_malloc((size_t)n_pages * psize);   /* g_* abort on OOM */
+    s->s0 = sf_slots_alloc(owner, n_pages);
+    if (s->s0 == SF_SLOT_NONE) {
+        return -1;
+    }
+    s->data = sf_slots_map_anon(s->s0, n_pages, &err);
+    if (!s->data) {
+        error_report_err(err);
+        sf_slots_free(s->s0, n_pages);
+        s->s0 = SF_SLOT_NONE;
+        return -1;
+    }
     return 0;
 }
 
 void sf_ramstore_destroy(SfRamStore *s)
 {
-    if (s->backing == SF_BACKING_FILE) {
-        /* open store: hdr/index/data point into the mmap; creator store (方案Y):
-         * hdr/index live in the staging block, data in the read view. */
-        if (s->map_base && s->map_len) {
-            munmap(s->map_base, s->map_len);
-        }
-        g_free(s->stage);
-        if (s->fd >= 0) {
-            close(s->fd);
-        }
-    } else {
-        g_free(s->data);
-        g_free(s->index);
-        g_free(s->hdr);
+    if (s->map_base && s->map_len) {
+        munmap(s->map_base, s->map_len);   /* root backing: its own mapping */
+    }
+    if (s->s0 != SF_SLOT_NONE && s->n_pages) {
+        sf_slots_free(s->s0, s->n_pages);  /* unmaps the range back to reserved */
+    } else if (s->backing == SF_BACKING_ANON && !s->map_base) {
+        g_free(s->data);                   /* anon ROOT backing: plain alloc */
+    }
+    g_free(s->stage);
+    if (s->backing == SF_BACKING_FILE && s->fd >= 0) {
+        close(s->fd);
     }
     g_free(s->path);
     memset(s, 0, sizeof(*s));
     s->fd = -1;
+    s->s0 = SF_SLOT_NONE;
 }
 
 /* Layout offsets (node.h): index 8-aligned after hdr, data page-aligned so a
@@ -512,69 +447,67 @@ static size_t sf_store_index_off(void)
 static size_t sf_store_data_off(uint32_t n_pages)
 {
     size_t psize = qemu_real_host_page_size();
-    return ROUND_UP(sf_store_index_off() + (size_t)n_pages * sizeof(SfPageKey), psize);
+    return ROUND_UP(sf_store_index_off() + (size_t)n_pages * sizeof(uint32_t), psize);
 }
 static size_t sf_store_map_len(uint32_t n_pages)
 {
     return sf_store_data_off(n_pages) + (size_t)n_pages * qemu_real_host_page_size();
 }
 
-/* Point hdr/index/data into a contiguous mapping @base of a store with n_pages. */
-static void sf_store_map_ptrs(SfRamStore *s, void *base, uint32_t n_pages)
-{
-    s->map_base = base;
-    s->hdr = (SfStoreHdr *)base;
-    s->index = n_pages ? (SfPageKey *)((uint8_t *)base + sf_store_index_off()) : NULL;
-    s->data = n_pages ? (uint8_t *)base + sf_store_data_off(n_pages) : NULL;
-}
-
-int sf_ramstore_create_file(SfRamStore *s, uint32_t n_pages, const char *path,
-                            Error **errp)
+int sf_ramstore_create_file(SfRamStore *s, SfSnapNode *owner, uint32_t n_pages,
+                            const char *path, Error **errp)
 {
     size_t map_len = sf_store_map_len(n_pages);
-    void *base;
     int fd;
 
     memset(s, 0, sizeof(*s));
     s->backing = SF_BACKING_FILE;
     s->fd = -1;
     s->n_pages = n_pages;
+    s->s0 = sf_slots_alloc(owner, n_pages);
+    if (n_pages && s->s0 == SF_SLOT_NONE) {
+        error_setg(errp, "sf_ramstore_create_file: slot space exhausted");
+        return -1;
+    }
 
     fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
     if (fd < 0) {
         error_setg_errno(errp, errno, "sf_ramstore_create_file: open %s", path);
+        sf_slots_free(s->s0, n_pages);
         return -1;
     }
     if (ftruncate(fd, map_len) < 0) {
         error_setg_errno(errp, errno, "sf_ramstore_create_file: ftruncate");
         close(fd);
+        sf_slots_free(s->s0, n_pages);
         return -1;
     }
     /*
      * 方案Y (plan 2026-07-17-03): the file is mapped READ-ONLY + MAP_PRIVATE;
-     * data reaches it via pwrite (sf_ramstore_pwrite_*), hdr+index live in an
+     * data reaches it via pwrite (sf_ramstore_pwrite_*), hdr+page_of live in an
      * anon staging block sealed in with one pwrite. No VM_SHARED mapping ever
      * exists => writeback mkclean of store pages walks zero shared VMAs =>
      * zero mmu_notifier broadcasts into KVM (and no per-page write faults on a
      * fresh mapping). Reads through the private view see pwritten content: we
      * never write via the mapping, so no CoW ever detaches it from the page
-     * cache. hdr/index for THIS process read from the staging block.
+     * cache. Only the DATA half is mapped, and it is mapped into this store's
+     * slot range, so data == sf_slot_page(s0).
      */
-    base = mmap(NULL, map_len, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (base == MAP_FAILED) {
-        error_setg_errno(errp, errno, "sf_ramstore_create_file: mmap");
-        close(fd);
-        return -1;
+    if (n_pages) {
+        s->data = sf_slots_map_file(s->s0, n_pages, fd,
+                                    sf_store_data_off(n_pages), errp);
+        if (!s->data) {
+            close(fd);
+            sf_slots_free(s->s0, n_pages);
+            return -1;
+        }
     }
     s->fd = fd;
-    s->map_len = map_len;
     s->path = g_strdup(path);
-    s->map_base = base;
     s->stage = g_malloc0(sf_store_data_off(n_pages));
     s->hdr = (SfStoreHdr *)s->stage;
-    s->index = n_pages ? (SfPageKey *)((uint8_t *)s->stage + sf_store_index_off())
-                       : NULL;
-    s->data = n_pages ? (uint8_t *)base + sf_store_data_off(n_pages) : NULL;
+    s->page_of = n_pages ? (uint32_t *)((uint8_t *)s->stage + sf_store_index_off())
+                         : NULL;
     s->hdr->magic = SF_STORE_MAGIC;
     s->hdr->version = SF_STORE_VERSION;
     s->hdr->n_pages = n_pages;
@@ -691,13 +624,14 @@ int sf_ramstore_seal(SfRamStore *s, Error **errp)
      * byte-identical to the old contiguous [off, map_len) pass. One iov stream,
      * NOT two chained crc32c() calls — crc32c() final-XORs its return, so a
      * naive chain corrupts the stream (caught by selftest F). */
+    size_t data_len = (size_t)s->n_pages * qemu_real_host_page_size();
     struct iovec iov[2] = {
         { .iov_base = (uint8_t *)s->stage + off, .iov_len = data_off - off },
-        { .iov_base = s->data,                   .iov_len = s->map_len - data_off },
+        { .iov_base = s->data,                   .iov_len = data_len },
     };
     int64_t t0 = g_get_monotonic_time();
     s->hdr->crc32c = sf_store_crc(iov, s->n_pages ? 2 : 1);
-    sf_store_crc_report("seal", s->path, s->map_len - off,
+    sf_store_crc_report("seal", s->path, data_off - off + data_len,
                         g_get_monotonic_time() - t0);
     if (sf_store_pwrite_raw(s->fd, 0, s->stage, data_off,
                             "sf_ramstore_seal", errp) < 0) {
@@ -710,70 +644,198 @@ int sf_ramstore_seal(SfRamStore *s, Error **errp)
     return 0;
 }
 
-int sf_ramstore_open_file(SfRamStore *s, const char *path, Error **errp)
+/*
+ * Materialize @s into @path, KEEPING its slot range: every versions[] entry and
+ * every anchor_prev naming one of these copies names it by slot number, so the
+ * copies must stay where they are. Writes [hdr][page_of][data], seals, then
+ * remaps the range onto the file — the range's addresses do not move, so the
+ * store's data pointer is still valid afterwards. A store already file-backed
+ * at @path (op `S` built it there) is just sealed.
+ */
+int sf_ramstore_to_file(SfRamStore *s, const char *path, Error **errp)
+{
+    size_t psize = qemu_real_host_page_size();
+    uint32_t np = s->n_pages;
+    size_t data_off = sf_store_data_off(np);
+    size_t data_len = (size_t)np * psize;
+    SfStoreHdr *hdr;
+    void *stage;
+    int fd;
+
+    if (s->backing == SF_BACKING_FILE && s->path && !strcmp(s->path, path)) {
+        return sf_ramstore_seal(s, errp);
+    }
+    fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) {
+        error_setg_errno(errp, errno, "sf_ramstore_to_file: open %s", path);
+        return -1;
+    }
+    if (ftruncate(fd, sf_store_map_len(np)) < 0) {
+        error_setg_errno(errp, errno, "sf_ramstore_to_file: ftruncate");
+        close(fd);
+        return -1;
+    }
+    stage = g_malloc0(data_off);
+    hdr = stage;
+    hdr->magic = SF_STORE_MAGIC;
+    hdr->version = SF_STORE_VERSION;
+    hdr->n_pages = np;
+    hdr->page_size = (uint32_t)psize;
+    for (uint32_t i = 0; i < np; i++) {
+        uint32_t pg = sf_slot_page_of(s->s0 + i);
+
+        memcpy((uint8_t *)stage + sf_store_index_off() + (size_t)i * sizeof(pg),
+               &pg, sizeof(pg));
+    }
+    if (np && sf_store_pwrite_raw(fd, data_off, s->data, data_len,
+                                  "sf_ramstore_to_file", errp) < 0) {
+        goto fail;
+    }
+    {
+        struct iovec iov[2] = {
+            { .iov_base = (uint8_t *)stage + sizeof(SfStoreHdr),
+              .iov_len = data_off - sizeof(SfStoreHdr) },
+            { .iov_base = s->data, .iov_len = data_len },
+        };
+        hdr->crc32c = sf_store_crc(iov, np ? 2 : 1);
+    }
+    if (sf_store_pwrite_raw(fd, 0, stage, data_off, "sf_ramstore_to_file",
+                            errp) < 0) {
+        goto fail;
+    }
+    if (fdatasync(fd) < 0) {
+        error_setg_errno(errp, errno, "sf_ramstore_to_file: fdatasync");
+        goto fail;
+    }
+    /* Same slot range, now backed by the file. MAP_FIXED replaces the anon
+     * mapping in one step, at the same address. */
+    if (np && !sf_slots_map_file(s->s0, np, fd, data_off, errp)) {
+        goto fail;
+    }
+    if (s->fd >= 0) {
+        close(s->fd);
+    }
+    g_free(s->stage);
+    g_free(s->path);
+    s->backing = SF_BACKING_FILE;
+    s->fd = fd;
+    s->path = g_strdup(path);
+    s->stage = stage;
+    s->hdr = hdr;
+    s->page_of = np ? (uint32_t *)((uint8_t *)stage + sf_store_index_off()) : NULL;
+    return 0;
+
+fail:
+    g_free(stage);
+    close(fd);
+    return -1;
+}
+
+int sf_ramstore_open_file(SfRamStore *s, SfSnapNode *owner, const char *path,
+                          Error **errp)
 {
     size_t off = sizeof(SfStoreHdr);
+    size_t psize = qemu_real_host_page_size();
     struct stat st;
-    void *base;
-    SfStoreHdr *hdr;
-    size_t want;
-    uint32_t crc;
+    SfStoreHdr hdr;
+    uint8_t *head = NULL;   /* [page_of][pad], read out of the file */
+    size_t head_len, data_len, want;
     int fd;
 
     memset(s, 0, sizeof(*s));
     s->backing = SF_BACKING_FILE;
     s->fd = -1;
+    s->s0 = SF_SLOT_NONE;
 
     fd = open(path, O_RDONLY);
     if (fd < 0) {
         error_setg_errno(errp, errno, "sf_ramstore_open_file: open %s", path);
         return -1;
     }
-    if (fstat(fd, &st) < 0 || (size_t)st.st_size < sizeof(SfStoreHdr)) {
+    if (fstat(fd, &st) < 0 ||
+        pread(fd, &hdr, sizeof(hdr), 0) != (ssize_t)sizeof(hdr)) {
         error_setg(errp, "sf_ramstore_open_file: %s too small / stat failed", path);
         close(fd);
         return -1;
     }
-    base = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (base == MAP_FAILED) {   /* private: mkclean skips non-shared VMAs (方案Y) */
-        error_setg_errno(errp, errno, "sf_ramstore_open_file: mmap");
+    want = sf_store_map_len(hdr.n_pages);
+    if (hdr.magic != SF_STORE_MAGIC || hdr.version != SF_STORE_VERSION ||
+        hdr.page_size != psize || (size_t)st.st_size != want) {
+        error_setg(errp, "sf_ramstore_open_file: bad magic/version/page/size "
+                   "(size %zu want %zu)", (size_t)st.st_size, want);
         close(fd);
         return -1;
     }
-    hdr = base;
-    want = sf_store_map_len(hdr->n_pages);
-    if (hdr->magic != SF_STORE_MAGIC || hdr->version != SF_STORE_VERSION ||
-        hdr->page_size != qemu_real_host_page_size() ||
-        (size_t)st.st_size != want) {
-        error_setg(errp, "sf_ramstore_open_file: bad magic/version/page/size "
-                   "(size %zu want %zu)", (size_t)st.st_size, want);
-        munmap(base, st.st_size);
-        close(fd);
-        return -1;
+    head_len = sf_store_data_off(hdr.n_pages) - off;
+    data_len = (size_t)hdr.n_pages * psize;
+    head = g_malloc(head_len ? head_len : 1);
+    if (pread(fd, head, head_len, off) != (ssize_t)head_len) {
+        error_setg_errno(errp, errno, "sf_ramstore_open_file: read index");
+        goto fail;
+    }
+    s->s0 = sf_slots_alloc(owner, hdr.n_pages);
+    if (hdr.n_pages && s->s0 == SF_SLOT_NONE) {
+        error_setg(errp, "sf_ramstore_open_file: slot space exhausted");
+        goto fail;
+    }
+    if (hdr.n_pages) {
+        s->data = sf_slots_map_file(s->s0, hdr.n_pages, fd,
+                                    sf_store_data_off(hdr.n_pages), errp);
+        if (!s->data) {
+            goto fail;
+        }
     }
     /* snap.store_verify=0 跳过 crc 校验(magic/version/size 检查保留)——测试期默认
      * 全验;跳过档给延迟敏感的量产跑(人类拍板 2026-07-18)。 */
     if (sf_config()->store_verify) {
-        struct iovec iov = { .iov_base = (uint8_t *)base + off,
-                             .iov_len = want - off };
+        struct iovec iov[2] = {
+            { .iov_base = head,    .iov_len = head_len },
+            { .iov_base = s->data, .iov_len = data_len },
+        };
         int64_t t0 = g_get_monotonic_time();
-        crc = sf_store_crc(&iov, 1);
-        sf_store_crc_report("verify", path, want - off,
+        uint32_t crc = sf_store_crc(iov, hdr.n_pages ? 2 : 1);
+
+        sf_store_crc_report("verify", path, head_len + data_len,
                             g_get_monotonic_time() - t0);
-        if (crc != hdr->crc32c) {
+        if (crc != hdr.crc32c) {
             error_setg(errp, "sf_ramstore_open_file: crc mismatch (%08x vs %08x)",
-                       crc, hdr->crc32c);
-            munmap(base, st.st_size);
-            close(fd);
-            return -1;
+                       crc, hdr.crc32c);
+            goto fail;
         }
     }
+    /* The page numbers join the global array at this store's slot range — that
+     * is where every lookup reads them, and it is what makes a copy addressable
+     * by slot number alone. */
+    for (uint32_t i = 0; i < hdr.n_pages; i++) {
+        size_t at = sf_store_index_off() - off + (size_t)i * sizeof(uint32_t);
+        uint32_t pg;
+
+        memcpy(&pg, head + at, sizeof(pg));
+        if (pg >= sf_backing_n_pages()) {
+            error_setg(errp, "sf_ramstore_open_file: %s page %u out of range "
+                       "(N=%zu) — tree built against a different RAM layout",
+                       path, pg, sf_backing_n_pages());
+            goto fail;
+        }
+        sf_slot_set_page_of(s->s0 + i, pg);
+    }
     s->fd = fd;
-    s->map_len = want;
-    s->n_pages = hdr->n_pages;
+    s->n_pages = hdr.n_pages;
     s->path = g_strdup(path);
-    sf_store_map_ptrs(s, base, hdr->n_pages);
+    g_free(head);
+    if (owner) {
+        sf_bloom_build(owner);
+    }
     return 0;
+
+fail:
+    g_free(head);
+    if (s->s0 != SF_SLOT_NONE) {
+        sf_slots_free(s->s0, hdr.n_pages);
+        s->s0 = SF_SLOT_NONE;
+    }
+    close(fd);
+    return -1;
 }
 
 int sf_rootstore_create_anon(SfRamStore *s)
@@ -783,6 +845,7 @@ int sf_rootstore_create_anon(SfRamStore *s)
     memset(s, 0, sizeof(*s));
     s->backing = SF_BACKING_ANON;
     s->fd = -1;
+    s->s0 = SF_SLOT_NONE;   /* the root owns slots [0,N) by identity */
     s->map_len = len;
     s->data = len ? g_malloc(len) : NULL;
     return 0;
@@ -797,6 +860,7 @@ int sf_rootstore_create_file(SfRamStore *s, const char *path, Error **errp)
     memset(s, 0, sizeof(*s));
     s->backing = SF_BACKING_FILE;
     s->fd = -1;
+    s->s0 = SF_SLOT_NONE;   /* the root owns slots [0,N) by identity */
     s->map_len = len;
 
     fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
@@ -834,6 +898,7 @@ int sf_rootstore_open_file(SfRamStore *s, const char *path, Error **errp)
     memset(s, 0, sizeof(*s));
     s->backing = SF_BACKING_FILE;
     s->fd = -1;
+    s->s0 = SF_SLOT_NONE;   /* the root owns slots [0,N) by identity */
 
     fd = open(path, O_RDONLY);
     if (fd < 0) {
@@ -888,44 +953,19 @@ uint8_t *sf_rootstore_page(const SfRamStore *s, SfPageKey key)
     return s->data + off;
 }
 
-int sf_key_cmp(const void *a, const void *b)
-{
-    SfPageKey ka = *(const SfPageKey *)a, kb = *(const SfPageKey *)b;
-    return (ka > kb) - (ka < kb);
-}
-
-int sf_ramstore_lookup(const SfRamStore *s, SfPageKey key)
-{
-    if (!s->index || s->n_pages == 0) {
-        return -1;
-    }
-    SfPageKey *hit = bsearch(&key, s->index, s->n_pages, sizeof(SfPageKey),
-                             sf_key_cmp);
-    return hit ? (int)(hit - s->index) : -1;
-}
-
 /*
- * Owner resolution (design §3): walk dst up to root; at each node with an index,
- * bsearch for the key; first hit is the ≤dst nearest owner's data page. If none
- * along the chain owns it, fall through to the root shadow (engine-owned).
+ * Owner resolution (design §3): the copy of @key that @dst sees. One blocked
+ * Bloom test per level, a bsearch only where the filter says maybe, and the
+ * root's own copy when nobody on the chain claimed the page.
  */
 uint8_t *sf_resolve(SfSnapNode *dst, SfPageKey key)
 {
-    size_t psize = qemu_real_host_page_size();
+    size_t p;
 
-    for (SfSnapNode *n = dst; n; n = n->parent) {
-        if (sf_node_inject_skipped(n)) {
-            continue;   /* test injection: pretend this layer owns nothing */
-        }
-        int idx = sf_ramstore_lookup(&n->ram, key);
-        if (idx >= 0 && n->ram.data) {
-            return n->ram.data + (size_t)idx * psize;
-        }
+    if (!dst || !sf_key_to_pidx(key, &p)) {
+        return NULL;
     }
-    /* root兜底: prefer the root node's backing. The dirty engine borrows the
-     * same slices for restore, so there is no second root shadow on M3 paths. */
-    SfSnapNode *root = sf_root_of(dst);
-    return sf_rootstore_page(root ? &root->ram : NULL, key);
+    return sf_slot_page(sf_version_walk(dst, (uint32_t)p, NULL).slot);
 }
 
 bool sf_snap_have_snapshot(void)

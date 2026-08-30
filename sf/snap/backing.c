@@ -1,25 +1,69 @@
 /*
- * sf/snap/backing — resident backing table + version chain. Contract and the
- * reasoning behind each entry point: sf/snap/backing.h.
+ * sf/snap/backing — slot space, versions, anchors. Contract and the reasoning
+ * behind each entry point: sf/snap/backing.h.
  *
  * Clean-room: no QEMU-Nyx code.
  */
 #include "qemu/osdep.h"
+#include "qapi/error.h"
+#include "qemu/error-report.h"
+#include "qemu/queue.h"
 #include "sf/snap/node.h"
 #include "sf/snap/backing.h"
 
-static SfPageRef *g_table;      /* [dense page idx] = owner_active */
-static size_t    *g_pgbase;     /* [b] = first idx of block b; [n_blocks] = total */
-static size_t     g_n_pages;
+/* ---- dense page space + slot reservation --------------------------------
+ * One PROT_NONE reservation holds every slot, so data[s] is base + s*page and
+ * costs no lookup. Slots [0,N) are the root's — its own file/anon mapping, not
+ * part of the reservation, so a promote or a cold-start remap of root.ram stays
+ * exactly what it is today. The reservation is VA only (MAP_NORESERVE): what a
+ * range costs is decided when a store maps its pages into it.
+ * ponytail: one VMA per live store plus one per hole — a few thousand for the
+ * trees we build, against a max_map_count of 65530. Coalesce ranges per node if
+ * a workload ever keeps tens of thousands of nodes alive at once. */
+#define SF_SLOT_VA_TRY0 (1ULL << 40)   /* 1 TiB; shrink if the process cannot */
 
-bool sf_backing_armed(void)
-{
-    return g_table != NULL;
-}
+static size_t   *g_pgbase;      /* [b] = first dense idx of block b; [n] = N */
+static size_t    g_n_pages;     /* N */
+static uint8_t  *g_slot_va;     /* reservation base (slot 0 would live here) */
+static uint64_t  g_slot_va_len;
+static uint32_t  g_slot_cap;    /* slots the reservation can hold */
+
+/* Live slot ranges, sorted by s0: the allocator (free space = the gaps) AND the
+ * slot -> owning node map depth() needs. One entry per store, i.e. per node. */
+typedef struct {
+    uint32_t     s0, n;
+    SfSnapNode  *owner;         /* NULL for a store with no node (selftest) */
+} SfSlotSeg;
+static SfSlotSeg *g_segs;
+static uint32_t   g_n_segs, g_segs_cap;
+
+/* page_of / anchor_prev, indexed by slot - N (root slots answer by identity and
+ * are never stored). Grown to the allocator's high water. */
+static uint32_t *g_page_of;
+static uint32_t *g_anchor_prev;
+static uint32_t  g_slot_arr_cap;   /* entries allocated in both arrays */
+
+/* ---- versions + anchors (tracker session) ---- */
+static SfVersion  *g_versions;
+static SfSnapNode *g_ver_active;   /* the node versions[] is baselined to */
+static SfRamStore *g_root_ram;     /* the root store: data[s] for s < N */
+
+typedef struct {
+    SfSnapNode *node;
+    uint32_t   *pages;      /* divergence set: dense page indices, append-only */
+    size_t      n, cap;
+} SfAnchor;
+static SfAnchor *g_anchors;        /* stack, shallowest first */
+static size_t    g_n_anchors, g_anchors_cap;
 
 size_t sf_backing_n_pages(void)
 {
     return g_n_pages;
+}
+
+bool sf_backing_armed(void)
+{
+    return g_versions != NULL;
 }
 
 bool sf_key_to_pidx(SfPageKey key, size_t *out)
@@ -38,137 +82,34 @@ bool sf_key_to_pidx(SfPageKey key, size_t *out)
     return true;
 }
 
-SfPageRef sf_backing_get(size_t p)
+/* Dense index -> block: a handful of blocks, so a scan beats a bsearch. */
+static size_t sf_pidx_block(uint32_t p)
 {
-    return g_table[p];
+    for (size_t b = 0; b < sf_n_blocks; b++) {
+        if (p < g_pgbase[b + 1]) {
+            return b;
+        }
+    }
+    return sf_n_blocks;
 }
 
-void sf_backing_set(size_t p, SfPageRef r)
+uint8_t *sf_pidx_to_host(uint32_t p)
 {
-    g_table[p] = r;
-}
+    size_t b = sf_pidx_block(p);
 
-uint8_t *sf_backing_page(SfPageKey key)
-{
-    size_t p;
-
-    if (!g_table || !sf_key_to_pidx(key, &p)) {
+    if (b >= sf_n_blocks) {
         return NULL;
     }
-    return sf_ref_page(g_table[p], key);
+    return (uint8_t *)sf_blocks[b].host +
+           (size_t)(p - g_pgbase[b]) * qemu_real_host_page_size();
 }
 
-void sf_backing_note_diff(SfSnapNode *n, bool activate)
-{
-    uint32_t np = n->ram.n_pages;
-
-    if (!g_table || !np) {
-        return;
-    }
-    n->prev = g_renew(SfPageRef, n->prev, np);
-    for (uint32_t i = 0; i < np; i++) {
-        size_t p;
-
-        if (!sf_key_to_pidx(n->ram.index[i], &p)) {
-            n->prev[i] = SF_REF_NONE;
-            continue;
-        }
-        n->prev[i] = g_table[p];
-        if (activate) {
-            g_table[p] = SF_REF(n->seq, i);
-        }
-    }
-}
-
-/*
- * Only reachable when a node that just became the baseline dies before any
- * caller adopted it: a save whose device capture fails destroys the node whose
- * pages it has already claimed. sf_snap_delete refuses the active node and its
- * ancestors, so no ordinary delete lands here. Exact and cheap — the ref
- * identity test leaves alone any entry a different node owns.
- */
-void sf_backing_forget(SfSnapNode *n)
-{
-    if (!g_table || !n->parent || !n->prev) {
-        return;
-    }
-    for (uint32_t i = 0; i < n->ram.n_pages; i++) {
-        size_t p;
-
-        if (sf_key_to_pidx(n->ram.index[i], &p) &&
-            g_table[p] == SF_REF(n->seq, i)) {
-            g_table[p] = n->prev[i];
-        }
-    }
-}
-
-/*
- * One DFS over the whole tree deriving every prev[]. Entering a node claims its
- * pages in the table (recording what it displaced); leaving puts the displaced
- * refs back, so each subtree sees exactly the owners its own ancestors define.
- * Used only at arm — a tree built node by node fills prev[] at save time.
- */
-static void sf_backing_derive(SfSnapNode *n)
-{
-    SfSnapNode *c;
-    uint32_t np = n->parent ? n->ram.n_pages : 0;   /* root owns by key, not index */
-
-    if (np) {
-        n->prev = g_renew(SfPageRef, n->prev, np);
-        for (uint32_t i = 0; i < np; i++) {
-            size_t p;
-
-            if (!sf_key_to_pidx(n->ram.index[i], &p)) {
-                n->prev[i] = SF_REF_NONE;
-                continue;
-            }
-            n->prev[i] = g_table[p];
-            g_table[p] = SF_REF(n->seq, i);
-        }
-    }
-    QLIST_FOREACH(c, &n->children, sibling) {
-        sf_backing_derive(c);
-    }
-    for (uint32_t i = 0; i < np; i++) {
-        size_t p;
-
-        if (sf_key_to_pidx(n->ram.index[i], &p)) {
-            g_table[p] = n->prev[i];
-        }
-    }
-}
-
-/* Replay the root->active chain top-down, so the node nearest active wins. */
-static void sf_backing_replay_chain(SfSnapNode *n)
-{
-    if (!n || !n->parent) {
-        return;
-    }
-    sf_backing_replay_chain(n->parent);
-    for (uint32_t i = 0; i < n->ram.n_pages; i++) {
-        size_t p;
-
-        if (sf_key_to_pidx(n->ram.index[i], &p)) {
-            g_table[p] = SF_REF(n->seq, i);
-        }
-    }
-}
-
-void sf_backing_build(SfSnapNode *active)
+void sf_slots_init(void)
 {
     size_t psize = qemu_real_host_page_size();
-    SfSnapNode *root = active;
-    SfPageRef rootref;
     size_t total = 0;
 
-    sf_backing_free();
-    if (!active) {
-        return;
-    }
-    while (root->parent) {
-        root = root->parent;
-    }
-
+    sf_slots_destroy();
     g_pgbase = g_new(size_t, sf_n_blocks + 1);
     for (size_t b = 0; b < sf_n_blocks; b++) {
         g_pgbase[b] = total;
@@ -177,67 +118,648 @@ void sf_backing_build(SfSnapNode *active)
     g_pgbase[sf_n_blocks] = total;
     g_n_pages = total;
 
-    /* Never "unknown": the root owns every page until some node claims it. */
-    g_table = g_new(SfPageRef, total ? total : 1);
-    rootref = SF_REF(root->seq, 0);
-    for (size_t p = 0; p < total; p++) {
-        g_table[p] = rootref;
+    /* Reserve VA for the whole slot space up front so a slot number is a plain
+     * offset. Nothing is committed here; a store's mmap over its own range is
+     * what asks for memory. Shrink rather than fail if the process cannot hold
+     * a terabyte of address space (ulimit -v). */
+    for (uint64_t want = SF_SLOT_VA_TRY0; want >= (16ULL << 30); want >>= 2) {
+        void *p = mmap(NULL, want, PROT_NONE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (p != MAP_FAILED) {
+            g_slot_va = p;
+            g_slot_va_len = want;
+            g_slot_cap = (uint32_t)MIN(want / psize, (uint64_t)SF_SLOT_NONE);
+            break;
+        }
     }
-    sf_backing_derive(root);       /* fills prev[] everywhere, leaves table = root */
-    sf_backing_replay_chain(active);
+    if (!g_slot_va) {
+        error_report("sf: slot space reservation failed (%s) — the snapshot "
+                     "tree has nowhere to put page copies", strerror(errno));
+        abort();
+    }
+    if (g_n_pages >= g_slot_cap) {
+        error_report("sf: guest RAM (%zu pages) does not fit the slot space "
+                     "(%u slots)", g_n_pages, g_slot_cap);
+        abort();
+    }
+}
+
+void sf_slots_destroy(void)
+{
+    if (g_slot_va) {
+        munmap(g_slot_va, g_slot_va_len);
+        g_slot_va = NULL;
+        g_slot_va_len = 0;
+        g_slot_cap = 0;
+    }
+    g_free(g_pgbase);
+    g_pgbase = NULL;
+    g_n_pages = 0;
+    g_free(g_segs);
+    g_segs = NULL;
+    g_n_segs = g_segs_cap = 0;
+    g_free(g_page_of);
+    g_page_of = NULL;
+    g_free(g_anchor_prev);
+    g_anchor_prev = NULL;
+    g_slot_arr_cap = 0;
+}
+
+/* ---- slot allocator ------------------------------------------------------ */
+
+static void sf_slot_arrays_grow(uint32_t top)
+{
+    uint32_t want = top > g_n_pages ? top - (uint32_t)g_n_pages : 0;
+    uint32_t cap = g_slot_arr_cap;
+
+    if (want <= cap) {
+        return;
+    }
+    while (cap < want) {
+        cap = cap ? cap * 2 : 4096;
+    }
+    g_page_of = g_renew(uint32_t, g_page_of, cap);
+    g_anchor_prev = g_renew(uint32_t, g_anchor_prev, cap);
+    g_slot_arr_cap = cap;
+}
+
+/* Index of the first segment with s0 >= @s. */
+static uint32_t sf_seg_lower(uint32_t s)
+{
+    uint32_t lo = 0, hi = g_n_segs;
+
+    while (lo < hi) {
+        uint32_t mid = (lo + hi) / 2;
+        if (g_segs[mid].s0 < s) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+uint32_t sf_slots_alloc(SfSnapNode *owner, uint32_t n)
+{
+    uint32_t cur = (uint32_t)g_n_pages;   /* root owns [0,N) */
+    uint32_t at = 0;
+
+    if (!g_slot_va || !n) {
+        return SF_SLOT_NONE;   /* an empty store owns no slot range */
+    }
+    /* First fit over the gaps between live ranges. Ranges are few (one per
+     * node), so the scan is cheaper than a second free-list to keep in sync. */
+    for (at = 0; at < g_n_segs; at++) {
+        if (g_segs[at].s0 - cur >= n) {
+            break;
+        }
+        cur = g_segs[at].s0 + g_segs[at].n;
+    }
+    if (cur > g_slot_cap || g_slot_cap - cur < n) {
+        return SF_SLOT_NONE;
+    }
+    if (g_n_segs == g_segs_cap) {
+        g_segs_cap = g_segs_cap ? g_segs_cap * 2 : 64;
+        g_segs = g_renew(SfSlotSeg, g_segs, g_segs_cap);
+    }
+    memmove(&g_segs[at + 1], &g_segs[at], (g_n_segs - at) * sizeof(*g_segs));
+    g_segs[at].s0 = cur;
+    g_segs[at].n = n;
+    g_segs[at].owner = owner;
+    g_n_segs++;
+    sf_slot_arrays_grow(cur + n);
+    return cur;
+}
+
+void sf_slots_free(uint32_t s0, uint32_t n)
+{
+    uint32_t at;
+
+    if (!n || s0 == SF_SLOT_NONE) {
+        return;
+    }
+    if (g_slot_va && s0 >= g_n_pages) {
+        /* Back to reservation: drops the pages AND keeps the VA ours. Failing
+         * here loses no data (the next allocation of this range maps over it),
+         * but it does keep the pages resident — say so rather than leak quietly. */
+        if (mmap(g_slot_va + (size_t)s0 * qemu_real_host_page_size(),
+                 (size_t)n * qemu_real_host_page_size(), PROT_NONE,
+                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED,
+                 -1, 0) == MAP_FAILED) {
+            warn_report("sf: slot range [%u,%u) stayed resident: %s", s0, s0 + n,
+                        strerror(errno));
+        }
+    }
+    at = sf_seg_lower(s0);
+    if (at < g_n_segs && g_segs[at].s0 == s0) {
+        memmove(&g_segs[at], &g_segs[at + 1],
+                (g_n_segs - at - 1) * sizeof(*g_segs));
+        g_n_segs--;
+    }
+}
+
+static uint8_t *sf_slots_map(uint32_t s0, uint32_t n, int prot, int flags,
+                             int fd, uint64_t off, Error **errp)
+{
+    size_t psize = qemu_real_host_page_size();
+    void *want = g_slot_va + (size_t)s0 * psize;
+    void *got;
+
+    if (!n) {
+        return NULL;
+    }
+    got = mmap(want, (size_t)n * psize, prot, flags | MAP_FIXED, fd,
+               (off_t)off);
+    if (got == MAP_FAILED) {
+        error_setg_errno(errp, errno, "sf: mapping slot range [%u,%u)", s0,
+                         s0 + n);
+        return NULL;
+    }
+    return got;
+}
+
+uint8_t *sf_slots_map_anon(uint32_t s0, uint32_t n, Error **errp)
+{
+    return sf_slots_map(s0, n, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0, errp);
+}
+
+uint8_t *sf_slots_map_file(uint32_t s0, uint32_t n, int fd, uint64_t off,
+                           Error **errp)
+{
+    return sf_slots_map(s0, n, PROT_READ, MAP_PRIVATE, fd, off, errp);
+}
+
+uint8_t *sf_slot_page(uint32_t s)
+{
+    size_t psize = qemu_real_host_page_size();
+
+    if (s == SF_SLOT_NONE) {
+        return NULL;
+    }
+    if (s < g_n_pages) {
+        return g_root_ram && g_root_ram->data
+               ? g_root_ram->data + (size_t)s * psize : NULL;
+    }
+    return g_slot_va ? g_slot_va + (size_t)s * psize : NULL;
+}
+
+uint32_t sf_slot_page_of(uint32_t s)
+{
+    return s < g_n_pages ? s : g_page_of[s - g_n_pages];
+}
+
+void sf_slot_set_page_of(uint32_t s, uint32_t p)
+{
+    g_page_of[s - g_n_pages] = p;
+}
+
+uint32_t sf_slot_ap(uint32_t s)
+{
+    return s < g_n_pages ? s : g_anchor_prev[s - g_n_pages];
+}
+
+static void sf_slot_set_ap(uint32_t s, uint32_t ap)
+{
+    g_anchor_prev[s - g_n_pages] = ap;
+}
+
+uint32_t sf_slot_depth(uint32_t s)
+{
+    uint32_t at;
+
+    if (s < g_n_pages) {
+        return 0;                       /* the root's own copies */
+    }
+    at = sf_seg_lower(s + 1);           /* first segment starting after s */
+    if (at == 0 || !g_segs[at - 1].owner || s >= g_segs[at - 1].s0 + g_segs[at - 1].n) {
+        return 0;
+    }
+    return g_segs[at - 1].owner->depth;
+}
+
+/* ---- blocked Bloom ------------------------------------------------------- */
+/* ~10 bits/page, 6 of them inside ONE 512-bit block, so a test is one cache
+ * line: this is what makes "does this node own p?" cheap enough to ask at every
+ * level of a walk instead of bsearching each level's index. */
+#define SF_BLOOM_BLOCK_WORDS 8          /* 64 B */
+#define SF_BLOOM_K           6
+
+static uint64_t sf_bloom_hash(uint32_t p)
+{
+    uint64_t z = (uint64_t)p * 0x9E3779B97F4A7C15ULL + 0x632BE59BD9B4E019ULL;
+
+    z ^= z >> 30; z *= 0xBF58476D1CE4E5B9ULL;
+    z ^= z >> 27; z *= 0x94D049BB133111EBULL;
+    z ^= z >> 31;
+    return z;
+}
+
+static uint64_t *sf_bloom_block(const SfSnapNode *n, uint64_t h)
+{
+    uint32_t b = (uint32_t)(((h >> 32) * n->bloom_blocks) >> 32);
+
+    return n->bloom + (size_t)b * SF_BLOOM_BLOCK_WORDS;
+}
+
+void sf_bloom_build(SfSnapNode *n)
+{
+    uint32_t np = n->ram.n_pages;
+
+    g_free(n->bloom);
+    n->bloom = NULL;
+    n->bloom_blocks = 0;
+    if (!np) {
+        return;
+    }
+    n->bloom_blocks = MAX(1u, (np * 10u) / (SF_BLOOM_BLOCK_WORDS * 64));
+    n->bloom = g_new0(uint64_t, (size_t)n->bloom_blocks * SF_BLOOM_BLOCK_WORDS);
+    for (uint32_t i = 0; i < np; i++) {
+        uint64_t h = sf_bloom_hash(sf_slot_page_of(n->ram.s0 + i));
+        uint64_t *blk = sf_bloom_block(n, h);
+
+        for (int k = 0; k < SF_BLOOM_K; k++) {
+            uint32_t bit = (uint32_t)((h >> (k * 9)) & 511u);
+            blk[bit >> 6] |= 1ULL << (bit & 63);
+        }
+    }
+}
+
+bool sf_bloom_test(const SfSnapNode *n, uint32_t p)
+{
+    uint64_t h, *blk;
+
+    if (!n->bloom) {
+        return n->ram.n_pages != 0;   /* no filter: answer "maybe", never "no" */
+    }
+    h = sf_bloom_hash(p);
+    blk = sf_bloom_block(n, h);
+    for (int k = 0; k < SF_BLOOM_K; k++) {
+        uint32_t bit = (uint32_t)((h >> (k * 9)) & 511u);
+        if (!(blk[bit >> 6] & (1ULL << (bit & 63)))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+int sf_store_lookup(const SfSnapNode *n, uint32_t p)
+{
+    uint32_t lo = 0, hi = n->ram.n_pages;
+
+    if (!hi || n->ram.s0 == SF_SLOT_NONE) {
+        return -1;
+    }
+    while (lo < hi) {
+        uint32_t mid = (lo + hi) / 2;
+        uint32_t q = sf_slot_page_of(n->ram.s0 + mid);
+
+        if (q < p) {
+            lo = mid + 1;
+        } else if (q > p) {
+            hi = mid;
+        } else {
+            return (int)mid;
+        }
+    }
+    return -1;
+}
+
+/* ---- versions ------------------------------------------------------------ */
+
+SfVersion sf_version_walk(SfSnapNode *from, uint32_t p, size_t *steps)
+{
+    for (SfSnapNode *n = from; n && n->parent; n = n->parent) {
+        int i;
+
+        if (steps) {
+            (*steps)++;
+        }
+        if (sf_node_inject_skipped(n) || !sf_bloom_test(n, p)) {
+            continue;
+        }
+        i = sf_store_lookup(n, p);
+        if (i >= 0) {
+            uint32_t s = n->ram.s0 + (uint32_t)i;
+            return (SfVersion){ s, sf_slot_ap(s), n->depth, 0 };
+        }
+    }
+    return (SfVersion){ p, p, 0, 0 };   /* nobody claimed it: the root's copy */
+}
+
+SfVersion sf_version_of(uint32_t p)
+{
+    SfVersion v = g_versions[p];
+
+    if (v.slot == SF_SLOT_NONE) {
+        v = sf_version_walk(g_ver_active, p, NULL);
+        g_versions[p] = v;
+    }
+    return v;
+}
+
+void sf_version_set(uint32_t p, uint32_t slot)
+{
+    g_versions[p] = (SfVersion){ slot, sf_slot_ap(slot), sf_slot_depth(slot), 0 };
+}
+
+SfVersion sf_version_at_or_above(uint32_t p, uint32_t depth, size_t *steps)
+{
+    SfVersion v = sf_version_of(p);
+    uint32_t s;
+
+    if (v.depth <= depth) {
+        return v;               /* already visible from there */
+    }
+    /* One hop per anchor level in between: anchor_prev already skipped every
+     * version the anchor of the moment could not see. */
+    for (s = v.anchor_prev; sf_slot_depth(s) > depth; s = sf_slot_ap(s)) {
+        if (steps) {
+            (*steps)++;
+        }
+    }
+    v = (SfVersion){ s, sf_slot_ap(s), sf_slot_depth(s), 0 };
+    g_versions[p] = v;
+    return v;
+}
+
+uint8_t *sf_backing_page(SfPageKey key)
+{
+    size_t p;
+
+    if (!g_versions || !sf_key_to_pidx(key, &p)) {
+        return NULL;
+    }
+    return sf_slot_page(sf_version_of((uint32_t)p).slot);
+}
+
+void sf_backing_set_active(SfSnapNode *n)
+{
+    if (g_versions) {
+        g_ver_active = n;
+    }
+}
+
+/* ---- anchors ------------------------------------------------------------- */
+
+size_t sf_anchor_count(void)
+{
+    return g_n_anchors;
+}
+
+const uint32_t *sf_anchor_diverged(const SfSnapNode *a, size_t *n_out)
+{
+    for (size_t i = 0; i < g_n_anchors; i++) {
+        if (g_anchors[i].node == a) {
+            *n_out = g_anchors[i].n;
+            return g_anchors[i].pages;
+        }
+    }
+    *n_out = 0;
+    return NULL;
+}
+
+static void sf_anchor_append(SfAnchor *a, uint32_t p)
+{
+    if (a->n == a->cap) {
+        a->cap = a->cap ? a->cap * 2 : 1024;
+        a->pages = g_renew(uint32_t, a->pages, a->cap);
+    }
+    a->pages[a->n++] = p;
+}
+
+/* p's version is moving from depth @old to a strictly deeper one: every anchor
+ * that could still see the old version now has p diverged from it, for the
+ * first time. Anchors are a depth-sorted stack, so those are a suffix. */
+static void sf_anchor_note_write(uint32_t p, uint32_t old_depth)
+{
+    for (size_t i = g_n_anchors; i-- > 0; ) {
+        if (g_anchors[i].node->depth < old_depth) {
+            break;
+        }
+        sf_anchor_append(&g_anchors[i], p);
+    }
+}
+
+int sf_anchor_declare(Error **errp)
+{
+    if (!g_versions || !sf_active) {
+        error_setg(errp, "sf_anchor_declare: no armed snapshot tree");
+        return -EINVAL;
+    }
+    if (!sf_active->parent) {
+        error_setg(errp, "sf_anchor_declare: the root is where every slow walk "
+                   "ends anyway — anchoring it buys nothing");
+        return -EPERM;
+    }
+    if (g_n_anchors && g_anchors[g_n_anchors - 1].node == sf_active) {
+        return 0;                       /* already anchored here */
+    }
+    if (g_n_anchors == g_anchors_cap) {
+        g_anchors_cap = g_anchors_cap ? g_anchors_cap * 2 : 8;
+        g_anchors = g_renew(SfAnchor, g_anchors, g_anchors_cap);
+    }
+    g_anchors[g_n_anchors++] = (SfAnchor){ .node = sf_active };
+    return 0;
+}
+
+static bool sf_is_ancestor_or_self(const SfSnapNode *a, SfSnapNode *n)
+{
+    while (n && n->depth > a->depth) {
+        n = n->parent;
+    }
+    return n == a;
+}
+
+SfSnapNode *sf_anchor_for(SfSnapNode *dst)
+{
+    for (size_t i = g_n_anchors; i-- > 0; ) {
+        if (g_anchors[i].node->depth <= dst->depth &&
+            sf_is_ancestor_or_self(g_anchors[i].node, dst)) {
+            return g_anchors[i].node;
+        }
+    }
+    return NULL;
+}
+
+int sf_anchor_check_target(SfSnapNode *dst, Error **errp)
+{
+    SfSnapNode *L;
+
+    if (!g_n_anchors || !sf_active) {
+        return 0;
+    }
+    L = sf_node_lca(sf_active, dst);
+    if (dst == L) {
+        return 0;      /* dst is on the active path: anchors below it degrade */
+    }
+    /* dst is on another branch. Anchors at or above the LCA would survive the
+     * move with divergence sets describing a branch nobody is on any more, and
+     * an anchor below the LCA is the same node seen from the far side. Nothing
+     * in the experiment lines does this today, so refuse loudly rather than
+     * carry a re-validation path nobody exercises (plan 2026-08-29-03 §7). */
+    error_setg(errp, "sf: restore refused: node %u is off the active path and %zu "
+               "anchor(s) are live (deepest id=%u) — restoring there would "
+               "strand their divergence sets; drop back to an anchor first",
+               dst->id, g_n_anchors, g_anchors[g_n_anchors - 1].node->id);
+    return -EPERM;
+}
+
+void sf_anchor_after_restore(SfSnapNode *dst)
+{
+    while (g_n_anchors) {
+        SfAnchor *a = &g_anchors[g_n_anchors - 1];
+        size_t keep = 0;
+
+        if (!sf_is_ancestor_or_self(a->node, dst)) {
+            g_free(a->pages);    /* below the new active node, or off its path */
+            g_n_anchors--;
+            continue;
+        }
+        /* Surviving anchor: a page that came back to a version it can see is no
+         * longer diverged from it. The rest (this restore ended below it, or it
+         * never moved) stay. */
+        for (size_t i = 0; i < a->n; i++) {
+            if (sf_version_of(a->pages[i]).depth > a->node->depth) {
+                a->pages[keep++] = a->pages[i];
+            }
+        }
+        a->n = keep;
+        break;
+    }
+    /* Shallower anchors keep their sets: a restore never moves a version to a
+     * depth they cannot see without going through sf_anchor_note_write. */
+}
+
+static void sf_anchors_free(void)
+{
+    for (size_t i = 0; i < g_n_anchors; i++) {
+        g_free(g_anchors[i].pages);
+    }
+    g_free(g_anchors);
+    g_anchors = NULL;
+    g_n_anchors = g_anchors_cap = 0;
+}
+
+/* ---- R1: a new node claims its pages ------------------------------------- */
+
+void sf_backing_note_diff(SfSnapNode *n, bool activate)
+{
+    uint32_t np = n->ram.n_pages;
+    uint32_t a0_depth;
+
+    if (!g_versions || !np) {
+        return;
+    }
+    a0_depth = g_n_anchors ? g_anchors[g_n_anchors - 1].node->depth : 0;
+    for (uint32_t i = 0; i < np; i++) {
+        uint32_t s = n->ram.s0 + i;
+        uint32_t p = sf_slot_page_of(s);
+        SfVersion v = sf_version_of(p);
+        /* The copy the deepest anchor sees. With no anchor this degenerates to
+         * "the version before this one", which is exactly what a cold start's
+         * DFS rebuilds. */
+        uint32_t ap = (!g_n_anchors || v.depth <= a0_depth) ? v.slot
+                                                            : v.anchor_prev;
+
+        sf_slot_set_ap(s, ap);
+        if (activate) {
+            sf_anchor_note_write(p, v.depth);
+            g_versions[p] = (SfVersion){ s, ap, n->depth, 0 };
+        }
+    }
+    if (activate) {
+        g_ver_active = n;   /* this node IS the baseline now */
+    }
+}
+
+void sf_backing_forget(SfSnapNode *n)
+{
+    if (g_versions) {
+        for (uint32_t i = 0; i < n->ram.n_pages; i++) {
+            uint32_t s = n->ram.s0 + i;
+            uint32_t p = sf_slot_page_of(s);
+
+            /* The node is already unlinked, so re-asking walks what is left.
+             * Only reachable when a node dies while its copies are the
+             * baseline (a save whose device capture failed): sf_snap_delete
+             * refuses the active node and its ancestors. */
+            if (g_versions[p].slot == s) {
+                g_versions[p].slot = SF_SLOT_NONE;
+            }
+        }
+        if (g_ver_active == n) {
+            g_ver_active = n->parent;
+        }
+    }
+}
+
+void sf_backing_forget_versions(void)
+{
+    if (g_versions) {
+        memset(g_versions, 0xFF, g_n_pages * sizeof(*g_versions));
+    }
+}
+
+/* ---- arm / disarm -------------------------------------------------------- */
+
+/* One DFS deriving anchor_prev for a tree that arrived whole (cold start): with
+ * no anchor declared yet, a copy's anchor_prev IS the copy it displaced, so the
+ * walk is the classic "claim on the way down, put back on the way up". A tree
+ * built node by node never needs this — sf_backing_note_diff already wrote it. */
+static void sf_backing_derive(SfSnapNode *n, uint32_t *cur)
+{
+    SfSnapNode *c;
+    uint32_t np = n->parent ? n->ram.n_pages : 0;   /* root claims by identity */
+
+    for (uint32_t i = 0; i < np; i++) {
+        uint32_t s = n->ram.s0 + i, p = sf_slot_page_of(s);
+
+        sf_slot_set_ap(s, cur[p]);
+        cur[p] = s;
+    }
+    QLIST_FOREACH(c, &n->children, sibling) {
+        sf_backing_derive(c, cur);
+    }
+    for (uint32_t i = 0; i < np; i++) {
+        uint32_t s = n->ram.s0 + i;
+
+        cur[sf_slot_page_of(s)] = sf_slot_ap(s);
+    }
+}
+
+void sf_backing_build(SfSnapNode *active)
+{
+    SfSnapNode *root = active;
+    uint32_t *cur;
+
+    sf_backing_free();
+    if (!active || !g_pgbase) {
+        return;
+    }
+    while (root->parent) {
+        root = root->parent;
+    }
+    g_root_ram = &root->ram;
+    g_ver_active = active;
+    g_versions = g_new(SfVersion, g_n_pages ? g_n_pages : 1);
+    memset(g_versions, 0xFF, g_n_pages * sizeof(*g_versions));
+
+    if (!QLIST_EMPTY(&root->children)) {
+        cur = g_new(uint32_t, g_n_pages ? g_n_pages : 1);
+        for (size_t p = 0; p < g_n_pages; p++) {
+            cur[p] = (uint32_t)p;
+        }
+        sf_backing_derive(root, cur);
+        g_free(cur);
+    }
 }
 
 void sf_backing_free(void)
 {
-    g_free(g_table);
-    g_table = NULL;
-    g_free(g_pgbase);
-    g_pgbase = NULL;
-    g_n_pages = 0;
-}
-
-SfPageRef sf_backing_resolve_at_or_above(SfSnapNode *L, SfPageKey key,
-                                         SfPageRef cur,
-                                         size_t *up_steps, size_t *chain_steps)
-{
-    SfSnapNode *u = L;
-    SfPageRef c = cur;
-
-    for (;;) {
-        if (!u && c == SF_REF_NONE) {
-            return SF_REF_NONE;   /* both walks exhausted (only reachable under
-                                   * an injection that skips the root) */
-        }
-        /* (a) one step up from L. */
-        if (u) {
-            (*up_steps)++;
-            if (!sf_node_inject_skipped(u)) {
-                if (!u->parent) {
-                    return SF_REF(u->seq, 0);   /* root 兜底 */
-                }
-                int idx = sf_ramstore_lookup(&u->ram, key);
-                if (idx >= 0 && u->ram.data) {
-                    return SF_REF(u->seq, (uint32_t)idx);
-                }
-            }
-            u = u->parent;
-        }
-        /* (b) one hop down the version chain from the current owner. */
-        if (c != SF_REF_NONE) {
-            SfSnapNode *cn = sf_ref_node(c);
-
-            (*chain_steps)++;
-            if (!cn || !cn->parent) {
-                /* root ref: depth 0, so it is at or above L by construction. */
-                if (cn) {
-                    return c;
-                }
-                c = SF_REF_NONE;
-            } else if (!sf_node_inject_skipped(cn) && cn->depth <= L->depth) {
-                return c;
-            } else {
-                c = cn->prev ? cn->prev[SF_REF_IDX(c)] : SF_REF_NONE;
-            }
-        }
-    }
+    g_free(g_versions);
+    g_versions = NULL;
+    g_ver_active = NULL;
+    g_root_ram = NULL;
+    sf_anchors_free();
 }

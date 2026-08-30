@@ -42,6 +42,7 @@
 #include "sf/vmstate_replay/preparse.h"
 #include "sf/vmstate_replay/replay.h"
 #include "sf/snap/node.h"
+#include "sf/snap/backing.h"   /* slots / versions / anchors */
 #include "sf/control/config.h"   /* sf_config_set: point snap.private_dir at a temp dir */
 #include "sf/shm.h"
 #include "sf/snap/tripwire.h"
@@ -832,6 +833,72 @@ static void sf_snap_deep_chain_bench(Monitor *mon, const char *group,
                    group, depth, (double)(w1 - w0), (c1 - c0) / 1000.0);
 }
 
+/* Fifth LOCATE shape (plan 2026-08-29-03 §7「待补读数」): the page is written
+ * MANY times on the src leg, the dst leg never has it, and the copy the LCA sees
+ * is FAR above the LCA. That is the shape the four groups above never produce —
+ * in all of them the src-side answer sits at or just above the LCA — so it is
+ * the one that says what the up-from-L walk costs when it has to climb.
+ *
+ *   root -> N1 (owns the whole working set)   <- the copy every walk must reach
+ *        -> @depth silent layers              <- the climb
+ *        -> L (fork)
+ *             +-- T   (empty diff: the dst leg has nothing)
+ *             +-- A1..A5 (a guest slice before each: every one rewrites the set)
+ *
+ * Verdict on correctness (T must see N1's copy), read-out on the cost.
+ */
+static void sf_snap_locate_far_bench(Monitor *mon, bool *all_ok, unsigned depth)
+{
+    Error *err = NULL;
+    bool ok = true;
+    SfSnapNode *n1, *lca, *t;
+    uint32_t v1;
+    uint64_t w0, w1, c0, c1;
+    char buf[192];
+
+    if (!sf_snap_root(mon, NULL)) {
+        *all_ok = false;
+        return;
+    }
+    sf_run_guest_ms(20);
+    v1 = sf_rd32(SF_ST_BASE);
+    n1 = sf_make_layer(mon, &ok);          /* owns the working set at value v1 */
+    if (!n1) {
+        return;
+    }
+    for (unsigned k = 0; k < depth; k++) { /* guest stopped => empty diffs */
+        if (!sf_make_layer(mon, &ok)) {
+            return;
+        }
+    }
+    lca = sf_active;
+    t = sf_make_layer(mon, &ok);           /* dst leg: empty */
+    if (!t) {
+        return;
+    }
+    sf_snap_delta_restore(lca->id, &err); error_free(err); err = NULL;
+    for (unsigned k = 0; k < 5; k++) {     /* src leg: rewrites the set 5 times */
+        sf_run_guest_ms(2);
+        if (!sf_make_layer(mon, &ok)) {
+            return;
+        }
+    }
+    sf_run_guest_ms(20);
+    w0 = g_get_monotonic_time();
+    c0 = sf_st_thread_cpu_ns();
+    sf_snap_delta_restore(t->id, &err); error_free(err); err = NULL;
+    c1 = sf_st_thread_cpu_ns();
+    w1 = g_get_monotonic_time();
+    /* T's branch never wrote the page, so what T sees is N1's copy — the one
+     * @depth silent layers above the fork. */
+    ok = (sf_rd32(SF_ST_BASE) == v1);
+    snprintf(buf, sizeof(buf), "%s depth=%u restore wall=%.1fus restore_cpu=%.1fus "
+             "(got=%u want=%u)", ok ? "T sees the far copy" : "BUG: wrong copy",
+             depth, (double)(w1 - w0), (c1 - c0) / 1000.0,
+             sf_rd32(SF_ST_BASE), v1);
+    report(mon, all_ok, "G5 locate-far (A leg rewritten, T leg empty)", ok, buf);
+}
+
 static void sf_selftest_snap(Monitor *mon, bool *all_ok)
 {
     char buf[192];
@@ -1025,6 +1092,137 @@ static void sf_selftest_snap(Monitor *mon, bool *all_ok)
                        "SKIPPED (wp-cold only)\n");
     }
 
+    /* ---- Case H (plan 2026-08-29-03 §7 R3): anchors. Declaring an anchor and
+     * coming back to it must land on exactly the anchor's values, and must do
+     * it off the divergence set (anchor_pages > 0) rather than by enumerating
+     * the chain. Three shapes: one anchor, nested anchors (the anchor_prev
+     * chase crosses an anchor level), and the fail-stop that keeps a degraded
+     * anchor from being used as if it were still live. ---- */
+    {
+        uint32_t *exp = g_new(uint32_t, SF_ST_WATCH);
+        SfSnapNode *a1, *a2;
+        size_t used;
+        bool ok;
+
+        if (!sf_snap_root(mon, NULL)) { *all_ok = false; g_free(exp); return; }
+        sf_run_guest_ms(20);
+        a1 = sf_make_layer(mon, all_ok);              /* the shallow anchor */
+        if (!a1 || sf_anchor_declare(&err) < 0) {
+            monitor_printf(mon, "sf: selftest[H]: anchor declare FAILED: %s\n",
+                           err ? error_get_pretty(err) : "no node");
+            error_free(err); err = NULL;
+            *all_ok = false;
+            g_free(exp);
+            return;
+        }
+        for (uint32_t i = 0; i < SF_ST_WATCH; i++) {
+            exp[i] = sf_rd32(SF_ST_BASE + (hwaddr)i * SF_ST_PAGE);
+        }
+        /* Two more layers of writes, then back to the anchor. */
+        sf_run_guest_ms(20); sf_make_layer(mon, all_ok);
+        sf_run_guest_ms(20); sf_make_layer(mon, all_ok);
+        sf_run_guest_ms(20);
+        sf_snap_delta_restore(a1->id, &err); error_free(err); err = NULL;
+        used = sf_restore_last_anchor_pages();
+        ok = (sf_count_mismatch(exp, SF_ST_WATCH) == 0) && used > 0;
+        snprintf(buf, sizeof(buf), "%s: anchor_pages=%zu wrong=%u",
+                 ok ? "back on the anchor's values" : "BUG",
+                 used, sf_count_mismatch(exp, SF_ST_WATCH));
+        report(mon, all_ok, "H anchor restore (single)", ok, buf);
+
+        /* Nested: anchor again two layers down, come back to THAT, then all the
+         * way back to a1 — the second hop is the anchor_prev chase across an
+         * anchor level. */
+        sf_run_guest_ms(20); sf_make_layer(mon, all_ok);
+        sf_run_guest_ms(20); a2 = sf_make_layer(mon, all_ok);
+        if (!a2 || sf_anchor_declare(&err) < 0) {
+            error_free(err); err = NULL;
+            *all_ok = false;
+            g_free(exp);
+            return;
+        }
+        {
+            uint32_t *exp2 = g_new(uint32_t, SF_ST_WATCH);
+            bool ok2;
+
+            for (uint32_t i = 0; i < SF_ST_WATCH; i++) {
+                exp2[i] = sf_rd32(SF_ST_BASE + (hwaddr)i * SF_ST_PAGE);
+            }
+            sf_run_guest_ms(20); sf_make_layer(mon, all_ok);
+            sf_run_guest_ms(20);
+            sf_snap_delta_restore(a2->id, &err); error_free(err); err = NULL;
+            ok2 = (sf_count_mismatch(exp2, SF_ST_WATCH) == 0) &&
+                  sf_restore_last_anchor_pages() > 0;
+            snprintf(buf, sizeof(buf), "%s: anchor_pages=%zu wrong=%u anchors=%zu",
+                     ok2 ? "deep anchor" : "BUG", sf_restore_last_anchor_pages(),
+                     sf_count_mismatch(exp2, SF_ST_WATCH), sf_anchor_count());
+            report(mon, all_ok, "H2 anchor restore (nested, deep)", ok2, buf);
+            g_free(exp2);
+        }
+        /* One more layer built while the DEEP anchor is the top of the stack:
+         * its copies' anchor_prev only reaches the deep anchor, so getting from
+         * them to the shallow anchor takes TWO hops. Without it every version in
+         * play was made when the shallow anchor was on top and one hop would do,
+         * i.e. the chase loop would not be under test at all. */
+        sf_run_guest_ms(20); sf_make_layer(mon, all_ok);
+        /* Back to the SHALLOW anchor: every page must chase anchor_prev past the
+         * deep anchor's copies. The deep anchor degrades with the move. */
+        sf_run_guest_ms(20);
+        sf_snap_delta_restore(a1->id, &err); error_free(err); err = NULL;
+        ok = (sf_count_mismatch(exp, SF_ST_WATCH) == 0) &&
+             sf_restore_last_anchor_pages() > 0 && sf_anchor_count() == 1;
+        snprintf(buf, sizeof(buf), "%s: anchor_pages=%zu wrong=%u anchors_left=%zu",
+                 ok ? "shallow anchor, deep one degraded" : "BUG",
+                 sf_restore_last_anchor_pages(),
+                 sf_count_mismatch(exp, SF_ST_WATCH), sf_anchor_count());
+        report(mon, all_ok, "H3 anchor restore (back past a nested anchor)", ok, buf);
+
+        /* Teeth: the degraded deep anchor is inside the live anchor's subtree
+         * but off the active path — restoring there must FAIL LOUD, not quietly
+         * restore with a divergence set that no longer describes anything. */
+        {
+            int rc = sf_snap_delta_restore(a2->id, &err);
+            bool stopped = (rc < 0);
+
+            snprintf(buf, sizeof(buf), "%s (rc=%d %s)",
+                     stopped ? "fail-stop" : "BUG: silently restored",
+                     rc, err ? error_get_pretty(err) : "no error set");
+            error_free(err); err = NULL;
+            report(mon, all_ok, "H-neg off-path restore under a live anchor",
+                   stopped, buf);
+        }
+        g_free(exp);
+    }
+
+    /* ---- Case I (plan 2026-08-29-03 §7): versions[] is a lazy cache. Forget
+     * every entry (what a cold start starts from) and the next ask must find
+     * the copy by walking up from active — Bloom test per level, bsearch where
+     * it says maybe. The page under test is owned SEVERAL layers up, so an
+     * up-walk that stops early (or answers "the root") gives the wrong value. */
+    {
+        SfSnapNode *l1;
+        uint32_t v1, got;
+        bool ok;
+
+        if (!sf_snap_root(mon, NULL)) { *all_ok = false; return; }
+        uint32_t v0 = sf_rd32(SF_ST_BASE);
+        sf_run_guest_ms(20);
+        v1 = sf_rd32(SF_ST_BASE);
+        l1 = sf_make_layer(mon, all_ok);      /* the only node that owns P0 */
+        if (!l1) { return; }
+        sf_make_layer(mon, all_ok);           /* guest stopped => empty diffs */
+        sf_make_layer(mon, all_ok);
+        sf_backing_forget_versions();         /* everything unknown again */
+        sf_run_guest_ms(20);                  /* dirty P0 away from v1 */
+        sf_tst_rollback();                    /* in-place: resolves through the fill */
+        got = sf_rd32(SF_ST_BASE);
+        ok = (got == v1) && (v1 != v0);
+        snprintf(buf, sizeof(buf), "%s (got=%u want=%u v0=%u)",
+                 ok ? "lazy fill found the owner 3 layers up" : "BUG",
+                 got, v1, v0);
+        report(mon, all_ok, "I lazy version fill (Bloom up-walk)", ok, buf);
+    }
+
     /* ---- G (plan 2026-08-29-03 T5): deep-chain micro-benchmark. Read-out only
      * (no verdict — the verdict is the plan's): same divergent set, chain depth
      * 10 vs 300 between src and dst, in four groups (cold/hot × ancestor/
@@ -1039,6 +1237,8 @@ static void sf_selftest_snap(Monitor *mon, bool *all_ok)
     sf_snap_deep_chain_bench(mon, "cold-sibling",  300, false, true);
     sf_snap_deep_chain_bench(mon, "hot-sibling",   10,  true,  true);
     sf_snap_deep_chain_bench(mon, "hot-sibling",   300, true,  true);
+    sf_snap_locate_far_bench(mon, all_ok, 10);
+    sf_snap_locate_far_bench(mon, all_ok, 300);
 }
 
 /* ---- M3 NO_RESTORE + tripwire (T5, plan 2026-07-06-06 §3 case 7) -------- */
@@ -1368,18 +1568,27 @@ static void sf_selftest_ramstore_file(Monitor *mon, bool *all_ok)
     Error *err = NULL;
     const uint32_t n = 4;
     size_t psize = qemu_real_host_page_size();
-    SfPageKey keys[4] = { SF_KEY(0, 0), SF_KEY(0, 5), SF_KEY(1, 2), SF_KEY(2, 100) };
+    uint32_t pages[4] = { 0, 5, 42, 100 };   /* dense page indices, ascending */
     SfRamStore w, r;
+    SfSnapNode probe = {0};   /* lookup reads only ram.s0/n_pages */
     char *dir = g_dir_make_tmp("sf-ramstore-XXXXXX", NULL);
     char *path;
 
+    /* The store's pages live in the tree's slot space. Under TCG nothing has
+     * built a tree yet, so enumerate the blocks (which is what stands the slot
+     * space up); after the snap cases it is already there and stays. */
+    if (sf_backing_n_pages() == 0 && sf_blocks_enumerate(&err) < 0) {
+        report(mon, all_ok, "F ramstore-file", false, error_get_pretty(err));
+        error_free(err);
+        return;
+    }
     if (!dir) {
         report(mon, all_ok, "F ramstore-file", false, "g_dir_make_tmp failed");
         return;
     }
     path = g_build_filename(dir, "node.ram", NULL);
 
-    if (sf_ramstore_create_file(&w, n, path, &err) < 0) {
+    if (sf_ramstore_create_file(&w, NULL, n, path, &err) < 0) {
         report(mon, all_ok, "F ramstore-file", false, error_get_pretty(err));
         error_free(err);
         goto out;
@@ -1388,7 +1597,8 @@ static void sf_selftest_ramstore_file(Monitor *mon, bool *all_ok)
         uint8_t *tmp = g_malloc(psize);
 
         for (uint32_t i = 0; i < n; i++) {
-            w.index[i] = keys[i];                  /* staging block (方案Y) */
+            w.page_of[i] = pages[i];               /* staging block (方案Y) */
+            sf_slot_set_page_of(w.s0 + i, pages[i]);
             memset(tmp, 0xA0 + i, psize);
             if (sf_ramstore_pwrite_contig(&w, i, tmp, 1, &err) < 0) {
                 report(mon, all_ok, "F ramstore-file", false,
@@ -1409,19 +1619,22 @@ static void sf_selftest_ramstore_file(Monitor *mon, bool *all_ok)
     }
     sf_ramstore_destroy(&w);   /* drop the writable mapping; file persists */
 
-    if (sf_ramstore_open_file(&r, path, &err) < 0) {
+    if (sf_ramstore_open_file(&r, NULL, path, &err) < 0) {
         report(mon, all_ok, "F ramstore-file", false, error_get_pretty(err));
         error_free(err);
         goto out;
     }
     bool ok = (r.n_pages == n);
+    probe.ram = r;
     for (uint32_t i = 0; ok && i < n; i++) {
-        ok = (r.index[i] == keys[i]) &&
+        ok = (sf_slot_page_of(r.s0 + i) == pages[i]) &&
              (r.data[(size_t)i * psize] == (uint8_t)(0xA0 + i)) &&
-             (sf_ramstore_lookup(&r, keys[i]) == (int)i);
+             (sf_store_lookup(&probe, pages[i]) == (int)i) &&
+             (sf_slot_page(r.s0 + i) == r.data + (size_t)i * psize);
     }
     sf_ramstore_destroy(&r);
-    snprintf(buf, sizeof(buf), "reopen n=%u index+data+lookup match=%d", n, ok);
+    snprintf(buf, sizeof(buf), "reopen n=%u page_of+data+lookup+slot match=%d",
+             n, ok);
     report(mon, all_ok, "F ramstore-file roundtrip", ok, buf);
 
     /* teeth: flip an index byte on disk (offset = 8-aligned after hdr) → crc rejects. */
@@ -1432,7 +1645,7 @@ static void sf_selftest_ramstore_file(Monitor *mon, bool *all_ok)
         if (fd >= 0 && pwrite(fd, &bad, 1, ROUND_UP(sizeof(SfStoreHdr), 8)) == 1) {
             close(fd);
             SfRamStore bad_r;
-            rejected = (sf_ramstore_open_file(&bad_r, path, &err) < 0);
+            rejected = (sf_ramstore_open_file(&bad_r, NULL, path, &err) < 0);
             if (!rejected) {
                 sf_ramstore_destroy(&bad_r);
             }
@@ -1466,8 +1679,12 @@ static bool sf_store_eq(const SfRamStore *a, const SfRamStore *b)
     if (a->n_pages == 0) {
         return true;
     }
-    return memcmp(a->index, b->index, (size_t)a->n_pages * sizeof(SfPageKey)) == 0
-        && memcmp(a->data, b->data, (size_t)a->n_pages * psize) == 0;
+    for (uint32_t i = 0; i < a->n_pages; i++) {
+        if (sf_slot_page_of(a->s0 + i) != sf_slot_page_of(b->s0 + i)) {
+            return false;
+        }
+    }
+    return memcmp(a->data, b->data, (size_t)a->n_pages * psize) == 0;
 }
 
 static void sf_rmrf_persist_dir(const char *dir)
@@ -2146,14 +2363,32 @@ static void sf_selftest_durable_snapshot(Monitor *mon, bool *all_ok)
         goto out;
     }
 
-    /* Reference s+P: anon diff, then promote copies the whole diff (memcpy②). */
-    sf_run_guest_ms(20);
-    n_sp = sf_snap_build_diff(sf_active, true, NULL, NULL, &err);
-    if (!n_sp) {
-        report(mon, all_ok, "S durable-snapshot s+P build", false, error_get_pretty(err));
-        error_free(err); goto out;
+    /* Reference s+P: anon diff, then promote copies the whole diff (memcpy②).
+     * An EMPTY diff measures nothing — 0 B copied either way — and this case
+     * lands right after the cold-start ones, where one fixed guest window under
+     * load can buy so little execution that nothing is dirtied. So keep building
+     * until a layer is non-empty; the empty ones in between are harmless (each
+     * just becomes the new active), and running out says so loudly instead of
+     * reporting a vacuous 0. */
+    for (int t = 0; t < 20; t++) {
+        sf_st_guest_dirties(20);
+        n_sp = sf_snap_build_diff(sf_active, true, NULL, NULL, &err);
+        if (!n_sp) {
+            report(mon, all_ok, "S durable-snapshot s+P build", false,
+                   error_get_pretty(err));
+            error_free(err); goto out;
+        }
+        sf_active = n_sp;
+        if (n_sp->ram.n_pages) {
+            break;
+        }
     }
-    sf_active = n_sp;
+    if (!n_sp->ram.n_pages) {
+        report(mon, all_ok, "S durable-snapshot s+P build", false,
+               "guest dirtied nothing in 20 windows — the copy measurement "
+               "would be vacuous, not passing it off as a result");
+        goto out;
+    }
     sf_promote_copy_bytes = 0;
     if (sf_snap_promote(n_sp, dir, NULL, &err) < 0) {
         report(mon, all_ok, "S durable-snapshot s+P promote", false, error_get_pretty(err));
