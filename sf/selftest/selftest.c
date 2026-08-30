@@ -1216,14 +1216,14 @@ static void sf_selftest_snap(Monitor *mon, bool *all_ok)
     }
 
     /* ---- Case H4/H5/H6 (plan 2026-08-29-03 §7 R4, skip-list start rule): a
-     * restore starts from the anchor CLOSEST BELOW the target, never from one
-     * above it. An anchor above the target sits on the far side of the work:
-     * starting there makes the walk enumerate the whole anchor->target stretch
-     * it exists to skip (T9 measured 4.4x on active-1). Coming back to an anchor
-     * itself is the case where that stretch is empty. Three shapes, each with a
-     * different wrong rule to catch: starting above the target (H4), starting at
-     * the deepest anchor instead of the closest one (H5), and letting an anchor
-     * that is nowhere near the target take part at all (H6). ---- */
+     * restore starts from the CHEAPEST candidate, so a hop that would not
+     * shorten the work is not taken. Three shapes: a single anchor 30 layers
+     * above the target, which loses to the one layer an LCA walk would read
+     * (H4); three anchors, of which the one 4 layers below the target is the
+     * cheapest (H5); and an anchor one layer below the target, which beats
+     * walking the whole active->target chain (H6). Each catches a rule that
+     * ignores cost in a different way: always take an anchor (H4), take the
+     * deepest one (H5), never look below the target (H6). ---- */
     {
         uint32_t *exp = g_new(uint32_t, SF_ST_WATCH);
         const SfCrossReadout *cr;
@@ -1231,9 +1231,10 @@ static void sf_selftest_snap(Monitor *mon, bool *all_ok)
         size_t want;
         bool ok;
 
-        /* H4: one shallow anchor at root+2, target = active-1. The anchor is
-         * above the target, so it takes no part and the only leg is the single
-         * layer between target and active. */
+        /* H4: one shallow anchor at root+2, target = active-1. Starting there
+         * would cost its divergence set plus the 30 layers down to the target;
+         * the plain LCA walk costs the single layer between target and active,
+         * so no anchor takes part. */
         if (!sf_snap_root(mon, NULL)) { *all_ok = false; g_free(exp); return; }
         sf_run_guest_ms(20); sf_make_layer(mon, all_ok);
         sf_run_guest_ms(20);
@@ -1264,11 +1265,13 @@ static void sf_selftest_snap(Monitor *mon, bool *all_ok)
                  ok ? "one layer, no anchor" : "BUG", cr->anchor_id,
                  cr->enum_slots, want, cr->t_pages,
                  sf_count_mismatch(exp, SF_ST_WATCH));
-        report(mon, all_ok, "H4 anchor above target takes no part", ok, buf);
+        report(mon, all_ok, "H4 a distant anchor loses to the LCA walk", ok, buf);
 
         /* H5: three anchors, target between the shallowest and the other two.
-         * The start point must be a2 — the closest anchor BELOW the target —
-         * and exactly the a2->target stretch may be enumerated. */
+         * Every candidate costs one working set (its divergence set) plus one
+         * per layer of leg, so the cheapest is a2 at 4 layers below the target
+         * (a1 is 6 above, a3 is 7 below), and exactly the a2->target stretch
+         * may be enumerated. */
         if (!sf_snap_root(mon, NULL)) { *all_ok = false; g_free(exp); return; }
         sf_run_guest_ms(20); sf_make_layer(mon, all_ok);
         sf_run_guest_ms(20);
@@ -1307,12 +1310,13 @@ static void sf_selftest_snap(Monitor *mon, bool *all_ok)
                  ok ? "closest anchor below" : "BUG", cr->anchor_id, a2->id,
                  a1->id, cr->enum_slots, want, cr->anchor_pages,
                  sf_count_mismatch(exp, SF_ST_WATCH));
-        report(mon, all_ok, "H5 start from the closest anchor below", ok, buf);
+        report(mon, all_ok, "H5 cheapest of three anchors", ok, buf);
 
-        /* H6: the target is ABOVE an anchor. The anchor is then a skip-list hop:
-         * everything below it comes off its divergence set, and the only thing
-         * enumerated is the anchor's own layer — not the whole active->target
-         * chain, which is what a rule that only ever looked upward would walk. */
+        /* H6: the target is ABOVE an anchor, one layer up. The hop costs the
+         * divergence set plus that one layer; walking from the LCA costs the
+         * whole active->target chain, which is what a rule that only ever
+         * looked upward would do. Everything below the anchor comes off its
+         * divergence set, so the only thing enumerated is its own layer. */
         if (!sf_snap_root(mon, NULL)) { *all_ok = false; g_free(exp); return; }
         sf_run_guest_ms(20);
         top = sf_make_layer(mon, all_ok);      /* the restore target: root+1 */
@@ -1338,6 +1342,188 @@ static void sf_selftest_snap(Monitor *mon, bool *all_ok)
                  a2->id, cr->enum_slots, want, cr->anchor_pages,
                  sf_count_mismatch(exp, SF_ST_WATCH));
         report(mon, all_ok, "H6 target above an anchor skips to it", ok, buf);
+        g_free(exp);
+    }
+
+    /* ---- Case H7..H11 (plan 2026-08-29-03 §7 R4, cost-based start point): the
+     * restore starts from whichever candidate costs least — the plain LCA walk,
+     * or a hop onto some live anchor's divergence set, from either side of the
+     * target. Cost is in slot entries: |diverged| plus the leg that is left
+     * (anchor -> target below, target -> anchor above). Five shapes, each
+     * catching a different wrong rule: only-look-below (H7, H10, H11),
+     * always-take-an-anchor (H8, H9), and take-the-nearest-anchor (H11). ---- */
+    {
+        uint32_t *exp = g_new(uint32_t, SF_ST_WATCH);
+        const SfCrossReadout *cr;
+        SfSnapNode *a, *a_lo, *a_up, *dst, *top;
+        size_t want, lo_leg, up_leg;
+        bool ok;
+
+        /* H7: hot chain, anchor at root+2, target 5 layers BELOW it. Starting
+         * from the anchor costs its divergence set plus those 5 layers; the
+         * plain LCA walk costs the whole 35-layer chain below the target. */
+        if (!sf_snap_root(mon, NULL)) { *all_ok = false; g_free(exp); return; }
+        sf_run_guest_ms(20); sf_make_layer(mon, all_ok);
+        sf_run_guest_ms(20);
+        if (!sf_make_layer(mon, all_ok) || sf_anchor_declare(&err) < 0) {
+            monitor_printf(mon, "sf: selftest[H7]: anchor declare FAILED: %s\n",
+                           err ? error_get_pretty(err) : "no node");
+            error_free(err); err = NULL; *all_ok = false; g_free(exp); return;
+        }
+        a = sf_active;                              /* the anchor, at root+2 */
+        want = sf_make_hot_layers(mon, all_ok, 5);  /* the anchor -> target leg */
+        dst = sf_active;
+        for (uint32_t i = 0; i < SF_ST_WATCH; i++) {
+            exp[i] = sf_rd32(SF_ST_BASE + (hwaddr)i * SF_ST_PAGE);
+        }
+        sf_make_hot_layers(mon, all_ok, 30);        /* what an LCA walk would read */
+        sf_run_guest_ms(20);
+        sf_snap_delta_restore(dst->id, &err); error_free(err); err = NULL;
+        cr = sf_restore_last_cross();
+        ok = (sf_count_mismatch(exp, SF_ST_WATCH) == 0) && want > 0 &&
+             cr->anchor_id == (int)a->id && cr->enum_slots == want;
+        snprintf(buf, sizeof(buf), "%s: anchor=%d want=%u enum_slots=%zu "
+                 "want_slots=%zu cost=%zu lca_cost=%zu wrong=%u",
+                 ok ? "hopped onto the anchor above" : "BUG", cr->anchor_id,
+                 a->id, cr->enum_slots, want, cr->cost, cr->lca_cost,
+                 sf_count_mismatch(exp, SF_ST_WATCH));
+        report(mon, all_ok, "H7 target below an anchor starts from it", ok, buf);
+
+        /* H8: same chain and same anchor, target = active-1. The anchor is now
+         * 35 layers away while the LCA is one: the cheapest start is neither
+         * anchor nor divergence set, just the one layer between them. */
+        sf_make_hot_layers(mon, all_ok, 30);
+        dst = sf_active;
+        for (uint32_t i = 0; i < SF_ST_WATCH; i++) {
+            exp[i] = sf_rd32(SF_ST_BASE + (hwaddr)i * SF_ST_PAGE);
+        }
+        sf_run_guest_ms(20);
+        top = sf_make_layer(mon, all_ok);
+        if (!top) { *all_ok = false; g_free(exp); return; }
+        want = top->ram.n_pages;
+        sf_run_guest_ms(20);
+        sf_snap_delta_restore(dst->id, &err); error_free(err); err = NULL;
+        cr = sf_restore_last_cross();
+        ok = (sf_count_mismatch(exp, SF_ST_WATCH) == 0) && want > 0 &&
+             cr->anchor_id == -1 && cr->t_pages == 0 && cr->enum_slots == want;
+        snprintf(buf, sizeof(buf), "%s: anchor=%d enum_slots=%zu want=%zu "
+                 "t_pages=%zu cost=%zu lca_cost=%zu wrong=%u",
+                 ok ? "one layer, straight from the LCA" : "BUG", cr->anchor_id,
+                 cr->enum_slots, want, cr->t_pages, cr->cost, cr->lca_cost,
+                 sf_count_mismatch(exp, SF_ST_WATCH));
+        report(mon, all_ok, "H8 far anchor loses to the plain LCA walk", ok, buf);
+
+        /* H9/H10: the target sits BETWEEN two anchors. On a chain that rewrites
+         * the same working set every layer each candidate costs one working set
+         * (its divergence set) plus one per layer of leg, so the nearer anchor
+         * wins — and which one that is has to be decided per restore, not by
+         * always looking the same way. H9: the lower anchor is 2 layers away,
+         * the upper one 6. */
+        if (!sf_snap_root(mon, NULL)) { *all_ok = false; g_free(exp); return; }
+        sf_run_guest_ms(20); sf_make_layer(mon, all_ok);
+        sf_run_guest_ms(20);
+        if (!sf_make_layer(mon, all_ok) || sf_anchor_declare(&err) < 0) {
+            error_free(err); err = NULL; *all_ok = false; g_free(exp); return;
+        }
+        a_up = sf_active;
+        up_leg = sf_make_hot_layers(mon, all_ok, 6);     /* target -> upper anchor */
+        dst = sf_active;
+        for (uint32_t i = 0; i < SF_ST_WATCH; i++) {
+            exp[i] = sf_rd32(SF_ST_BASE + (hwaddr)i * SF_ST_PAGE);
+        }
+        lo_leg = sf_make_hot_layers(mon, all_ok, 2);     /* lower anchor -> target */
+        if (sf_anchor_declare(&err) < 0) {
+            error_free(err); err = NULL; *all_ok = false; g_free(exp); return;
+        }
+        a_lo = sf_active;
+        sf_make_hot_layers(mon, all_ok, 3);
+        sf_run_guest_ms(20);
+        sf_snap_delta_restore(dst->id, &err); error_free(err); err = NULL;
+        cr = sf_restore_last_cross();
+        ok = (sf_count_mismatch(exp, SF_ST_WATCH) == 0) && lo_leg > 0 &&
+             lo_leg < up_leg &&
+             cr->anchor_id == (int)a_lo->id && cr->enum_slots == lo_leg;
+        snprintf(buf, sizeof(buf), "%s: anchor=%d want_lo=%u (up=%u) "
+                 "enum_slots=%zu want=%zu up_leg=%zu cost=%zu lca_cost=%zu wrong=%u",
+                 ok ? "the lower anchor is nearer" : "BUG", cr->anchor_id,
+                 a_lo->id, a_up->id, cr->enum_slots, lo_leg, up_leg,
+                 cr->cost, cr->lca_cost, sf_count_mismatch(exp, SF_ST_WATCH));
+        report(mon, all_ok, "H9 between two anchors, cheaper one is below", ok, buf);
+
+        /* H10: the mirror image — the upper anchor is 2 layers away, the lower
+         * one 6. Same shape, other direction, so a rule that only ever looks
+         * one way gets one of the two wrong. */
+        if (!sf_snap_root(mon, NULL)) { *all_ok = false; g_free(exp); return; }
+        sf_run_guest_ms(20); sf_make_layer(mon, all_ok);
+        sf_run_guest_ms(20);
+        if (!sf_make_layer(mon, all_ok) || sf_anchor_declare(&err) < 0) {
+            error_free(err); err = NULL; *all_ok = false; g_free(exp); return;
+        }
+        a_up = sf_active;
+        up_leg = sf_make_hot_layers(mon, all_ok, 2);
+        dst = sf_active;
+        for (uint32_t i = 0; i < SF_ST_WATCH; i++) {
+            exp[i] = sf_rd32(SF_ST_BASE + (hwaddr)i * SF_ST_PAGE);
+        }
+        lo_leg = sf_make_hot_layers(mon, all_ok, 6);
+        if (sf_anchor_declare(&err) < 0) {
+            error_free(err); err = NULL; *all_ok = false; g_free(exp); return;
+        }
+        a_lo = sf_active;
+        sf_make_hot_layers(mon, all_ok, 3);
+        sf_run_guest_ms(20);
+        sf_snap_delta_restore(dst->id, &err); error_free(err); err = NULL;
+        cr = sf_restore_last_cross();
+        ok = (sf_count_mismatch(exp, SF_ST_WATCH) == 0) && up_leg > 0 &&
+             up_leg < lo_leg &&
+             cr->anchor_id == (int)a_up->id && cr->enum_slots == up_leg;
+        snprintf(buf, sizeof(buf), "%s: anchor=%d want_up=%u (lo=%u) "
+                 "enum_slots=%zu want=%zu lo_leg=%zu cost=%zu lca_cost=%zu wrong=%u",
+                 ok ? "the upper anchor is nearer" : "BUG", cr->anchor_id,
+                 a_up->id, a_lo->id, cr->enum_slots, up_leg, lo_leg,
+                 cr->cost, cr->lca_cost, sf_count_mismatch(exp, SF_ST_WATCH));
+        report(mon, all_ok, "H10 between two anchors, cheaper one is above", ok, buf);
+
+        /* H11: cheapest, not nearest. The lower anchor is ONE layer below the
+         * target but that layer holds a whole working set; the upper one is
+         * four layers above, across layers the guest never ran through, so its
+         * leg is empty and its divergence set is the same working set. Cost
+         * decides: |div| + 0 beats |div| + one working set, even though the
+         * loser is the nearer anchor by every layer count. */
+        if (!sf_snap_root(mon, NULL)) { *all_ok = false; g_free(exp); return; }
+        sf_run_guest_ms(20); sf_make_layer(mon, all_ok);
+        sf_run_guest_ms(20);
+        if (!sf_make_layer(mon, all_ok) || sf_anchor_declare(&err) < 0) {
+            error_free(err); err = NULL; *all_ok = false; g_free(exp); return;
+        }
+        a_up = sf_active;
+        up_leg = 0;
+        for (int k = 0; k < 4; k++) {           /* cold layers: the guest is stopped */
+            SfSnapNode *c = sf_make_layer(mon, all_ok);
+            if (!c) { *all_ok = false; g_free(exp); return; }
+            up_leg += c->ram.n_pages;
+        }
+        dst = sf_active;                        /* the target: last of the cold run */
+        for (uint32_t i = 0; i < SF_ST_WATCH; i++) {
+            exp[i] = sf_rd32(SF_ST_BASE + (hwaddr)i * SF_ST_PAGE);
+        }
+        lo_leg = sf_make_hot_layers(mon, all_ok, 1);   /* one FAT layer below dst */
+        if (sf_anchor_declare(&err) < 0) {
+            error_free(err); err = NULL; *all_ok = false; g_free(exp); return;
+        }
+        a_lo = sf_active;                       /* the nearest anchor by layers */
+        sf_make_hot_layers(mon, all_ok, 3);
+        sf_run_guest_ms(20);
+        sf_snap_delta_restore(dst->id, &err); error_free(err); err = NULL;
+        cr = sf_restore_last_cross();
+        ok = (sf_count_mismatch(exp, SF_ST_WATCH) == 0) && lo_leg > up_leg &&
+             cr->anchor_id == (int)a_up->id && cr->enum_slots == up_leg;
+        snprintf(buf, sizeof(buf), "%s: anchor=%d want_up=%u (nearer lo=%u) "
+                 "enum_slots=%zu up_leg=%zu lo_leg=%zu cost=%zu lca_cost=%zu wrong=%u",
+                 ok ? "cheapest, not nearest" : "BUG", cr->anchor_id,
+                 a_up->id, a_lo->id, cr->enum_slots, up_leg, lo_leg,
+                 cr->cost, cr->lca_cost, sf_count_mismatch(exp, SF_ST_WATCH));
+        report(mon, all_ok, "H11 cheapest start beats the nearest anchor", ok, buf);
         g_free(exp);
     }
 

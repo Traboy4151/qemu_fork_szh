@@ -571,16 +571,52 @@ static bool sf_is_ancestor_or_self(const SfSnapNode *a, SfSnapNode *n)
     return n == a;
 }
 
-SfSnapNode *sf_anchor_for(SfSnapNode *dst)
+/* Slot entries the leg @from -> @to (exclusive) enumerates. @from is at or
+ * below @to on one path. */
+static size_t sf_leg_slots(SfSnapNode *from, const SfSnapNode *to)
 {
-    /* Shallowest first, so the first hit is the anchor CLOSEST to dst. */
+    size_t n = 0;
+
+    for (SfSnapNode *x = from; x && x != to; x = x->parent) {
+        n += x->ram.n_pages;
+    }
+    return n;
+}
+
+SfSnapNode *sf_anchor_pick(SfSnapNode *dst, SfSnapNode *src, SfSnapNode *L,
+                           size_t *cost, size_t *lca_cost)
+{
+    size_t lca = sf_leg_slots(src, L), best = lca;
+    SfSnapNode *pick = NULL;
+
+    /* ponytail: one walk per anchor, so a handful of anchors x chain depth
+     * additions (thousands, ~µs) against a restore measured in ms. Cache a
+     * per-node prefix sum over ram.n_pages if a chain ever makes this show up. */
     for (size_t i = 0; i < g_n_anchors; i++) {
-        if (g_anchors[i].node->depth >= dst->depth &&
-            sf_is_ancestor_or_self(dst, g_anchors[i].node)) {
-            return g_anchors[i].node;
+        SfSnapNode *a = g_anchors[i].node;
+        /* Anchors sit on the active root path and, once sf_anchor_check_target
+         * has passed, so does dst: every anchor is dst, an ancestor of it, or a
+         * descendant. Either way its divergence set covers src -> a in one
+         * pass; what is left is the leg between a and dst — below dst that leg
+         * needs a source per page from above L, above dst it carries its own. */
+        size_t c = g_anchors[i].n +
+                   (a->depth > dst->depth ? sf_leg_slots(a, dst)
+                                          : sf_leg_slots(dst, a));
+
+        /* A tie goes to the anchor (and among anchors to the shallowest, i.e.
+         * the first): the two sides count the same entries but not the same
+         * work per entry — a page off a divergence set costs one anchor_prev
+         * hop, a page off the A leg costs a walk up from L to its owner. It is
+         * also what makes coming back to an anchor pick the anchor when its
+         * divergence set happens to be exactly one layer's worth. */
+        if (c < best || (!pick && c == best)) {
+            best = c;
+            pick = a;
         }
     }
-    return NULL;
+    *cost = best;
+    *lca_cost = lca;
+    return pick;
 }
 
 int sf_anchor_check_target(SfSnapNode *dst, Error **errp)

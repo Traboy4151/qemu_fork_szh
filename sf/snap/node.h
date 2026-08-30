@@ -330,6 +330,8 @@ typedef struct SfCrossReadout {
     size_t a_pages;
     size_t anchor_pages;
     size_t enum_slots;
+    size_t cost;        /* what the chosen start point was estimated to cost */
+    size_t lca_cost;    /* and what the plain LCA walk would have cost */
 } SfCrossReadout;
 const SfCrossReadout *sf_restore_last_cross(void);
 

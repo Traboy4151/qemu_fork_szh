@@ -111,13 +111,15 @@ void sf_backing_forget(SfSnapNode *n);
 /* Declare the active node an anchor (control `A`). Only the active node can be
  * one: an anchor's divergence set is built by the writes that come after it. */
 int  sf_anchor_declare(Error **errp);
-/* The anchor a restore to @dst starts from: the shallowest live one that is
- * @dst or a DESCENDANT of it, i.e. the one closest to @dst from below. Its
- * divergence set stands in for the whole active -> anchor stretch in one pass,
- * leaving only anchor -> @dst to enumerate — skip-list semantics, so an anchor
- * only ever shortens the walk. An anchor above @dst is on the far side of the
- * work and never takes part. NULL = no anchor is below @dst. */
-SfSnapNode *sf_anchor_for(SfSnapNode *dst);
+/* The start point a restore to @dst (from @src, their LCA @L) should use: the
+ * cheapest of walking straight from @L and hopping onto any live anchor's
+ * divergence set — skip-list semantics, so take the cheapest route, whichever
+ * side of @dst the anchor is on. Cost is counted in slot entries: the
+ * divergence set copied whole, plus the leg still left to enumerate (anchor ->
+ * @dst for an anchor below, @dst -> anchor for one above). @cost gets the
+ * winner's, @lca_cost the plain walk's. NULL = walk from @L. */
+SfSnapNode *sf_anchor_pick(SfSnapNode *dst, SfSnapNode *src, SfSnapNode *L,
+                           size_t *cost, size_t *lca_cost);
 /* Refuse a restore that would strand an anchor (plan §7 fail-stop): moving onto
  * a branch that is not @dst's own path while an anchor at or above the LCA is
  * still live would leave that anchor's divergence set naming a branch nobody is
