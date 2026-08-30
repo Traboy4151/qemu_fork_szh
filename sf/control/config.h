@@ -120,6 +120,9 @@ typedef struct {
     char          fault_inject_replay_skip[256];   /* device-replay skip spec (sf_parse_restore_debug) */
     bool          fault_inject_cp_skip_tsc;
     bool          fault_inject_cp_skip_kvmclock;
+    bool          slot_thp;
+    bool          slot_populate;
+    bool          save_nt;
     bool          diff_unsure_only;
     bool          diff_stat;
     uint32_t      restore_delay_us;

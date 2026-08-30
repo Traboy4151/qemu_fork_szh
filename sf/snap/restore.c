@@ -20,6 +20,9 @@
  * Clean-room: no QEMU-Nyx code.
  */
 #include "qemu/osdep.h"
+#ifdef __x86_64__
+#include <immintrin.h>
+#endif
 #include "qapi/error.h"
 #include "qemu/thread.h"
 #include "qemu/bitmap.h"
@@ -680,13 +683,34 @@ SfSnapNode *sf_snap_build_diff(SfSnapNode *parent, bool activate,
             i += nb;
         }
     } else {
+        bool nt = false;
+#ifdef __x86_64__
+        nt = sf_config()->save_nt;
+#endif
         for (size_t i = 0; i < nk; i++) {
             uint8_t *host = sf_pidx_to_host(pidx[i]);
 
-            if (host) {
-                memcpy(node->ram.data + i * psize, host, psize);
+            if (!host) {
+                continue;
             }
+#ifdef __x86_64__
+            if (nt) {
+                sf_copy_nt(node->ram.data + i * psize, host, psize);
+                continue;
+            }
+#endif
+            memcpy(node->ram.data + i * psize, host, psize);
         }
+#ifdef __x86_64__
+        if (nt) {
+            /* NT stores are weakly ordered: fence before anything may read the
+             * copies back — the Bloom build below, a later restore from this
+             * store, a promote's pwrite of it. Missing this = silently stale
+             * snapshot pages, worse than a crash (same reason as the apply-side
+             * fence in sf/track/tracker.c). */
+            _mm_sfence();
+        }
+#endif
     }
     g_free(pidx);
     sf_bloom_build(node);
@@ -1233,11 +1257,11 @@ int sf_snap_save_diff(const char *persist_dir,
         tc = sf_now_ns();
         fprintf(stderr,
                 "sf-time: snapshot diff plan=%.1fus memcmp=%.1fus save=%.1fus "
-                "rebase=%.1fus device=%.1fus "
+                "rebase=%.1fus device=%.1fus slots_reused=%u "
                 "(diff=%u pages, device mblocks=%zu gets=%zu posts=%zu)\n",
                 diff_t.plan_ns / 1000.0, diff_t.memcmp_ns / 1000.0,
                 diff_t.save_ns / 1000.0, diff_t.rebase_ns / 1000.0,
-                (tc - tb) / 1000.0,
+                (tc - tb) / 1000.0, sf_slots_last_reused(),
                 node->ram.n_pages, node->dev.tables.n_mblocks,
                 node->dev.tables.n_gets, node->dev.tables.n_posts);
     }

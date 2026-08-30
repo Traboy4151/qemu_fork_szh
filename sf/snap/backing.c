@@ -7,6 +7,8 @@
 #include "qemu/osdep.h"
 #include "qapi/error.h"
 #include "qemu/error-report.h"
+#include "qemu/madvise.h"
+#include "sf/control/config.h"
 #include "qemu/queue.h"
 #include "sf/snap/node.h"
 #include "sf/snap/backing.h"
@@ -36,6 +38,9 @@ typedef struct {
 } SfSlotSeg;
 static SfSlotSeg *g_segs;
 static uint32_t   g_n_segs, g_segs_cap;
+/* Allocation high water and how much of the LAST allocation came from below it
+ * (i.e. backfilled a gap a delete left). Read out per snapshot as slots_reused. */
+static uint32_t   g_slot_hwm, g_last_reused;
 
 /* page_of / anchor_prev, indexed by slot - N (root slots answer by identity and
  * are never stored). Grown to the allocator's high water. */
@@ -158,6 +163,7 @@ void sf_slots_destroy(void)
     g_free(g_segs);
     g_segs = NULL;
     g_n_segs = g_segs_cap = 0;
+    g_slot_hwm = g_last_reused = 0;
     g_free(g_page_of);
     g_page_of = NULL;
     g_free(g_anchor_prev);
@@ -199,9 +205,22 @@ static uint32_t sf_seg_lower(uint32_t s)
     return lo;
 }
 
+/* Slots per huge page: every store starts on one, so its first fault can take a
+ * whole 2 MiB instead of walking the leading partial block 4 KiB at a time. N is
+ * whatever guest RAM happens to be, so without this the diff slots start off by
+ * ~half a huge page and every store pays ~512 small faults. The gap this leaves
+ * is address space plus 8 B per skipped slot in page_of/anchor_prev. */
+static uint32_t sf_slot_align(void)
+{
+    size_t psize = qemu_real_host_page_size();
+
+    return psize < (2u << 20) ? (uint32_t)((2u << 20) / psize) : 1u;
+}
+
 uint32_t sf_slots_alloc(SfSnapNode *owner, uint32_t n)
 {
-    uint32_t cur = (uint32_t)g_n_pages;   /* root owns [0,N) */
+    uint32_t align = sf_slot_align();
+    uint32_t cur = ROUND_UP((uint32_t)g_n_pages, align);   /* root owns [0,N) */
     uint32_t at = 0;
 
     if (!g_slot_va || !n) {
@@ -210,10 +229,10 @@ uint32_t sf_slots_alloc(SfSnapNode *owner, uint32_t n)
     /* First fit over the gaps between live ranges. Ranges are few (one per
      * node), so the scan is cheaper than a second free-list to keep in sync. */
     for (at = 0; at < g_n_segs; at++) {
-        if (g_segs[at].s0 - cur >= n) {
+        if (g_segs[at].s0 >= cur && g_segs[at].s0 - cur >= n) {
             break;
         }
-        cur = g_segs[at].s0 + g_segs[at].n;
+        cur = MAX(cur, ROUND_UP(g_segs[at].s0 + g_segs[at].n, align));
     }
     if (cur > g_slot_cap || g_slot_cap - cur < n) {
         return SF_SLOT_NONE;
@@ -222,6 +241,8 @@ uint32_t sf_slots_alloc(SfSnapNode *owner, uint32_t n)
         g_segs_cap = g_segs_cap ? g_segs_cap * 2 : 64;
         g_segs = g_renew(SfSlotSeg, g_segs, g_segs_cap);
     }
+    g_last_reused = cur < g_slot_hwm ? MIN(n, g_slot_hwm - cur) : 0;
+    g_slot_hwm = MAX(g_slot_hwm, cur + n);
     memmove(&g_segs[at + 1], &g_segs[at], (g_n_segs - at) * sizeof(*g_segs));
     g_segs[at].s0 = cur;
     g_segs[at].n = n;
@@ -229,6 +250,11 @@ uint32_t sf_slots_alloc(SfSnapNode *owner, uint32_t n)
     g_n_segs++;
     sf_slot_arrays_grow(cur + n);
     return cur;
+}
+
+uint32_t sf_slots_last_reused(void)
+{
+    return g_last_reused;
 }
 
 void sf_slots_free(uint32_t s0, uint32_t n)
@@ -280,8 +306,23 @@ static uint8_t *sf_slots_map(uint32_t s0, uint32_t n, int prot, int flags,
 
 uint8_t *sf_slots_map_anon(uint32_t s0, uint32_t n, Error **errp)
 {
-    return sf_slots_map(s0, n, PROT_READ | PROT_WRITE,
-                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0, errp);
+    uint8_t *p = sf_slots_map(s0, n, PROT_READ | PROT_WRITE,
+                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0, errp);
+
+    size_t bytes = (size_t)n * qemu_real_host_page_size();
+
+    /* THP over the page copies: a store is written end to end the moment it is
+     * created, so one 2 MiB fault replaces 512 4 KiB ones — the fault machinery,
+     * not the copy, is what a save spends its time on. Guest RAM is a different
+     * mapping and is not touched by this: dirty tracking keeps its 4 KiB
+     * granularity. Advisory — a kernel with THP off just ignores it. */
+    if (p && sf_config()->slot_thp) {
+        qemu_madvise(p, bytes, QEMU_MADV_HUGEPAGE);
+    }
+    if (p && sf_config()->slot_populate) {
+        qemu_madvise(p, bytes, QEMU_MADV_POPULATE_WRITE);
+    }
+    return p;
 }
 
 uint8_t *sf_slots_map_file(uint32_t s0, uint32_t n, int fd, uint64_t off,

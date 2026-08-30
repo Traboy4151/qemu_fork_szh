@@ -648,7 +648,7 @@ static bool sf_apply_nt(void)
     return sf_config()->apply_nt;
 }
 
-static void sf_copy_nt(void *dst, const uint8_t *src, size_t bytes)
+void sf_copy_nt(void *dst, const uint8_t *src, size_t bytes)
 {
     /* bytes is a multiple of the (power-of-two ≥ 64) page size and dst is
      * page-aligned, so 16B-aligned movntdq never faults and there is no tail. */

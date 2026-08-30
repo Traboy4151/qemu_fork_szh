@@ -61,6 +61,9 @@ uint8_t *sf_pidx_to_host(uint32_t p);   /* live guest page; NULL if out of range
  * is exhausted. Freeing also drops the range's mapping back to PROT_NONE. */
 uint32_t sf_slots_alloc(SfSnapNode *owner, uint32_t n);
 void     sf_slots_free(uint32_t s0, uint32_t n);
+/* Slots the last sf_slots_alloc took from below the allocation high water — i.e.
+ * backfilled into a range a delete gave back. 0 = it grew the high water. */
+uint32_t sf_slots_last_reused(void);
 /* Map a store's page payload into its slot range. anon = writable; file = the
  * PROT_READ MAP_PRIVATE view of @fd at @off (方案Y: writes go by pwrite). */
 uint8_t *sf_slots_map_anon(uint32_t s0, uint32_t n, Error **errp);

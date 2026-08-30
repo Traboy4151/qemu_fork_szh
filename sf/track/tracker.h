@@ -157,6 +157,13 @@ void sf_track_end(void);
 
 void sf_track_drain(void);                        /* ring/scan → flat note_batch (wp-cold: arena doorbell) */
 const SfRestorePlan *sf_track_plan(void *target); /* live-dirty rollback plan */
+#ifdef __x86_64__
+/* Non-temporal page copy: streaming stores skip the destination's write-allocate
+ * RFO read. Both the restore apply (track.apply_nt) and the save (snap.save_nt)
+ * copy into memory this thread never reads back. @bytes is a page multiple and
+ * @dst is page-aligned. */
+void sf_copy_nt(void *dst, const uint8_t *src, size_t bytes);
+#endif
 void sf_track_apply(const SfPlanPage *pages, size_t n);  /* memcpy; threads auto by affinity, track.apply_threads=1|2 overrides */
 uint64_t sf_track_last_apply_bg_cpu_ns(void); /* bg-thread CPU of last apply (0=single) */
 size_t sf_track_after_restore(void *target);      /* per-mode reset policy; #reprotect */
