@@ -749,6 +749,27 @@ static SfSnapNode *sf_make_layer(Monitor *mon, bool *all_ok)
     return n;
 }
 
+/* @n more layers, each with a guest slice in front of it so it really stores the
+ * working set. Returns the slots those layers hold — i.e. exactly what a leg
+ * enumerating them reads out (`enum_slots`), which is what the anchor start rule
+ * is there to keep small. */
+static size_t sf_make_hot_layers(Monitor *mon, bool *all_ok, unsigned n)
+{
+    size_t slots = 0;
+
+    for (unsigned k = 0; k < n; k++) {
+        SfSnapNode *l;
+
+        sf_run_guest_ms(2);
+        l = sf_make_layer(mon, all_ok);
+        if (!l) {
+            return slots;
+        }
+        slots += l->ram.n_pages;
+    }
+    return slots;
+}
+
 /* @root_dir NULL = anonymous root (most cases); a temp dir = file-backed, for
  * the persist/cold-start cases that need a root.ram on disk. */
 static bool sf_snap_root(Monitor *mon, const char *root_dir)
@@ -1123,7 +1144,7 @@ static void sf_selftest_snap(Monitor *mon, bool *all_ok)
         sf_run_guest_ms(20); sf_make_layer(mon, all_ok);
         sf_run_guest_ms(20);
         sf_snap_delta_restore(a1->id, &err); error_free(err); err = NULL;
-        used = sf_restore_last_anchor_pages();
+        used = sf_restore_last_cross()->anchor_pages;
         ok = (sf_count_mismatch(exp, SF_ST_WATCH) == 0) && used > 0;
         snprintf(buf, sizeof(buf), "%s: anchor_pages=%zu wrong=%u",
                  ok ? "back on the anchor's values" : "BUG",
@@ -1152,9 +1173,9 @@ static void sf_selftest_snap(Monitor *mon, bool *all_ok)
             sf_run_guest_ms(20);
             sf_snap_delta_restore(a2->id, &err); error_free(err); err = NULL;
             ok2 = (sf_count_mismatch(exp2, SF_ST_WATCH) == 0) &&
-                  sf_restore_last_anchor_pages() > 0;
+                  sf_restore_last_cross()->anchor_pages > 0;
             snprintf(buf, sizeof(buf), "%s: anchor_pages=%zu wrong=%u anchors=%zu",
-                     ok2 ? "deep anchor" : "BUG", sf_restore_last_anchor_pages(),
+                     ok2 ? "deep anchor" : "BUG", sf_restore_last_cross()->anchor_pages,
                      sf_count_mismatch(exp2, SF_ST_WATCH), sf_anchor_count());
             report(mon, all_ok, "H2 anchor restore (nested, deep)", ok2, buf);
             g_free(exp2);
@@ -1170,10 +1191,10 @@ static void sf_selftest_snap(Monitor *mon, bool *all_ok)
         sf_run_guest_ms(20);
         sf_snap_delta_restore(a1->id, &err); error_free(err); err = NULL;
         ok = (sf_count_mismatch(exp, SF_ST_WATCH) == 0) &&
-             sf_restore_last_anchor_pages() > 0 && sf_anchor_count() == 1;
+             sf_restore_last_cross()->anchor_pages > 0 && sf_anchor_count() == 1;
         snprintf(buf, sizeof(buf), "%s: anchor_pages=%zu wrong=%u anchors_left=%zu",
                  ok ? "shallow anchor, deep one degraded" : "BUG",
-                 sf_restore_last_anchor_pages(),
+                 sf_restore_last_cross()->anchor_pages,
                  sf_count_mismatch(exp, SF_ST_WATCH), sf_anchor_count());
         report(mon, all_ok, "H3 anchor restore (back past a nested anchor)", ok, buf);
 
@@ -1191,6 +1212,132 @@ static void sf_selftest_snap(Monitor *mon, bool *all_ok)
             report(mon, all_ok, "H-neg off-path restore under a live anchor",
                    stopped, buf);
         }
+        g_free(exp);
+    }
+
+    /* ---- Case H4/H5/H6 (plan 2026-08-29-03 §7 R4, skip-list start rule): a
+     * restore starts from the anchor CLOSEST BELOW the target, never from one
+     * above it. An anchor above the target sits on the far side of the work:
+     * starting there makes the walk enumerate the whole anchor->target stretch
+     * it exists to skip (T9 measured 4.4x on active-1). Coming back to an anchor
+     * itself is the case where that stretch is empty. Three shapes, each with a
+     * different wrong rule to catch: starting above the target (H4), starting at
+     * the deepest anchor instead of the closest one (H5), and letting an anchor
+     * that is nowhere near the target take part at all (H6). ---- */
+    {
+        uint32_t *exp = g_new(uint32_t, SF_ST_WATCH);
+        const SfCrossReadout *cr;
+        SfSnapNode *a1, *a2, *dst, *top;
+        size_t want;
+        bool ok;
+
+        /* H4: one shallow anchor at root+2, target = active-1. The anchor is
+         * above the target, so it takes no part and the only leg is the single
+         * layer between target and active. */
+        if (!sf_snap_root(mon, NULL)) { *all_ok = false; g_free(exp); return; }
+        sf_run_guest_ms(20); sf_make_layer(mon, all_ok);
+        sf_run_guest_ms(20);
+        if (!sf_make_layer(mon, all_ok) || sf_anchor_declare(&err) < 0) {
+            monitor_printf(mon, "sf: selftest[H4]: anchor declare FAILED: %s\n",
+                           err ? error_get_pretty(err) : "no node");
+            error_free(err); err = NULL;
+            *all_ok = false;
+            g_free(exp);
+            return;
+        }
+        sf_make_hot_layers(mon, all_ok, 30);
+        dst = sf_active;                       /* the restore target: active-1 */
+        for (uint32_t i = 0; i < SF_ST_WATCH; i++) {
+            exp[i] = sf_rd32(SF_ST_BASE + (hwaddr)i * SF_ST_PAGE);
+        }
+        sf_run_guest_ms(20);                   /* a full working set on top */
+        top = sf_make_layer(mon, all_ok);
+        if (!top) { *all_ok = false; g_free(exp); return; }
+        want = top->ram.n_pages;
+        sf_run_guest_ms(20);
+        sf_snap_delta_restore(dst->id, &err); error_free(err); err = NULL;
+        cr = sf_restore_last_cross();
+        ok = (sf_count_mismatch(exp, SF_ST_WATCH) == 0) && want > 0 &&
+             cr->anchor_id == -1 && cr->t_pages == 0 && cr->enum_slots == want;
+        snprintf(buf, sizeof(buf), "%s: anchor=%d enum_slots=%zu want=%zu "
+                 "t_pages=%zu wrong=%u",
+                 ok ? "one layer, no anchor" : "BUG", cr->anchor_id,
+                 cr->enum_slots, want, cr->t_pages,
+                 sf_count_mismatch(exp, SF_ST_WATCH));
+        report(mon, all_ok, "H4 anchor above target takes no part", ok, buf);
+
+        /* H5: three anchors, target between the shallowest and the other two.
+         * The start point must be a2 — the closest anchor BELOW the target —
+         * and exactly the a2->target stretch may be enumerated. */
+        if (!sf_snap_root(mon, NULL)) { *all_ok = false; g_free(exp); return; }
+        sf_run_guest_ms(20); sf_make_layer(mon, all_ok);
+        sf_run_guest_ms(20);
+        if (!sf_make_layer(mon, all_ok) || sf_anchor_declare(&err) < 0) {
+            error_free(err); err = NULL; *all_ok = false; g_free(exp); return;
+        }
+        a1 = sf_active;                        /* anchor ABOVE the target */
+        sf_make_hot_layers(mon, all_ok, 6);    /* longer than the a2 stretch, so
+                                                * starting at a1 also shows up in
+                                                * enum_slots, not just in the id */
+        dst = sf_active;                       /* the restore target */
+        for (uint32_t i = 0; i < SF_ST_WATCH; i++) {
+            exp[i] = sf_rd32(SF_ST_BASE + (hwaddr)i * SF_ST_PAGE);
+        }
+        want = sf_make_hot_layers(mon, all_ok, 4);   /* the a2->target stretch */
+        if (sf_anchor_declare(&err) < 0) {
+            error_free(err); err = NULL; *all_ok = false; g_free(exp); return;
+        }
+        a2 = sf_active;                        /* closest anchor BELOW target */
+        sf_make_hot_layers(mon, all_ok, 3);
+        if (sf_anchor_declare(&err) < 0) {     /* a3: deeper still */
+            error_free(err); err = NULL; *all_ok = false; g_free(exp); return;
+        }
+        sf_make_hot_layers(mon, all_ok, 3);
+        sf_run_guest_ms(20);
+        sf_snap_delta_restore(dst->id, &err); error_free(err); err = NULL;
+        cr = sf_restore_last_cross();
+        /* anchor_pages is a read-out, not a verdict: this chain rewrites the
+         * same working set every layer, so the a2->target stretch already
+         * claims every page the divergence set would have. H/H2/H3 are where
+         * the set itself is under test. */
+        ok = (sf_count_mismatch(exp, SF_ST_WATCH) == 0) && want > 0 &&
+             cr->anchor_id == (int)a2->id && cr->enum_slots == want;
+        snprintf(buf, sizeof(buf), "%s: anchor=%d want_a2=%u (a1=%u) "
+                 "enum_slots=%zu want=%zu anchor_pages=%zu wrong=%u",
+                 ok ? "closest anchor below" : "BUG", cr->anchor_id, a2->id,
+                 a1->id, cr->enum_slots, want, cr->anchor_pages,
+                 sf_count_mismatch(exp, SF_ST_WATCH));
+        report(mon, all_ok, "H5 start from the closest anchor below", ok, buf);
+
+        /* H6: the target is ABOVE an anchor. The anchor is then a skip-list hop:
+         * everything below it comes off its divergence set, and the only thing
+         * enumerated is the anchor's own layer — not the whole active->target
+         * chain, which is what a rule that only ever looked upward would walk. */
+        if (!sf_snap_root(mon, NULL)) { *all_ok = false; g_free(exp); return; }
+        sf_run_guest_ms(20);
+        top = sf_make_layer(mon, all_ok);      /* the restore target: root+1 */
+        if (!top) { *all_ok = false; g_free(exp); return; }
+        for (uint32_t i = 0; i < SF_ST_WATCH; i++) {
+            exp[i] = sf_rd32(SF_ST_BASE + (hwaddr)i * SF_ST_PAGE);
+        }
+        sf_run_guest_ms(20);
+        if (!sf_make_layer(mon, all_ok) || sf_anchor_declare(&err) < 0) {
+            error_free(err); err = NULL; *all_ok = false; g_free(exp); return;
+        }
+        a2 = sf_active;                        /* the anchor, one below target */
+        want = a2->ram.n_pages;                /* its own layer, and no more */
+        sf_make_hot_layers(mon, all_ok, 5);
+        sf_run_guest_ms(20);
+        sf_snap_delta_restore(top->id, &err); error_free(err); err = NULL;
+        cr = sf_restore_last_cross();
+        ok = (sf_count_mismatch(exp, SF_ST_WATCH) == 0) && want > 0 &&
+             cr->anchor_id == (int)a2->id && cr->enum_slots == want;
+        snprintf(buf, sizeof(buf), "%s: anchor=%d want=%u enum_slots=%zu "
+                 "want_slots=%zu anchor_pages=%zu wrong=%u",
+                 ok ? "skipped down to the anchor" : "BUG", cr->anchor_id,
+                 a2->id, cr->enum_slots, want, cr->anchor_pages,
+                 sf_count_mismatch(exp, SF_ST_WATCH));
+        report(mon, all_ok, "H6 target above an anchor skips to it", ok, buf);
         g_free(exp);
     }
 

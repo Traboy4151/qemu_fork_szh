@@ -573,9 +573,10 @@ static bool sf_is_ancestor_or_self(const SfSnapNode *a, SfSnapNode *n)
 
 SfSnapNode *sf_anchor_for(SfSnapNode *dst)
 {
-    for (size_t i = g_n_anchors; i-- > 0; ) {
-        if (g_anchors[i].node->depth <= dst->depth &&
-            sf_is_ancestor_or_self(g_anchors[i].node, dst)) {
+    /* Shallowest first, so the first hit is the anchor CLOSEST to dst. */
+    for (size_t i = 0; i < g_n_anchors; i++) {
+        if (g_anchors[i].node->depth >= dst->depth &&
+            sf_is_ancestor_or_self(dst, g_anchors[i].node)) {
             return g_anchors[i].node;
         }
     }

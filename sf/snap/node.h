@@ -319,9 +319,19 @@ SfSnapNode *sf_snap_build_diff(SfSnapNode *parent, bool activate,
                                /* collect ∪ HOT → non-root diff node (RAM only);
                                 * activate=re-baseline tracker to the new node */
 int   sf_snap_delta_restore(uint32_t dst_id, Error **errp);  /* RAM delta-restore (no device/clock) */
-/* Read-out: pages the last cross restore took off an anchor's divergence set
- * (0 = it enumerated the LCA legs). Tells R3 from R4. */
-size_t sf_restore_last_anchor_pages(void);
+/* Read-out of the last cross restore. Always kept, not just under timing: it is
+ * how the selftest tells the R3 divergence-set pass from R4 leg enumeration and
+ * checks WHERE the walk started. @anchor_id is the anchor it actually started
+ * from (-1 = none), @enum_slots the slot entries the two legs read out (before
+ * dedup) — the cost the anchor is there to skip. */
+typedef struct SfCrossReadout {
+    int    anchor_id;
+    size_t t_pages;
+    size_t a_pages;
+    size_t anchor_pages;
+    size_t enum_slots;
+} SfCrossReadout;
+const SfCrossReadout *sf_restore_last_cross(void);
 
 /* ---- selftest fault injection (test-only; production never calls these) ----
  * Each forces the RAM diff/delta machinery down a wrong path so a correctness

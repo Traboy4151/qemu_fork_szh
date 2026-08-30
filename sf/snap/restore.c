@@ -786,47 +786,50 @@ static void sf_src_stat_pages(SfSnapNode *dst, const SfPlanPage *pages, size_t n
  * differs, i.e. when it is live-dirty or when some node strictly below L owns
  * it. Two shapes:
  *
- *   R3 回锚 — dst has an anchor at or above it. Its divergence set already
- *     names every page written since, so the whole src side costs |diverged|
- *     copies with no enumeration of the chain: for each page, the version the
- *     anchor sees is one anchor_prev hop away (one more per anchor level in
- *     between). The dst side is the leg dst -> anchor, empty in the common case
- *     where dst IS the anchor.
- *   R4 回任意节点 — no anchor covers dst, so both legs are enumerated:
- *     T leg  dst -> L: the first node from dst upward that owns p is what dst
- *            sees. None of them is on the root->src chain, so every page it
- *            enumerates really does differ.
- *     A leg  src -> L: what dst sees sits at or above L, found by walking up
- *            from L — one Bloom test per level, a bsearch only where the filter
- *            says maybe.
- *   dirty  live-dirty pages neither side covered: both sides agree on the
+ *   T leg  dst -> L: the first node from dst upward that owns p is what dst
+ *          sees. None of them is on the root->src chain, so every page it
+ *          enumerates really does differ. Empty when dst is on the active path.
+ *   A leg  START -> L: what dst sees sits at or above L, found by walking up
+ *          from L — one Bloom test per level, a bsearch only where the filter
+ *          says maybe. START is src, unless an anchor shortens the walk.
+ *   anchor 回锚 — the anchor closest BELOW dst (sf_anchor_for) is a skip-list
+ *          hop: its divergence set already names every page written since, so
+ *          the src -> anchor stretch costs |diverged| copies instead of being
+ *          enumerated, each page's copy one anchor_prev hop away (one more per
+ *          anchor level in between). The A leg then covers only anchor -> dst,
+ *          which is empty when dst IS the anchor — the pure R3 case. An anchor
+ *          ABOVE dst would lengthen the walk instead of shortening it, so it
+ *          takes no part.
+ *   dirty  live-dirty pages nothing else covered: both sides agree on the
  *          version, only RAM is wrong.
  *
  * A `seen` bitmap makes it ONE copy per distinct page, and whoever claims a
- * page first is right: the dst side before the anchor rollback, the lower node
- * before the higher one.
+ * page first is right: the legs before the divergence set (only a leg knows
+ * which copy dst sees for a page written in the stretch it walks), the lower
+ * node before the higher one.
  *
  * Afterwards live RAM == dst and versions[] is dst's baseline.
  */
 typedef struct {
     size_t t_pages;       /* pages the dst-side leg claimed */
-    size_t a_pages;       /* pages the src-side leg claimed (R4) */
+    size_t a_pages;       /* pages the src-side leg claimed */
     size_t anchor_pages;  /* pages the anchor's divergence set claimed (R3) */
     size_t dirty_pages;   /* live-dirty pages nothing else had already claimed */
+    size_t enum_slots;    /* slot entries the two legs read out, before dedup */
     size_t up_steps;      /* R4: nodes the up-from-L walk tested */
     size_t ap_steps;      /* R3: anchor_prev hops */
     SfPlanPage *scratch;  /* the applied page set, kept for the A2 source split */
     size_t n;
 } SfCrossStat;
 
-/* How many pages the last cross restore took off an anchor's divergence set
- * (0 = it enumerated the legs instead). Always kept, not just under timing: it
- * is how the selftest tells R3 from R4, and it costs one store per restore. */
-static size_t g_last_anchor_pages;
+/* Read-out of the last cross restore (node.h). Kept unconditionally: a handful
+ * of stores per restore, and the selftest reads it to tell the divergence-set
+ * pass from leg enumeration and to check where the walk started. */
+static SfCrossReadout g_last_cross;
 
-size_t sf_restore_last_anchor_pages(void)
+const SfCrossReadout *sf_restore_last_cross(void)
 {
-    return g_last_anchor_pages;
+    return &g_last_cross;
 }
 
 /* Claim @p for this cross restore; false = some earlier leg already had it. */
@@ -868,24 +871,25 @@ static size_t sf_restore_apply_ram(SfSnapNode *dst, SfSnapNode *src,
 
     if (src == dst) {
         sf_track_apply(plan->pages, plan->n);   /* in-place fast path */
-        g_last_anchor_pages = 0;
+        g_last_cross = (SfCrossReadout){ .anchor_id = -1 };
         return plan->n;
     }
 
     L = sf_node_lca(src, dst);
-    /* The anchor a restore to dst can start from. sf_anchor_check_target has
-     * already refused the shapes where using one would strand it, so an anchor
-     * here is always at or above dst, i.e. the dst side is the leg dst->anchor. */
+    /* Skip-list start point: the anchor closest BELOW dst, if there is one. Its
+     * divergence set stands in for the whole src -> anchor stretch, so the only
+     * thing left to enumerate is anchor -> L. An anchor is always on the active
+     * root path, so having one means dst is too, i.e. L == dst and the dst-side
+     * leg is empty; coming back to the anchor itself leaves nothing at all. */
     anchor = sf_anchor_for(dst);
-    stop = anchor ? anchor : L;
+    stop = anchor ? anchor : src;
 
     cap = plan->n;
-    for (SfSnapNode *n = dst; n != stop; n = n->parent) { cap += n->ram.n_pages; }
+    for (SfSnapNode *n = dst; n != L; n = n->parent) { cap += n->ram.n_pages; }
+    for (SfSnapNode *n = stop; n != L; n = n->parent) { cap += n->ram.n_pages; }
     if (anchor) {
         diverged = sf_anchor_diverged(anchor, &n_diverged);
         cap += n_diverged;
-    } else {
-        for (SfSnapNode *n = src; n != L; n = n->parent) { cap += n->ram.n_pages; }
     }
     scratch = g_new(SfPlanPage, cap ? cap : 1);
 
@@ -899,8 +903,9 @@ static size_t sf_restore_apply_ram(SfSnapNode *dst, SfSnapNode *src,
     }
     bitmap_zero(g_cross_seen, nbits);
 
-    /* dst side: dst -> stop. First owner from dst upward IS what dst sees. */
-    for (SfSnapNode *n = dst; n != stop; n = n->parent) {
+    /* dst side: dst -> L. First owner from dst upward IS what dst sees. Empty
+     * whenever an anchor is in play (then dst is on the active path). */
+    for (SfSnapNode *n = dst; n != L; n = n->parent) {
         if (sf_node_inject_skipped(n)) {
             continue;   /* injection: this layer owns nothing, so it claims nothing */
         }
@@ -909,6 +914,7 @@ static size_t sf_restore_apply_ram(SfSnapNode *dst, SfSnapNode *src,
             uint32_t p = sf_slot_page_of(slot);
             uint8_t *host;
 
+            acc.enum_slots++;
             if (!sf_cross_page(p, &host) || !sf_cross_claim(p)) {
                 continue;
             }
@@ -920,8 +926,34 @@ static size_t sf_restore_apply_ram(SfSnapNode *dst, SfSnapNode *src,
         }
     }
 
+    /* src side leg: stop -> L. Without an anchor that is the whole src -> L; with
+     * one it is only the stretch above the anchor, the rest being the divergence
+     * set below. What dst sees is at or above L, so walk up from L. This leg
+     * runs BEFORE the divergence set: a page written in this stretch is also in
+     * the set, and only the leg knows which copy dst sees — the set's
+     * anchor_prev chase would stop at the anchor's copy instead. */
+    for (SfSnapNode *n = stop; n != L; n = n->parent) {
+        for (uint32_t i = 0; i < n->ram.n_pages; i++) {
+            uint32_t p = sf_slot_page_of(n->ram.s0 + i);
+            uint8_t *host;
+            SfVersion v;
+
+            acc.enum_slots++;
+            if (!sf_cross_page(p, &host) || !sf_cross_claim(p)) {
+                continue;
+            }
+            v = sf_version_walk(L, p, &acc.up_steps);
+            sf_version_set(p, v.slot);
+            scratch[ns].dst = host;
+            scratch[ns].src = sf_slot_page(v.slot);
+            ns++;
+            acc.a_pages++;
+        }
+    }
+
     if (anchor) {
-        /* R3: the divergence set is exactly the pages written since the anchor. */
+        /* R3: the divergence set is exactly the pages written since the anchor;
+         * whatever the leg above did not claim, the anchor and dst agree on. */
         for (size_t i = 0; i < n_diverged; i++) {
             uint32_t p = diverged[i];
             uint8_t *host;
@@ -935,25 +967,6 @@ static size_t sf_restore_apply_ram(SfSnapNode *dst, SfSnapNode *src,
             scratch[ns].src = sf_slot_page(v.slot);
             ns++;
             acc.anchor_pages++;
-        }
-    } else {
-        /* R4 A leg: src -> L. What dst sees is at or above L; walk up from L. */
-        for (SfSnapNode *n = src; n != L; n = n->parent) {
-            for (uint32_t i = 0; i < n->ram.n_pages; i++) {
-                uint32_t p = sf_slot_page_of(n->ram.s0 + i);
-                uint8_t *host;
-                SfVersion v;
-
-                if (!sf_cross_page(p, &host) || !sf_cross_claim(p)) {
-                    continue;
-                }
-                v = sf_version_walk(L, p, &acc.up_steps);
-                sf_version_set(p, v.slot);
-                scratch[ns].dst = host;
-                scratch[ns].src = sf_slot_page(v.slot);
-                ns++;
-                acc.a_pages++;
-            }
         }
     }
 
@@ -976,7 +989,11 @@ static size_t sf_restore_apply_ram(SfSnapNode *dst, SfSnapNode *src,
     }
 
     sf_track_apply(scratch, ns);
-    g_last_anchor_pages = acc.anchor_pages;
+    g_last_cross = (SfCrossReadout){
+        .anchor_id = anchor ? (int)anchor->id : -1,
+        .t_pages = acc.t_pages, .a_pages = acc.a_pages,
+        .anchor_pages = acc.anchor_pages, .enum_slots = acc.enum_slots,
+    };
     /* Anchors below dst (or off its path) are gone; the deepest surviving one
      * keeps only the pages still diverged from it. */
     sf_anchor_after_restore(dst);
@@ -1454,17 +1471,22 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
              * the restore line above keeps the field set the read-out scripts
              * parse. t/a = the two LCA legs (R4), anchor_pages = the divergence
              * set (R3), dirty_only = live-dirty pages nothing else had, copied
-             * = after dedup, up_steps = nodes the up-from-L walk tested,
-             * ap_steps = anchor_prev hops. anchor = the node R3 started from
-             * (-1 = none, i.e. this was R4). */
+             * = after dedup, enum_slots = slot entries both legs read out
+             * before dedup, up_steps = nodes the up-from-L walk tested,
+             * ap_steps = anchor_prev hops. anchor = the anchor the walk
+             * actually started from (-1 = none, i.e. both legs enumerated);
+             * read from the read-out, since the restore has already degraded
+             * every anchor below dst. */
             fprintf(stderr,
                     "sf-time: cross dst=%u src=%u lca_depth=%u anchor=%d "
                     "t_pages=%zu a_pages=%zu anchor_pages=%zu live_dirty=%zu "
-                    "dirty_only=%zu copied=%zu up_steps=%zu ap_steps=%zu\n",
+                    "dirty_only=%zu copied=%zu enum_slots=%zu up_steps=%zu "
+                    "ap_steps=%zu\n",
                     dst->id, src->id, sf_node_lca(src, dst)->depth,
-                    sf_anchor_for(dst) ? (int)sf_anchor_for(dst)->id : -1,
+                    sf_restore_last_cross()->anchor_id,
                     cross.t_pages, cross.a_pages, cross.anchor_pages, plan->n,
-                    cross.dirty_pages, cross.n, cross.up_steps, cross.ap_steps);
+                    cross.dirty_pages, cross.n, cross.enum_slots,
+                    cross.up_steps, cross.ap_steps);
         }
         if (sf_config()->mmu_stats) {   /* hugepage vs 4K diagnostic */
             sf_kvm_vm_pagestats_dump(src == dst ? "inplace" : "cross");
