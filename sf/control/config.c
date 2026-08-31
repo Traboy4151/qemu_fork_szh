@@ -239,6 +239,9 @@ static SfCfgItem sf_cfg_table[] = {
     { .key = "perf.restore_time", .type = SF_T_BOOL, .def = "0", .runtime = true,
       .dst = &sf_cfg.restore_time,
       .help = "the sf-time: line per restore/save plus its sub-buckets; also the one switch that opens the PMC groups, and only on the first timed restore that runs on a vCPU thread (a cold-start's boot restore is deliberately too early)" },
+    { .key = "perf.rusage", .type = SF_T_BOOL, .def = "0", .runtime = true,
+      .dst = &sf_cfg.rusage,
+      .help = "needs perf.restore_time: append minflt= (minor faults taken) and rss_kb= (net resident-set change) to every save/restore sf-time line. The engine reads getrusage + /proc/self/statm on both sides of the operation, outside its timing brackets, so the sampling lands in no bucket. Off = neither read happens and neither field is printed" },
 
     /* ---- shm.*: the sf-shm window — persistent segment (layout descriptor,
      * guest self-description, persistent experiment zone) + temporary segment

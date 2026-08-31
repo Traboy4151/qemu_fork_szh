@@ -137,6 +137,7 @@ typedef struct {
     bool          guest_pmc;
     bool          stall_pmc;
     bool          restore_time;        /* the sf-time: line + the PMC groups */
+    bool          rusage;              /* + minflt/rss_kb per op on the sf-time line */
 
     /* shm.* / dump.* / offer.* / vm.* */
     bool          shm_fault_inject_no_remap;

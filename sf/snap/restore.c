@@ -23,6 +23,7 @@
 #ifdef __x86_64__
 #include <immintrin.h>
 #endif
+#include <sys/resource.h>   /* getrusage: perf.rusage 的 minflt(观测面自报,D28) */
 #include "qapi/error.h"
 #include "qemu/thread.h"
 #include "qemu/bitmap.h"
@@ -60,6 +61,51 @@ static uint64_t sf_now_ns(void)
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+/* ---- 每操作的内存足迹(perf.rusage;观测面 = 引擎自报,D28)----
+ * `minflt` = 这一次 save/restore 期间 QEMU 进程新吃的次缺页(restore 把页搬回去时的 refault、
+ * save 新分配的影子页都在里面),`rss_kb` = 常驻集的净变化。两个读数一律取在**该操作全部时戳
+ * 之外**(第一个 sf_now_ns 之前、最后一个之后),所以采集自身不落进任何一个桶 —— 判决口径要的
+ * 是引擎附加开销,采集不能把它抬高(tools/sf/doc/usage/perf-metrics.md)。
+ * 旋钮关 = 一个 syscall 都不做、字段一个都不印(读的人看见字段就是真按了旋钮)。 */
+typedef struct { long minflt; long rss_kb; } SfMemStat;
+
+static SfMemStat sf_memstat_read(void)
+{
+    SfMemStat m = { 0, 0 };
+    struct rusage ru;
+    char buf[64];
+    int fd;
+
+    if (getrusage(RUSAGE_SELF, &ru) == 0) {
+        m.minflt = ru.ru_minflt;
+    }
+    /* 常驻集只有 /proc 说得出(getrusage 那边只有峰值 ru_maxrss,做不成差值)。statm 第二个数
+     * 就是 resident,单位是页。 */
+    fd = open("/proc/self/statm", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        ssize_t n = read(fd, buf, sizeof(buf) - 1);
+        unsigned long total, rss_pages;
+        if (n > 0) {
+            buf[n] = '\0';
+            if (sscanf(buf, "%lu %lu", &total, &rss_pages) == 2) {
+                m.rss_kb = (long)(rss_pages * qemu_real_host_page_size() / 1024);
+            }
+        }
+        close(fd);
+    }
+    return m;
+}
+
+/* 差值印成 sf-time 行尾那一小段;`on` 假 = 空串(字段不出现)。 */
+static void sf_memstat_fmt(char *out, size_t cap, bool on, SfMemStat a, SfMemStat b)
+{
+    if (!on) {
+        out[0] = '\0';
+        return;
+    }
+    snprintf(out, cap, " minflt=%ld rss_kb=%ld", b.minflt - a.minflt, b.rss_kb - a.rss_kb);
 }
 /* Absolute wall clock (epoch us). Puts every worker process's per-round samples
  * and the host-side perf/amd_df timelines on ONE axis: the relative axis rebuilt
@@ -1150,6 +1196,9 @@ int sf_snap_save_root(const char *persist_dir,
     Error *err = NULL;
     SfSnapNode *node;
     bool timing = sf_timing();
+    bool memstat = timing && sf_config()->rusage;
+    SfMemStat ma = {0}, mb = {0};
+    char mem_fields[64] = "";
     uint64_t ta = 0, tb = 0, tc = 0;
 
     /*
@@ -1160,6 +1209,7 @@ int sf_snap_save_root(const char *persist_dir,
      * E covers cross-sibling restore. delete() still protects the active node
      * and its ancestors.
      */
+        if (memstat) { ma = sf_memstat_read(); }
         if (timing) { ta = sf_now_ns(); }
         node = sf_snap_ram_root(sf_root_backing_dir(), &err);
         if (!node) {
@@ -1195,12 +1245,14 @@ int sf_snap_save_root(const char *persist_dir,
             for (size_t i = 0; i < node->dev.tables.n_mblocks; i++) {
                 mbytes += node->dev.tables.mblocks[i].size;
             }
+            if (memstat) { mb = sf_memstat_read(); }
+            sf_memstat_fmt(mem_fields, sizeof(mem_fields), memstat, ma, mb);
             fprintf(stderr,
                     "sf-time: snapshot root ram-shadow=%.1fus device=%.1fus "
-                    "(mblocks=%zu/%zuB gets=%zu posts=%zu)\n",
+                    "(mblocks=%zu/%zuB gets=%zu posts=%zu)%s\n",
                     (tb - ta) / 1000.0, (tc - tb) / 1000.0,
                     node->dev.tables.n_mblocks, mbytes,
-                    node->dev.tables.n_gets, node->dev.tables.n_posts);
+                    node->dev.tables.n_gets, node->dev.tables.n_posts, mem_fields);
         }
         monitor_printf(NULL, "sf: snapshot ok: root id=%u RAM shadowed; device %s "
                        "(mblocks=%zu gets=%zu posts=%zu)\n", node->id,
@@ -1217,6 +1269,9 @@ int sf_snap_save_diff(const char *persist_dir,
     Error *err = NULL;
     SfSnapNode *node;
     bool timing = sf_timing();
+    bool memstat = timing && sf_config()->rusage;
+    SfMemStat ma = {0}, mb = {0};
+    char mem_fields[64] = "";
     uint64_t tb = 0, tc = 0;
 
     if (!sf_active) {
@@ -1228,6 +1283,7 @@ int sf_snap_save_diff(const char *persist_dir,
      * T4's per-node refreeze. */
     uint64_t t0_tsc = (kvm_enabled() && current_cpu) ? sf_kvm_read_tsc(current_cpu) : 0;
 
+    if (memstat) { ma = sf_memstat_read(); }
     SfSnapDiffTiming diff_t = {0};
     node = sf_snap_build_diff(sf_active, true, persist_dir,
                               timing ? &diff_t : NULL, &err);
@@ -1255,15 +1311,17 @@ int sf_snap_save_diff(const char *persist_dir,
     }
     if (timing) {
         tc = sf_now_ns();
+        if (memstat) { mb = sf_memstat_read(); }
+        sf_memstat_fmt(mem_fields, sizeof(mem_fields), memstat, ma, mb);
         fprintf(stderr,
                 "sf-time: snapshot diff plan=%.1fus memcmp=%.1fus save=%.1fus "
                 "rebase=%.1fus device=%.1fus slots_reused=%u "
-                "(diff=%u pages, device mblocks=%zu gets=%zu posts=%zu)\n",
+                "(diff=%u pages, device mblocks=%zu gets=%zu posts=%zu)%s\n",
                 diff_t.plan_ns / 1000.0, diff_t.memcmp_ns / 1000.0,
                 diff_t.save_ns / 1000.0, diff_t.rebase_ns / 1000.0,
                 (tc - tb) / 1000.0, sf_slots_last_reused(),
                 node->ram.n_pages, node->dev.tables.n_mblocks,
-                node->dev.tables.n_gets, node->dev.tables.n_posts);
+                node->dev.tables.n_gets, node->dev.tables.n_posts, mem_fields);
     }
     monitor_printf(NULL, "sf: snapshot ok: %s id=%u diff=%u pages; device %s "
                    "(mblocks=%zu gets=%zu posts=%zu)\n",
@@ -1288,6 +1346,9 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
     size_t n;
     size_t reprotect_pages = 0;
     bool timing = sf_timing();
+    bool memstat = timing && sf_config()->rusage;
+    SfMemStat ma = {0}, mb = {0};
+    char mem_fields[64] = "";
     /* Wall buckets (throughput). Thread-CPU siblings for plan/ram/reprotect/restore
      * (cost attribution under preemption — plan 09-03 A1). device/cpusync/tsc
      * stay wall-only: short ioctl paths, not the bandwidth/contention story. */
@@ -1305,6 +1366,7 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
     SfHwCounts hw_guest = {0}, hw_rst = {0};   /* guest-run + restore-memcpy deltas */
     SfHwCounts hw_rst0 = {0};   /* restore memcpy: DRAM/L3/cross-CCX fill hierarchy */
 
+    if (memstat) { ma = sf_memstat_read(); }
     if (timing) {
         t0 = sf_now_ns();
         c0 = sf_now_thread_ns();
@@ -1459,6 +1521,8 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
     if (timing) {
         t_reprotect = sf_now_ns();
         c_reprotect = sf_now_thread_ns();
+        if (memstat) { mb = sf_memstat_read(); }
+        sf_memstat_fmt(mem_fields, sizeof(mem_fields), memstat, ma, mb);
         fprintf(stderr,
                 "sf-time: restore dst=%u kind=%s t_start=%" PRIu64 "us "
                 "plan=%.1fus plan_cpu=%.1fus "
@@ -1476,7 +1540,7 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
                 "guest_only_cpu=%" PRIu64 "us "
                 "g_insns=%" PRIu64 " g_cycles=%" PRIu64 " g_dram=%" PRIu64 " "
                 "a_aperf=%" PRIu64 " a_mperf=%" PRIu64 " "
-                "r_dram=%" PRIu64 " r_l3=%" PRIu64 " r_ccx=%" PRIu64 "\n",
+                "r_dram=%" PRIu64 " r_l3=%" PRIu64 " r_ccx=%" PRIu64 "%s\n",
                 dst->id, src == dst ? "inplace" : "cross", t_start_us,
                 (t1 - t0) / 1000.0, (c1 - c0) / 1000.0,
                 (t_drain - t_pre) / 1000.0, (t1 - t_drain) / 1000.0,
@@ -1493,7 +1557,7 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
                 halt_wait_us, halt_poll_us, guest_only_cpu_us,
                 hw_guest.insns, hw_guest.cycles, hw_guest.dram_fill,
                 hw_guest.aperf, hw_guest.mperf,
-                hw_rst.dram_fill, hw_rst.l3_fill, hw_rst.ccx_fill);
+                hw_rst.dram_fill, hw_rst.l3_fill, hw_rst.ccx_fill, mem_fields);
         if (src != dst) {
             /* Cross-node accounting (plan 2026-08-29-03 §7). Its own line so
              * the restore line above keeps the field set the read-out scripts
