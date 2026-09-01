@@ -311,7 +311,24 @@ typedef struct {
     uint64_t memcmp_ns;
     uint64_t save_ns;
     uint64_t rebase_ns;
+    /* save_ns split three ways (they sum to it): getting the destination memory
+     * (slot alloc + mmap + MADV_HUGEPAGE + MADV_POPULATE_WRITE, i.e. the kernel
+     * faulting and zeroing a range we are about to overwrite end to end), the
+     * page copies themselves, and the bookkeeping (page_of, Bloom, anchor_prev
+     * + every anchor's divergence set). */
+    uint64_t save_map_ns;
+    uint64_t save_copy_ns;
+    uint64_t save_acct_ns;
 } SfSnapDiffTiming;
+
+/* Optional out-param for the device-capture split of one snapshot: pulling the
+ * vmstate stream, preparsing it into the three replay tables, and the hot-profile
+ * check. Pass NULL when not timing. */
+typedef struct {
+    uint64_t grab_ns;
+    uint64_t preparse_ns;
+    uint64_t hot_ns;
+} SfSnapDevTiming;
 
 SfSnapNode *sf_snap_build_diff(SfSnapNode *parent, bool activate,
                                const char *persist_dir,

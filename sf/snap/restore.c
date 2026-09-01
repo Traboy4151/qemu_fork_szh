@@ -604,9 +604,12 @@ SfSnapNode *sf_snap_build_diff(SfSnapNode *parent, bool activate,
     const SfRestorePlan *plan;
     uint32_t *pidx;      /* this node's pages, dense index, ascending */
     size_t nk = 0;
-    /* Buckets: plan | memcmp | save | rebase (diff_stat is outside all four). */
+    /* Buckets: plan | memcmp | save | rebase (diff_stat is outside all four).
+     * save splits again into map | copy | acct — acct is the two stretches
+     * around the copy loop (page_of before it, Bloom + note_diff after). */
     uint64_t t_plan0 = 0, t_plan1 = 0, t_mc0 = 0, t_mc1 = 0;
     uint64_t t_save1 = 0, t_rebase1 = 0;
+    uint64_t t_map1 = 0, t_acct1 = 0, t_copy1 = 0;
 
     if (timing_out) {
         memset(timing_out, 0, sizeof(*timing_out));
@@ -701,11 +704,13 @@ SfSnapNode *sf_snap_build_diff(SfSnapNode *parent, bool activate,
         g_free(pidx);
         return NULL;
     }
+    if (timing) { t_map1 = sf_now_ns(); }
     /* page_of first: it is how every later reader (this function included)
      * turns one of this node's slots back into a page number. */
     for (size_t i = 0; i < nk; i++) {
         sf_slot_set_page_of(node->ram.s0 + (uint32_t)i, pidx[i]);
     }
+    if (timing) { t_acct1 = sf_now_ns(); }
     if (node->ram.backing == SF_BACKING_FILE) {
         /* 方案Y: index into the staging block; page payloads pwritev'd in
          * batches STRAIGHT FROM guest RAM (256 pages/syscall, NULL host = file
@@ -758,6 +763,7 @@ SfSnapNode *sf_snap_build_diff(SfSnapNode *parent, bool activate,
         }
 #endif
     }
+    if (timing) { t_copy1 = sf_now_ns(); }
     g_free(pidx);
     sf_bloom_build(node);
     /* R1 (plan 2026-08-29-03 §7): record each copy's anchor_prev, grow every
@@ -782,6 +788,9 @@ SfSnapNode *sf_snap_build_diff(SfSnapNode *parent, bool activate,
         timing_out->memcmp_ns = t_mc1 - t_mc0;
         timing_out->save_ns = t_save1 - t_mc1;
         timing_out->rebase_ns = t_rebase1 - t_save1;
+        timing_out->save_map_ns = t_map1 - t_mc1;
+        timing_out->save_copy_ns = t_copy1 - t_acct1;
+        timing_out->save_acct_ns = (t_acct1 - t_map1) + (t_save1 - t_copy1);
     }
     return node;
 }
@@ -1158,21 +1167,34 @@ int sf_snap_delta_restore(uint32_t dst_id, Error **errp)
  * unknown vmstate section (a build option pulling in another device, a QEMU
  * bump) is hopeless — refusing the snapshot is the context-free guard.
  */
-static int sf_snap_dev_capture(SfSnapNode *node, bool keep_stream, Error **errp)
+static int sf_snap_dev_capture(SfSnapNode *node, bool keep_stream,
+                               SfSnapDevTiming *timing_out, Error **errp)
 {
     Error *err = NULL;
     uint8_t *bytes;
     size_t len;
+    bool timing = timing_out != NULL;
+    uint64_t t0 = 0, t1 = 0, t2 = 0;
 
+    if (timing_out) {
+        memset(timing_out, 0, sizeof(*timing_out));
+        t0 = sf_now_ns();
+    }
     node->dev.have = false;
     if (sf_device_stream_capture(&bytes, &len, &err) < 0) {
         error_propagate_prepend(errp, err, "device stream capture failed: ");
         return -EIO;
     }
+    if (timing) { t1 = sf_now_ns(); }
     if (sf_preparse_stream(bytes, len, &node->dev.tables, &err) < 0) {
         g_free(bytes);
         error_propagate_prepend(errp, err, "device preparse failed: ");
         return -EIO;
+    }
+    if (timing) {
+        t2 = sf_now_ns();
+        timing_out->grab_ns = t1 - t0;
+        timing_out->preparse_ns = t2 - t1;
     }
     if (!sf_validate_hot_profile(NULL, &node->dev.tables)) {
         sf_replay_tables_destroy(&node->dev.tables);
@@ -1180,6 +1202,7 @@ static int sf_snap_dev_capture(SfSnapNode *node, bool keep_stream, Error **errp)
         error_setg(errp, "device hot-profile guard rejected the stream");
         return -EIO;
     }
+    if (timing) { timing_out->hot_ns = sf_now_ns() - t2; }
     if (keep_stream) {
         node->dev.stream = bytes;
         node->dev.stream_len = len;
@@ -1200,6 +1223,7 @@ int sf_snap_save_root(const char *persist_dir,
     SfMemStat ma = {0}, mb = {0};
     char mem_fields[64] = "";
     uint64_t ta = 0, tb = 0, tc = 0;
+    SfSnapDevTiming dev_t = {0};
 
     /*
      * T8: the tree is no longer restricted to a chain — save() may branch off
@@ -1217,7 +1241,7 @@ int sf_snap_save_root(const char *persist_dir,
             return -EIO;
         }
         if (timing) { tb = sf_now_ns(); }
-        if (sf_snap_dev_capture(node, true, &err) < 0) {   /* root keeps its stream */
+        if (sf_snap_dev_capture(node, true, timing ? &dev_t : NULL, &err) < 0) {   /* root keeps its stream */
             sf_node_destroy(node);   /* root teardown disarms the tracker */
             sf_blocks_destroy();
             sf_active = NULL;
@@ -1249,8 +1273,11 @@ int sf_snap_save_root(const char *persist_dir,
             sf_memstat_fmt(mem_fields, sizeof(mem_fields), memstat, ma, mb);
             fprintf(stderr,
                     "sf-time: snapshot root ram-shadow=%.1fus device=%.1fus "
+                    "dev_grab=%.1fus dev_preparse=%.1fus dev_hot=%.1fus "
                     "(mblocks=%zu/%zuB gets=%zu posts=%zu)%s\n",
                     (tb - ta) / 1000.0, (tc - tb) / 1000.0,
+                    dev_t.grab_ns / 1000.0, dev_t.preparse_ns / 1000.0,
+                    dev_t.hot_ns / 1000.0,
                     node->dev.tables.n_mblocks, mbytes,
                     node->dev.tables.n_gets, node->dev.tables.n_posts, mem_fields);
         }
@@ -1273,6 +1300,7 @@ int sf_snap_save_diff(const char *persist_dir,
     SfMemStat ma = {0}, mb = {0};
     char mem_fields[64] = "";
     uint64_t tb = 0, tc = 0;
+    SfSnapDevTiming dev_t = {0};
 
     if (!sf_active) {
         error_setg(errp, "sf_snap_save_diff: no active node (build root first)");
@@ -1295,7 +1323,7 @@ int sf_snap_save_diff(const char *persist_dir,
     if (timing) { tb = sf_now_ns(); }
     /* Keep the stock vmstate stream for every snapshot. It is the only data
      * needed to re-preparse this node after a later host promote/cold-start. */
-    if (sf_snap_dev_capture(node, true, &err) < 0) {
+    if (sf_snap_dev_capture(node, true, timing ? &dev_t : NULL, &err) < 0) {
         sf_node_destroy(node);
         error_propagate_prepend(errp, err, "sf_snap_save_diff: ");
         return -EIO;
@@ -1315,11 +1343,17 @@ int sf_snap_save_diff(const char *persist_dir,
         sf_memstat_fmt(mem_fields, sizeof(mem_fields), memstat, ma, mb);
         fprintf(stderr,
                 "sf-time: snapshot diff plan=%.1fus memcmp=%.1fus save=%.1fus "
-                "rebase=%.1fus device=%.1fus slots_reused=%u "
+                "save_map=%.1fus save_copy=%.1fus save_acct=%.1fus "
+                "rebase=%.1fus device=%.1fus "
+                "dev_grab=%.1fus dev_preparse=%.1fus dev_hot=%.1fus slots_reused=%u "
                 "(diff=%u pages, device mblocks=%zu gets=%zu posts=%zu)%s\n",
                 diff_t.plan_ns / 1000.0, diff_t.memcmp_ns / 1000.0,
-                diff_t.save_ns / 1000.0, diff_t.rebase_ns / 1000.0,
-                (tc - tb) / 1000.0, sf_slots_last_reused(),
+                diff_t.save_ns / 1000.0,
+                diff_t.save_map_ns / 1000.0, diff_t.save_copy_ns / 1000.0,
+                diff_t.save_acct_ns / 1000.0, diff_t.rebase_ns / 1000.0,
+                (tc - tb) / 1000.0,
+                dev_t.grab_ns / 1000.0, dev_t.preparse_ns / 1000.0,
+                dev_t.hot_ns / 1000.0, sf_slots_last_reused(),
                 node->ram.n_pages, node->dev.tables.n_mblocks,
                 node->dev.tables.n_gets, node->dev.tables.n_posts, mem_fields);
     }
@@ -1356,6 +1390,7 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
     uint64_t c0 = 0, c1 = 0, c2 = 0, c3 = 0, c4 = 0;
     uint64_t t_start_us = 0;   /* this round's restore start, absolute (epoch us) */
     uint64_t t_cpusync = 0, t_tsc = 0, t_reprotect = 0;  /* cpusync/tsc = accum durations */
+    uint64_t stat_pre_ns = 0;   /* the timing preamble's own vcpu-stat read */
     uint64_t c_reprotect = 0, ram_bg_cpu = 0;  /* ram_bg_cpu = bg apply thread CPU */
     uint64_t guest_active_wall_us = 0, guest_active_cpu_us = 0, pf_taken = 0;
     uint64_t pf_taken_cyc = 0, pf_fast_cyc = 0;  /* sf pf-timing (raw TSC cyc window delta) */
@@ -1389,6 +1424,7 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
     if (timing) {
         uint64_t wall_now = sf_kvm_guest_active_wall_ns();
         uint64_t cpu_now = sf_kvm_guest_active_cpu_ns();
+        uint64_t t_stat0 = sf_now_ns();
         uint64_t pf_now = sf_kvm_vcpu_stat_sum("pf_taken");
         uint64_t pf_cyc_now = sf_kvm_vcpu_stat_sum("pf_taken_cyc");
         uint64_t pf_fast_now = sf_kvm_vcpu_stat_sum("pf_fast_cyc");
@@ -1398,6 +1434,7 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
         uint64_t halt_now = sf_kvm_vcpu_stat_sum("halt_wait_ns");
         uint64_t poll_now = sf_kvm_vcpu_stat_sum("halt_poll_success_ns")
                           + sf_kvm_vcpu_stat_sum("halt_poll_fail_ns");
+        stat_pre_ns = sf_now_ns() - t_stat0;
         uint64_t gtime_now = sf_restore_guest_time_ns();
         SfHwCounts hw_g_now;
         sf_hw_read(sf_hw_guest, &hw_g_now);   /* guest-run interval endpoint */
@@ -1526,7 +1563,7 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
         fprintf(stderr,
                 "sf-time: restore dst=%u kind=%s t_start=%" PRIu64 "us "
                 "plan=%.1fus plan_cpu=%.1fus "
-                "drain=%.1fus resolve=%.1fus "
+                "stat_pre=%.1fus drain=%.1fus resolve=%.1fus "
                 "device=%.1fus ram=%.1fus ram_cpu=%.1fus "
                 "cpusync=%.1fus tsc_refreeze=%.1fus "
                 "reprotect=%.1fus reprotect_cpu=%.1fus "
@@ -1543,6 +1580,7 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
                 "r_dram=%" PRIu64 " r_l3=%" PRIu64 " r_ccx=%" PRIu64 "%s\n",
                 dst->id, src == dst ? "inplace" : "cross", t_start_us,
                 (t1 - t0) / 1000.0, (c1 - c0) / 1000.0,
+                stat_pre_ns / 1000.0,
                 (t_drain - t_pre) / 1000.0, (t1 - t_drain) / 1000.0,
                 (t2 - t1) / 1000.0,
                 (t3 - t2) / 1000.0, (c3 - c2 + ram_bg_cpu) / 1000.0,
