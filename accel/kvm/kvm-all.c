@@ -5214,6 +5214,47 @@ static void query_stats(StatsResultList **result, StatsTarget target,
     }
 }
 
+/* sf: does the loaded kvm.ko publish this vcpu stat at all? sf_kvm_vcpu_stat_sum
+ * cannot answer that — a stat the module never declares and a stat that is
+ * genuinely zero both sum to 0, which is how a whole batch got its NPF timing
+ * columns filled with plausible zeros (plan 2026-09-01-01 D22). The startup
+ * gate in sf/checkpoint.c asks this once per name instead. */
+bool sf_kvm_vcpu_stat_exists(const char *name)
+{
+    CPUState *cpu;
+
+    CPU_FOREACH(cpu) {
+        struct kvm_stats_desc *kvm_stats_desc;
+        struct kvm_stats_header *kvm_stats_header;
+        StatsDescriptors *descriptors;
+        Error *err = NULL;
+        size_t size_desc;
+
+        if (cpu->kvm_vcpu_stats_fd == -1) {
+            continue;
+        }
+        descriptors = find_stats_descriptors(STATS_TARGET_VCPU,
+                                             cpu->kvm_vcpu_stats_fd, &err);
+        if (!descriptors) {
+            error_free(err);
+            continue;
+        }
+        kvm_stats_header = &descriptors->kvm_stats_header;
+        kvm_stats_desc = descriptors->kvm_stats_desc;
+        size_desc = sizeof(*kvm_stats_desc) + kvm_stats_header->name_size;
+        for (int i = 0; i < kvm_stats_header->num_desc; i++) {
+            struct kvm_stats_desc *pdesc = (void *)kvm_stats_desc + i * size_desc;
+
+            if (!strcmp(pdesc->name, name)) {
+                return true;
+            }
+        }
+        /* Every vCPU runs the same module, so one answer is the answer. */
+        return false;
+    }
+    return false;
+}
+
 uint64_t sf_kvm_vcpu_stat_sum(const char *name)
 {
     CPUState *cpu;

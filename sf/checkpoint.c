@@ -23,6 +23,7 @@
  * Clean-room: no QEMU-Nyx code.
  */
 #include "qemu/osdep.h"
+#include <linux/kvm.h>       /* KVM_CAP_SF_NPT_DBIT + KVM_SF_* (sf uapi block) */
 #include "qemu/module.h"
 #include "qemu/main-loop.h"   /* bql_lock/bql_unlock */
 #include "qemu/notify.h"
@@ -295,8 +296,73 @@ static void sf_boot_cold_start_bh(void *opaque)
     }
 }
 
+/* Every vcpu stat sf reads. A name the module never declares reads back as 0
+ * through sf_kvm_vcpu_stat_sum, indistinguishable from a real zero, so the ones
+ * that come from the pf/exit timing instrumentation are checked here instead of
+ * being believed later. */
+static const char *const sf_required_vcpu_stats[] = {
+    "pf_taken", "pf_taken_cyc", "pf_fast_cyc",
+    "exit_all_cyc", "exit_npf_cyc", "exit_io_cyc",
+    "halt_wait_ns", "halt_poll_success_ns", "halt_poll_fail_ns",
+};
+
+/*
+ * The KVM side the engine was built against, checked once before the guest runs
+ * an instruction (plan 2026-09-01-01 D22). Unconditional: it does not depend on
+ * track.mode, because every mode reports the restore line's NPF/exit columns.
+ *
+ * Two failures this catches, both of which used to look like real readings: a
+ * kvm.ko built from a different sf source tree than this binary (its ioctl
+ * numbers and arena layout are then anyone's guess), and one without the
+ * pf/exit timing instrumentation (whose counters read back as a clean 0).
+ *
+ * TCG has no KVM to interrogate — the selftest's TCG pass is a supported way to
+ * run, so that one returns instead of dying.
+ */
+static void sf_kvm_gate(void)
+{
+    int cap, ver;
+
+    if (!kvm_enabled()) {
+        return;
+    }
+    cap = kvm_check_extension(kvm_state, KVM_CAP_SF_NPT_DBIT);
+    if (!(cap & KVM_SF_CAP_PRESENT)) {
+        error_report("sf: the loaded kvm.ko carries no sf patch "
+                     "(KVM_CAP_SF_NPT_DBIT=0x%x, engine wants patch version %d).",
+                     cap, KVM_SF_PATCH_VERSION);
+        error_report("sf:   fix it -> vendor/linux/sf-kvm-npt-dbit/build-and-load.sh stats");
+        exit(1);
+    }
+    ver = (cap & KVM_SF_CAP_VERSION_MASK) >> KVM_SF_CAP_VERSION_SHIFT;
+    if (ver != KVM_SF_PATCH_VERSION) {
+        error_report("sf: sf patch version mismatch — kvm.ko says %d, engine was "
+                     "built against %d (KVM_CAP_SF_NPT_DBIT=0x%x).",
+                     ver, KVM_SF_PATCH_VERSION, cap);
+        error_report("sf:   rebuild both from one tree -> "
+                     "vendor/linux/sf-kvm-npt-dbit/{regen-patch.sh,build-stats-modules.sh}, "
+                     "then build-and-load.sh stats");
+        exit(1);
+    }
+    for (size_t i = 0; i < ARRAY_SIZE(sf_required_vcpu_stats); i++) {
+        if (!sf_kvm_vcpu_stat_exists(sf_required_vcpu_stats[i])) {
+            error_report("sf: the loaded kvm.ko declares no vcpu stat '%s' — it is "
+                         "missing the pf/exit timing instrumentation, and every "
+                         "reading of that column would be a zero that means nothing.",
+                         sf_required_vcpu_stats[i]);
+            error_report("sf:   fix it -> vendor/linux/sf-kvm-npt-dbit/build-stats-modules.sh "
+                         "then build-and-load.sh stats");
+            exit(1);
+        }
+    }
+}
+
 static void sf_cp_machine_done(Notifier *n, void *unused)
 {
+    /* The KVM side must be the one this binary was built against, whatever the
+     * run is going to do. */
+    sf_kvm_gate();
+
     /* The config table is already loaded (qemu_init, before the machine was
      * built); sf_control_init()->sf_gate_init() and the boot cold-start below
      * just read it. */

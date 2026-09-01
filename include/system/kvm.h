@@ -687,6 +687,9 @@ void sf_kvm_protect(void *const *host, size_t n);
 uint64_t sf_kvm_guest_active_wall_ns(void);
 uint64_t sf_kvm_guest_active_cpu_ns(void);
 uint64_t sf_kvm_vcpu_stat_sum(const char *name);
+/* Whether the loaded kvm.ko declares @name at all (a missing stat and a zero
+ * one both sum to 0 above) — the startup gate in sf/checkpoint.c. */
+bool sf_kvm_vcpu_stat_exists(const char *name);
 /* Diagnostic (SF_MMU_STATS): dump VM MMU page-level counts (pages_4k/2m/1g,
  * nx_lpage_splits) to see hugepage vs 4K under a dirty-tracking mode. */
 void sf_kvm_vm_pagestats_dump(const char *tag);

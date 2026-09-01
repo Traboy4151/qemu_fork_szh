@@ -1358,6 +1358,14 @@ struct kvm_enable_cap {
 #define KVM_SF_CAP_TDP_MMU	(1u << 1)	/* tdp_mmu_enabled */
 #define KVM_SF_CAP_AD_BITS	(1u << 2)	/* hw A/D bits + AMD NPT */
 #define KVM_SF_CAP_STACK	(1u << 3)	/* guest stack sampler, plan 2026-07-25-01 */
+/* Bits 16..23 of the same word carry the sf patch version, so a kvm.ko built
+ * from a different sf tree than the engine says so instead of handing back
+ * plausible-looking zeros (plan 2026-09-01-01 D22). Bump it on every change to
+ * the sf KVM side that userspace can see; the engine fail-stops on a mismatch.
+ * 1 = npt-dbit harvest + arena + tsc-freeze + cap + guest stack sampler. */
+#define KVM_SF_CAP_VERSION_SHIFT 16
+#define KVM_SF_CAP_VERSION_MASK	0x00ff0000
+#define KVM_SF_PATCH_VERSION 1
 #define KVM_CAP_ARM_EL2 240
 #define KVM_CAP_ARM_EL2_E2H0 241
 #define KVM_CAP_RISCV_MP_STATE_RESET 242
