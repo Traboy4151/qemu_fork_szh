@@ -49,7 +49,7 @@
 #include "sf/control/config.h" /* sf_config: private_dir = the root backing dir */
 #include "sf/snap/tripwire.h"
 #include "sf/perf/hwcounters.h"   /* per-round guest/host hw counters (perf.restore_time) */
-#include "sf/sf.h"          /* sf_skip_tsc declaration (defined here) */
+#include "sf/sf.h"          /* sf_skip_tsc (defined here); sf_vcpu_stats */
 
 /* ---- timing probe (perf.restore_time) ---- */
 static bool sf_timing(void)
@@ -1424,17 +1424,22 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
     if (timing) {
         uint64_t wall_now = sf_kvm_guest_active_wall_ns();
         uint64_t cpu_now = sf_kvm_guest_active_cpu_ns();
+        /* One batched read of the whole vcpu stats block per vCPU. Nine separate
+         * sf_kvm_vcpu_stat_sum() calls meant nine mallocs, nine preads of the
+         * same block and nine linear strcmp scans of the descriptors, inside
+         * every timed restore (plan 2026-09-01-01 T4 candidate 6). */
+        uint64_t sv[SF_VCPU_STAT_N];
         uint64_t t_stat0 = sf_now_ns();
-        uint64_t pf_now = sf_kvm_vcpu_stat_sum("pf_taken");
-        uint64_t pf_cyc_now = sf_kvm_vcpu_stat_sum("pf_taken_cyc");
-        uint64_t pf_fast_now = sf_kvm_vcpu_stat_sum("pf_fast_cyc");
-        uint64_t exit_all_now = sf_kvm_vcpu_stat_sum("exit_all_cyc");
-        uint64_t exit_npf_now = sf_kvm_vcpu_stat_sum("exit_npf_cyc");
-        uint64_t exit_io_now = sf_kvm_vcpu_stat_sum("exit_io_cyc");
-        uint64_t halt_now = sf_kvm_vcpu_stat_sum("halt_wait_ns");
-        uint64_t poll_now = sf_kvm_vcpu_stat_sum("halt_poll_success_ns")
-                          + sf_kvm_vcpu_stat_sum("halt_poll_fail_ns");
+        sf_kvm_vcpu_stat_sum_many(sf_vcpu_stats, sv, SF_VCPU_STAT_N);
         stat_pre_ns = sf_now_ns() - t_stat0;
+        uint64_t pf_now = sv[SF_STAT_PF_TAKEN];
+        uint64_t pf_cyc_now = sv[SF_STAT_PF_TAKEN_CYC];
+        uint64_t pf_fast_now = sv[SF_STAT_PF_FAST_CYC];
+        uint64_t exit_all_now = sv[SF_STAT_EXIT_ALL_CYC];
+        uint64_t exit_npf_now = sv[SF_STAT_EXIT_NPF_CYC];
+        uint64_t exit_io_now = sv[SF_STAT_EXIT_IO_CYC];
+        uint64_t halt_now = sv[SF_STAT_HALT_WAIT_NS];
+        uint64_t poll_now = sv[SF_STAT_HALT_POLL_SUCCESS_NS] + sv[SF_STAT_HALT_POLL_FAIL_NS];
         uint64_t gtime_now = sf_restore_guest_time_ns();
         SfHwCounts hw_g_now;
         sf_hw_read(sf_hw_guest, &hw_g_now);   /* guest-run interval endpoint */

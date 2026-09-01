@@ -5255,6 +5255,100 @@ bool sf_kvm_vcpu_stat_exists(const char *name)
     return false;
 }
 
+/* sf: one stats fd's data-block geometry plus a name→(offset,count) map, built
+ * once. Everything here is a property of the loaded module's descriptor table,
+ * which does not change while the VM lives. */
+typedef struct {
+    size_t   size_data;
+    uint64_t data_offset;
+    GHashTable *by_name;   /* name → SfStatLoc* */
+    uint64_t *buf;         /* size_data bytes, reused every read */
+} SfStatFile;
+
+typedef struct {
+    size_t   off;      /* byte offset into the data block */
+    uint32_t count;    /* how many u64s this stat has */
+} SfStatLoc;
+
+static GHashTable *sf_stat_files;   /* stats fd → SfStatFile* */
+
+static SfStatFile *sf_stat_file(int fd)
+{
+    struct kvm_stats_desc *kvm_stats_desc;
+    struct kvm_stats_header *kvm_stats_header;
+    StatsDescriptors *descriptors;
+    Error *err = NULL;
+    SfStatFile *f;
+    size_t size_desc;
+
+    if (!sf_stat_files) {
+        sf_stat_files = g_hash_table_new(g_direct_hash, g_direct_equal);
+    }
+    f = g_hash_table_lookup(sf_stat_files, GINT_TO_POINTER(fd));
+    if (f) {
+        return f;
+    }
+    descriptors = find_stats_descriptors(STATS_TARGET_VCPU, fd, &err);
+    if (!descriptors) {
+        error_free(err);
+        return NULL;
+    }
+    kvm_stats_header = &descriptors->kvm_stats_header;
+    kvm_stats_desc = descriptors->kvm_stats_desc;
+    size_desc = sizeof(*kvm_stats_desc) + kvm_stats_header->name_size;
+
+    f = g_new0(SfStatFile, 1);
+    f->data_offset = kvm_stats_header->data_offset;
+    f->by_name = g_hash_table_new(g_str_hash, g_str_equal);
+    for (int i = 0; i < kvm_stats_header->num_desc; i++) {
+        struct kvm_stats_desc *pdesc = (void *)kvm_stats_desc + i * size_desc;
+        SfStatLoc *loc = g_new0(SfStatLoc, 1);
+
+        loc->off = pdesc->offset;
+        loc->count = pdesc->size;
+        g_hash_table_insert(f->by_name, (gpointer)pdesc->name, loc);
+        f->size_data += pdesc->size * sizeof(uint64_t);
+    }
+    f->buf = g_malloc0(f->size_data);
+    g_hash_table_insert(sf_stat_files, GINT_TO_POINTER(fd), f);
+    return f;
+}
+
+void sf_kvm_vcpu_stat_sum_many(const char *const *names, uint64_t *out, size_t n)
+{
+    CPUState *cpu;
+
+    memset(out, 0, n * sizeof(*out));
+    CPU_FOREACH(cpu) {
+        SfStatFile *f;
+        ssize_t ret;
+
+        if (cpu->kvm_vcpu_stats_fd == -1) {
+            continue;
+        }
+        f = sf_stat_file(cpu->kvm_vcpu_stats_fd);
+        if (!f) {
+            continue;
+        }
+        ret = pread(cpu->kvm_vcpu_stats_fd, f->buf, f->size_data, f->data_offset);
+        if (ret != (ssize_t)f->size_data) {
+            continue;
+        }
+        for (size_t k = 0; k < n; k++) {
+            const SfStatLoc *loc = g_hash_table_lookup(f->by_name, names[k]);
+            const uint64_t *stats;
+
+            if (!loc) {
+                continue;   /* the startup gate already refused a module missing one */
+            }
+            stats = (const uint64_t *)((uint8_t *)f->buf + loc->off);
+            for (uint32_t j = 0; j < loc->count; j++) {
+                out[k] += stats[j];
+            }
+        }
+    }
+}
+
 uint64_t sf_kvm_vcpu_stat_sum(const char *name)
 {
     CPUState *cpu;

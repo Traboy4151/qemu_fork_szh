@@ -43,6 +43,21 @@ int sf_checkpoint_snapshot_persist(const char *dir, const char *common_ref);
  */
 G_NORETURN void sf_exit_now(int code);
 
+/*
+ * Every vcpu stat sf reads, in the order the restore timing preamble consumes
+ * them (sf/snap/restore.c reads all nine in one batch, sf/checkpoint.c's startup
+ * gate proves the loaded kvm.ko declares every one of them). ONE list: a name
+ * the module never declares reads back as a clean 0, so the reader may only
+ * trust names the gate actually checked.
+ */
+enum {
+    SF_STAT_PF_TAKEN, SF_STAT_PF_TAKEN_CYC, SF_STAT_PF_FAST_CYC,
+    SF_STAT_EXIT_ALL_CYC, SF_STAT_EXIT_NPF_CYC, SF_STAT_EXIT_IO_CYC,
+    SF_STAT_HALT_WAIT_NS, SF_STAT_HALT_POLL_SUCCESS_NS, SF_STAT_HALT_POLL_FAIL_NS,
+    SF_VCPU_STAT_N,
+};
+extern const char *const sf_vcpu_stats[SF_VCPU_STAT_N];
+
 /* Test knob (defined in sf/snap/restore.c): true iff SF_CP_SKIP_TSC is set, so
  * the terminal snapshot path can omit the forced TSC refreeze and the phase1.5
  * T-TSC gate proves teeth. */

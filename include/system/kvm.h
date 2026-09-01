@@ -687,6 +687,11 @@ void sf_kvm_protect(void *const *host, size_t n);
 uint64_t sf_kvm_guest_active_wall_ns(void);
 uint64_t sf_kvm_guest_active_cpu_ns(void);
 uint64_t sf_kvm_vcpu_stat_sum(const char *name);
+/* @n stats in one pass: one pread of each vCPU's stats block, name→offset
+ * resolved once per stats fd and cached. The per-name variant above re-reads the
+ * whole block and re-scans every descriptor for each call, which is why the
+ * restore timing preamble (nine names, every timed restore) uses this one. */
+void sf_kvm_vcpu_stat_sum_many(const char *const *names, uint64_t *out, size_t n);
 /* Whether the loaded kvm.ko declares @name at all (a missing stat and a zero
  * one both sum to 0 above) — the startup gate in sf/checkpoint.c. */
 bool sf_kvm_vcpu_stat_exists(const char *name);

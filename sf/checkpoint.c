@@ -296,14 +296,21 @@ static void sf_boot_cold_start_bh(void *opaque)
     }
 }
 
-/* Every vcpu stat sf reads. A name the module never declares reads back as 0
- * through sf_kvm_vcpu_stat_sum, indistinguishable from a real zero, so the ones
- * that come from the pf/exit timing instrumentation are checked here instead of
- * being believed later. */
-static const char *const sf_required_vcpu_stats[] = {
-    "pf_taken", "pf_taken_cyc", "pf_fast_cyc",
-    "exit_all_cyc", "exit_npf_cyc", "exit_io_cyc",
-    "halt_wait_ns", "halt_poll_success_ns", "halt_poll_fail_ns",
+/* Every vcpu stat sf reads (order = the SF_STAT_* enum in sf/sf.h, which is how
+ * the restore preamble indexes its batched read). A name the module never
+ * declares reads back as 0 through sf_kvm_vcpu_stat_sum, indistinguishable from
+ * a real zero, so the ones that come from the pf/exit timing instrumentation are
+ * checked here instead of being believed later. */
+const char *const sf_vcpu_stats[SF_VCPU_STAT_N] = {
+    [SF_STAT_PF_TAKEN] = "pf_taken",
+    [SF_STAT_PF_TAKEN_CYC] = "pf_taken_cyc",
+    [SF_STAT_PF_FAST_CYC] = "pf_fast_cyc",
+    [SF_STAT_EXIT_ALL_CYC] = "exit_all_cyc",
+    [SF_STAT_EXIT_NPF_CYC] = "exit_npf_cyc",
+    [SF_STAT_EXIT_IO_CYC] = "exit_io_cyc",
+    [SF_STAT_HALT_WAIT_NS] = "halt_wait_ns",
+    [SF_STAT_HALT_POLL_SUCCESS_NS] = "halt_poll_success_ns",
+    [SF_STAT_HALT_POLL_FAIL_NS] = "halt_poll_fail_ns",
 };
 
 /*
@@ -344,12 +351,12 @@ static void sf_kvm_gate(void)
                      "then build-and-load.sh stats");
         exit(1);
     }
-    for (size_t i = 0; i < ARRAY_SIZE(sf_required_vcpu_stats); i++) {
-        if (!sf_kvm_vcpu_stat_exists(sf_required_vcpu_stats[i])) {
+    for (size_t i = 0; i < ARRAY_SIZE(sf_vcpu_stats); i++) {
+        if (!sf_kvm_vcpu_stat_exists(sf_vcpu_stats[i])) {
             error_report("sf: the loaded kvm.ko declares no vcpu stat '%s' — it is "
                          "missing the pf/exit timing instrumentation, and every "
                          "reading of that column would be a zero that means nothing.",
-                         sf_required_vcpu_stats[i]);
+                         sf_vcpu_stats[i]);
             error_report("sf:   fix it -> vendor/linux/sf-kvm-npt-dbit/build-stats-modules.sh "
                          "then build-and-load.sh stats");
             exit(1);
