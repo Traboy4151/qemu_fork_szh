@@ -171,6 +171,11 @@ const SfConfig *sf_config(void);
  * before the machine is built and refuse to change afterwards). */
 int sf_config_set(const char *key, const char *val, Error **errp);
 
+/* True when @key still carries the table's own default, i.e. no conf file, no
+ * -sf, no $SF_CONF_OVERRIDE and no monitor set touched it. @key must be in the
+ * table (a literal at every call site). */
+bool sf_config_is_default(const char *key);
+
 /* The whole table with the values in effect, one row per line. g_free() it. */
 char *sf_config_dump(void);
 

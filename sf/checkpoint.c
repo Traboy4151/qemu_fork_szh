@@ -23,6 +23,7 @@
  * Clean-room: no QEMU-Nyx code.
  */
 #include "qemu/osdep.h"
+#include <sched.h>          /* sched_getaffinity: the pinned-worker shape sf_save_nt_gate reads */
 #include <linux/kvm.h>       /* KVM_CAP_SF_NPT_DBIT + KVM_SF_* (sf uapi block) */
 #include "qemu/module.h"
 #include "qemu/main-loop.h"   /* bql_lock/bql_unlock */
@@ -364,11 +365,52 @@ static void sf_kvm_gate(void)
     }
 }
 
+/*
+ * snap.save_nt is a function of the bandwidth state, not of the workload (engine
+ * lessons: restore-perf.md「配置默认是带宽状态的函数」), and the two states have
+ * opposite answers. One VM with the machine to itself: NT off wins, and that is
+ * what the table's default now says (host cpu -22%, plan 2026-09-01-01 D33 /
+ * T5a candidate 8). Many workers starving the memory system: skipping the
+ * destination RFO is exactly what NT is for, the default was once tuned there,
+ * and nobody has re-measured it since — so in THAT shape the engine refuses to
+ * pick and the caller has to say 0 or 1.
+ *
+ * Which shape this is, is read the same way track.apply_threads reads it
+ * (tracker.c sf_apply_nthreads): a worker whose affinity mask is a single
+ * logical CPU is a pinned production worker, i.e. one of many on this socket; a
+ * mask that spans more is a run that owns its cores. That is the whole test — it
+ * cannot see the OTHER VMs, so it catches the pinned shape and nothing else, and
+ * a batch orchestrator that pins wider states the key itself
+ * (sf_controller::Launch::sf_effective).
+ */
+static void sf_save_nt_gate(void)
+{
+    cpu_set_t set;
+
+    if (!sf_config_is_default("snap.save_nt")) {
+        return;                 /* the caller decided; either value is fine */
+    }
+    if (sched_getaffinity(0, sizeof(set), &set) != 0 || CPU_COUNT(&set) != 1) {
+        return;
+    }
+    error_report("sf: high-concurrency shape (affinity = 1 CPU): snap.save_nt "
+                 "must be given explicitly (0 or 1) — this engine's default (0) "
+                 "was measured on a VM that owns the machine, and nothing has "
+                 "measured either value under a pinned worker. Per plan "
+                 "2026-09-01-01 D33 the engine does not pick for you here.");
+    error_report("sf:   fix it -> -sf snap.save_nt=0 (or =1) on this launch");
+    exit(1);
+}
+
 static void sf_cp_machine_done(Notifier *n, void *unused)
 {
     /* The KVM side must be the one this binary was built against, whatever the
      * run is going to do. */
     sf_kvm_gate();
+
+    /* And a knob whose right value depends on how many VMs share this socket
+     * must have been chosen by whoever knows that. */
+    sf_save_nt_gate();
 
     /* The config table is already loaded (qemu_init, before the machine was
      * built); sf_control_init()->sf_gate_init() and the boot cold-start below
