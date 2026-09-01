@@ -1346,6 +1346,7 @@ int sf_snap_save_diff(const char *persist_dir,
                 "save_map=%.1fus save_copy=%.1fus save_acct=%.1fus "
                 "rebase=%.1fus device=%.1fus "
                 "dev_grab=%.1fus dev_preparse=%.1fus dev_hot=%.1fus slots_reused=%u "
+                "slots_pool_hit=%u "
                 "(diff=%u pages, device mblocks=%zu gets=%zu posts=%zu)%s\n",
                 diff_t.plan_ns / 1000.0, diff_t.memcmp_ns / 1000.0,
                 diff_t.save_ns / 1000.0,
@@ -1354,6 +1355,7 @@ int sf_snap_save_diff(const char *persist_dir,
                 (tc - tb) / 1000.0,
                 dev_t.grab_ns / 1000.0, dev_t.preparse_ns / 1000.0,
                 dev_t.hot_ns / 1000.0, sf_slots_last_reused(),
+                sf_slots_last_pool_hit(),
                 node->ram.n_pages, node->dev.tables.n_mblocks,
                 node->dev.tables.n_gets, node->dev.tables.n_posts, mem_fields);
     }

@@ -58,12 +58,17 @@ uint8_t *sf_pidx_to_host(uint32_t p);   /* live guest page; NULL if out of range
 
 /* Allocate/free a contiguous slot range for @owner's store (@owner may be NULL
  * for a store with no node behind it). Returns SF_SLOT_NONE if the reservation
- * is exhausted. Freeing also drops the range's mapping back to PROT_NONE. */
+ * is exhausted. Freeing an anon range puts it in the free list — mapping and
+ * (MADV_FREE'd) pages kept, so the next store carved out of it pays no fault
+ * and no clear; a file view goes back to PROT_NONE instead. */
 uint32_t sf_slots_alloc(SfSnapNode *owner, uint32_t n);
 void     sf_slots_free(uint32_t s0, uint32_t n);
 /* Slots the last sf_slots_alloc took from below the allocation high water — i.e.
  * backfilled into a range a delete gave back. 0 = it grew the high water. */
 uint32_t sf_slots_last_reused(void);
+/* Slots the last sf_slots_alloc took out of a free interval, i.e. that arrived
+ * already faulted in. 0 = it had to ask the kernel for a fresh range. */
+uint32_t sf_slots_last_pool_hit(void);
 /* Map a store's page payload into its slot range. anon = writable; file = the
  * PROT_READ MAP_PRIVATE view of @fd at @off (方案Y: writes go by pwrite). */
 uint8_t *sf_slots_map_anon(uint32_t s0, uint32_t n, Error **errp);
