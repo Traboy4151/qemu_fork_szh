@@ -109,6 +109,9 @@ static SfCfgItem sf_cfg_table[] = {
     { .key = "vm.tsc_freq_allow_mismatch", .type = SF_T_BOOL, .def = "0", .runtime = false,
       .dst = &sf_cfg.tsc_freq_allow_mismatch,
       .help = "a migrated tsc_khz differing from -cpu tsc-frequency keeps the cmdline rate instead of aborting the load (vm.tsc_scale matrix)" },
+    { .key = "vm.ram_thp", .type = SF_T_BOOL, .def = "1", .runtime = false,
+      .dst = &sf_cfg.ram_thp,
+      .help = "every RAMBlock gets MADV_HUGEPAGE at creation (stock QEMU behaviour, default on). 0 drops that one madvise, so guest RAM is left at the host THP policy and AnonHugePages/THPeligible go to zero for it — an OBSERVATION knob: the cost profile is taken with THP on and off, nothing else in the engine reads it. Boot-only: RAMBlocks are built once" },
 
     /* ---- track.*: dirty tracking + the restore apply memcpy. Every row below
      * track.mode belongs to ONE backend and is silently ignored under the

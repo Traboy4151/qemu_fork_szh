@@ -92,6 +92,7 @@
 
 #include "memory-internal.h"
 #include "sf/snap/tripwire.h"   /* host-write-to-snapshot-RAM enforcement (sf M3) */
+#include "sf/control/config.h"  /* vm.ram_thp: guest RAM's MADV_HUGEPAGE is a knob */
 
 /* ram_list is read under rcu_read_lock()/rcu_read_unlock().  Writes
  * are protected by the ramlist lock.
@@ -2280,7 +2281,12 @@ static void ram_block_add(RAMBlock *new_block, Error **errp)
 
     if (new_block->host) {
         qemu_ram_setup_dump(new_block->host, new_block->max_length);
-        qemu_madvise(new_block->host, new_block->max_length, QEMU_MADV_HUGEPAGE);
+        /* sf vm.ram_thp (observation knob, default on = stock behaviour): with it
+         * off the block keeps the host THP policy instead, which is how the cost
+         * profile gets its THP-off arm (plan 2026-09-01-01 D18). */
+        if (sf_config()->ram_thp) {
+            qemu_madvise(new_block->host, new_block->max_length, QEMU_MADV_HUGEPAGE);
+        }
         /*
          * MADV_DONTFORK is also needed by KVM in absence of synchronous MMU
          * Configure it unless the machine is a qtest server, in which case

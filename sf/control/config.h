@@ -147,6 +147,7 @@ typedef struct {
     bool          mlock;               /* the host launcher pinned guest RAM */
     bool          time_freeze;         /* KVM_SF_TSC_FREEZE: guest TSC only runs in guest mode */
     bool          tsc_freq_allow_mismatch;  /* migrated tsc_khz != -cpu rate: take the cmdline one */
+    bool          ram_thp;             /* guest RAM gets MADV_HUGEPAGE (observation knob) */
 
     /* init.* — the batch of monitor commands run at machine_done (init_script.h) */
     char          init_script[1024];
