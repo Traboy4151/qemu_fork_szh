@@ -438,8 +438,10 @@ void sf_ramstore_destroy(SfRamStore *s)
     s->s0 = SF_SLOT_NONE;
 }
 
-/* Layout offsets (node.h): index 8-aligned after hdr, data page-aligned so a
- * MAP_SHARED data region page-shares across workers (plan 07 §4). */
+/* Layout offsets (sf-store.h): index 8-aligned after hdr, data page-aligned so a
+ * MAP_SHARED data region page-shares across workers (plan 07 §4). The 8-align is
+ * an expression over sizeof(SfStoreHdr), never a literal — the Rust reader
+ * (sf-wire store.rs SF_STORE_INDEX_OFF) computes the same one off the same struct. */
 static size_t sf_store_index_off(void)
 {
     return ROUND_UP(sizeof(SfStoreHdr), 8);

@@ -21,6 +21,10 @@
 #include "monitor/monitor.h"
 #include "sf/vmstate_replay/preparse.h"
 #include "sf/vmstate_replay/replay.h"   /* SfReplayDebug (sf_snap_restore) */
+/* SfStoreHdr / SF_STORE_MAGIC / SF_STORE_VERSION: the store file format's wire
+ * definition. Single source is tools/sf/wire/src/store.rs (cbindgen); the Rust
+ * reader (snaptree) eats the same one, so no one hand-copies a byte count. */
+#include "sf/snap/sf-store.h"
 
 /*
  * Page key = (block_id << 40) | pfn_in_block. block_id is the index into the
@@ -95,16 +99,6 @@ typedef struct SfBlockDesc {
     uint64_t root_off;    /* offset in root.ram/root backing (block-order) */
 } SfBlockDesc;
 
-/* On-disk header of a non-root SfRamStore (memory layout == file layout,
- * design §3/§5). root has no header — its data is the block-order shadow. */
-typedef struct SfStoreHdr {
-    uint32_t magic;
-    uint32_t version;
-    uint32_t n_pages;
-    uint32_t page_size;
-    uint32_t crc32c;
-} SfStoreHdr;
-
 /*
  * RAM store (design §3 layout): the file layout is
  *   [hdr][page_of: n_pages × u32, ascending][pad -> page][data: n_pages × PAGE]
@@ -115,9 +109,6 @@ typedef struct SfStoreHdr {
  * root特例: hdr=NULL, s0=0 (it owns slots [0,N) by identity), data = the
  * block-order shadow the dirty engine borrows.
  */
-#define SF_STORE_MAGIC   0x53465254u   /* "SFRT" */
-#define SF_STORE_VERSION 2u            /* v2: u32 page_of index (was u64 keys) */
-
 typedef struct SfRamStore {
     SfStoreHdr *hdr;
     uint32_t   *page_of;   /* creator staging only (written into the file); else NULL */
