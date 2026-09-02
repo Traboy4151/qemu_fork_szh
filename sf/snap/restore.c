@@ -578,6 +578,19 @@ static int sf_pidx_cmp(const void *a, const void *b)
     return (x > y) - (x < y);
 }
 
+/* How many 64 B lines of this page differ. Same single pass over the page as the
+ * whole-page memcmp it replaces under timing — it just cannot stop at the first
+ * difference, which is what the plain memcmp does. */
+static unsigned sf_diff_lines(const uint8_t *a, const uint8_t *b, size_t psize)
+{
+    unsigned n = 0;
+
+    for (size_t o = 0; o < psize; o += 64) {
+        n += memcmp(a + o, b + o, 64) != 0;
+    }
+    return n;
+}
+
 /*
  * RAM-only non-root diff: the dirtied set since the parent (the tracker's
  * persistent plan) becomes this node's diff. Copy the live pages into a fresh
@@ -610,6 +623,7 @@ SfSnapNode *sf_snap_build_diff(SfSnapNode *parent, bool activate,
     uint64_t t_plan0 = 0, t_plan1 = 0, t_mc0 = 0, t_mc1 = 0;
     uint64_t t_save1 = 0, t_rebase1 = 0;
     uint64_t t_map1 = 0, t_acct1 = 0, t_copy1 = 0;
+    uint64_t n_cand = 0, chg_lines[4] = {0};
 
     if (timing_out) {
         memset(timing_out, 0, sizeof(*timing_out));
@@ -658,6 +672,7 @@ SfSnapNode *sf_snap_build_diff(SfSnapNode *parent, bool activate,
         if (sf_shm_contains(host)) {
             continue;   /* NO_RESTORE: not diffed */
         }
+        n_cand++;
         /* Diff dedup vs parent (plan 09-01 §4 D): drop pages that already equal the
          * parent — restore resolves through to the parent for them anyway, so they
          * only bloat the diff. KVM dirty = "written", not "changed", so even the
@@ -665,9 +680,19 @@ SfSnapNode *sf_snap_build_diff(SfSnapNode *parent, bool activate,
          * default memcmps the whole set to catch them. snap.diff_unsure_only limits it
          * to the carried prefix [0,unsure_n) (the ones restored back → most likely
          * ==parent) to save memcmp. Correctness identical (dropped pages == parent). */
-        if ((memcmp_all || i < plan->unsure_n) && src &&
-            memcmp(host, src, psize) == 0) {
-            continue;
+        if ((memcmp_all || i < plan->unsure_n) && src) {
+            /* Under timing the same pass also says HOW MUCH of the page changed
+             * (64 B lines, bucketed 1 / 2-4 / 5-16 / 17-64) — that is what tells
+             * a dense rewrite from a scattered one. */
+            if (timing) {
+                unsigned nl = sf_diff_lines(host, src, psize);
+                if (nl == 0) {
+                    continue;
+                }
+                chg_lines[nl == 1 ? 0 : nl <= 4 ? 1 : nl <= 16 ? 2 : 3]++;
+            } else if (memcmp(host, src, psize) == 0) {
+                continue;
+            }
         }
         size_t p;
         if (sf_host_to_key_safe(host, &k) && sf_key_to_pidx(k, &p)) {
@@ -791,6 +816,8 @@ SfSnapNode *sf_snap_build_diff(SfSnapNode *parent, bool activate,
         timing_out->save_map_ns = t_map1 - t_mc1;
         timing_out->save_copy_ns = t_copy1 - t_acct1;
         timing_out->save_acct_ns = (t_acct1 - t_map1) + (t_save1 - t_copy1);
+        timing_out->n_cand = n_cand;
+        memcpy(timing_out->chg_lines, chg_lines, sizeof(chg_lines));
     }
     return node;
 }
@@ -1346,7 +1373,9 @@ int sf_snap_save_diff(const char *persist_dir,
                 "save_map=%.1fus save_copy=%.1fus save_acct=%.1fus "
                 "rebase=%.1fus device=%.1fus "
                 "dev_grab=%.1fus dev_preparse=%.1fus dev_hot=%.1fus slots_reused=%u "
-                "slots_pool_hit=%u "
+                "slots_pool_hit=%u cand=%" PRIu64 " "
+                "chg1=%" PRIu64 " chg2_4=%" PRIu64 " chg5_16=%" PRIu64 " "
+                "chg17_64=%" PRIu64 " "
                 "(diff=%u pages, device mblocks=%zu gets=%zu posts=%zu)%s\n",
                 diff_t.plan_ns / 1000.0, diff_t.memcmp_ns / 1000.0,
                 diff_t.save_ns / 1000.0,
@@ -1356,6 +1385,8 @@ int sf_snap_save_diff(const char *persist_dir,
                 dev_t.grab_ns / 1000.0, dev_t.preparse_ns / 1000.0,
                 dev_t.hot_ns / 1000.0, sf_slots_last_reused(),
                 sf_slots_last_pool_hit(),
+                diff_t.n_cand, diff_t.chg_lines[0], diff_t.chg_lines[1],
+                diff_t.chg_lines[2], diff_t.chg_lines[3],
                 node->ram.n_pages, node->dev.tables.n_mblocks,
                 node->dev.tables.n_gets, node->dev.tables.n_posts, mem_fields);
     }

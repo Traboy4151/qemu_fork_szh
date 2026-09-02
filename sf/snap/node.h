@@ -319,6 +319,14 @@ typedef struct {
     uint64_t save_map_ns;
     uint64_t save_copy_ns;
     uint64_t save_acct_ns;
+    /* Shape of the tracked set, counted inside the memcmp pass (no second scan).
+     * n_cand = pages the plan offered before the write-same filter (NO_RESTORE
+     * shm pages excluded — they are never diffed); the diff's own page count is
+     * the post-filter one, so write-same rate = 1 - diff/n_cand.
+     * chg_lines[] = histogram over the pages that DID differ, bucketed by how
+     * many 64 B lines of the page changed: 1 / 2-4 / 5-16 / 17-64. */
+    uint64_t n_cand;
+    uint64_t chg_lines[4];
 } SfSnapDiffTiming;
 
 /* Optional out-param for the device-capture split of one snapshot: pulling the
