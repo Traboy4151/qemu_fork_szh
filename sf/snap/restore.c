@@ -371,25 +371,40 @@ static void sf_snap_set_active_node(SfSnapNode *node)
     }
 }
 
-static uint8_t *sf_snap_resolve_cb(void *target, void *host, void *user)
+/* The general resolve — any target, any page — kept out of line so the hot
+ * callback below carries no stack object (and so no stack canary). */
+static __attribute__((noinline)) uint8_t *sf_snap_resolve_walk(void *target,
+                                                               void *host)
 {
     SfPageKey key;
+
+    if (!sf_host_to_key_safe(host, &key)) {
+        return NULL;
+    }
+    return sf_resolve((SfSnapNode *)target, key);
+}
+
+static uint8_t *sf_snap_resolve_cb(void *target, void *host, void *user)
+{
     (void)user;
     if (sf_shm_contains(host)) {
         return NULL;   /* NO_RESTORE: not saved, not rolled back */
     }
-    if (!sf_host_to_key_safe(host, &key)) {
-        return NULL;
-    }
     /* versions[] IS the active baseline, so the hot case — every in-place
      * restore, and the plan of every cross restore, both resolved to the active
-     * node — is one array read (plus, once per page per session, the walk that
-     * fills it). Any other target walks the tree, which keeps sf_resolve
-     * general (sf_root_selfcheck leans on it). */
-    if ((SfSnapNode *)target == sf_active && sf_backing_armed()) {
-        return sf_backing_page(key);
+     * node — is one straight line from the host VA to the page (plus, once per
+     * page per session, the walk that fills it). It answers NULL when unarmed,
+     * for a VA outside every block, or for an unmapped slot; the walk below
+     * gives the same answer for those, and any other target walks the tree,
+     * which keeps sf_resolve general (sf_root_selfcheck leans on it). */
+    if ((SfSnapNode *)target == sf_active) {
+        uint8_t *p = sf_backing_page_host(host);
+
+        if (p) {
+            return p;
+        }
     }
-    return sf_resolve((SfSnapNode *)target, key);
+    return sf_snap_resolve_walk(target, host);
 }
 
 void sf_snap_tracker_disarm(void)

@@ -93,7 +93,6 @@ int sf_store_lookup(const SfSnapNode *n, uint32_t p);
 /* ---- versions + anchors: live with the tracker session ---- */
 void sf_backing_build(SfSnapNode *active);   /* arm: versions=unknown, DFS anchor_prev */
 void sf_backing_free(void);
-bool sf_backing_armed(void);
 
 /* versions[p], filling it in from the active chain on first ask. */
 SfVersion sf_version_of(uint32_t p);
@@ -101,8 +100,9 @@ void      sf_version_set(uint32_t p, uint32_t slot);
 /* The version of @p that @from (or an ancestor) sees — the Bloom up-walk. Used
  * for the lazy fill (from = active) and by a cross restore (from = LCA). */
 SfVersion sf_version_walk(SfSnapNode *from, uint32_t p, size_t *steps);
-/* owner_active page for @key, or NULL when unarmed / key unknown. */
-uint8_t  *sf_backing_page(SfPageKey key);
+/* owner_active page for the guest page at host VA @host (the per-dirty-page
+ * hot resolve), or NULL when unarmed / outside every block / slot unmapped. */
+uint8_t  *sf_backing_page_host(const void *host);
 /* The node versions[] is baselined to. Moves with the active node. */
 void sf_backing_set_active(SfSnapNode *n);
 

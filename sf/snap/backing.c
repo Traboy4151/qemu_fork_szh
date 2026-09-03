@@ -25,6 +25,7 @@
 #define SF_SLOT_VA_TRY0 (1ULL << 40)   /* 1 TiB; shrink if the process cannot */
 
 static size_t   *g_pgbase;      /* [b] = first dense idx of block b; [n] = N */
+static unsigned  g_page_shift;  /* log2(host page): slot/page arithmetic is a shift */
 static size_t    g_n_pages;     /* N */
 static uint8_t  *g_slot_va;     /* reservation base (slot 0 would live here) */
 static uint64_t  g_slot_va_len;
@@ -92,11 +93,6 @@ size_t sf_backing_n_pages(void)
     return g_n_pages;
 }
 
-bool sf_backing_armed(void)
-{
-    return g_versions != NULL;
-}
-
 bool sf_key_to_pidx(SfPageKey key, size_t *out)
 {
     uint32_t b = SF_KEY_BLOCK(key);
@@ -143,6 +139,7 @@ void sf_slots_init(void)
     size_t total = 0;
 
     sf_slots_destroy();
+    g_page_shift = __builtin_ctzl(psize);
     g_pgbase = g_new(size_t, sf_n_blocks + 1);
     for (size_t b = 0; b < sf_n_blocks; b++) {
         g_pgbase[b] = total;
@@ -516,18 +513,21 @@ uint8_t *sf_slots_map_file(uint32_t s0, uint32_t n, int fd, uint64_t off,
     return p;
 }
 
-uint8_t *sf_slot_page(uint32_t s)
+static inline uint8_t *slot_page(uint32_t s)
 {
-    size_t psize = qemu_real_host_page_size();
-
     if (s == SF_SLOT_NONE) {
         return NULL;
     }
     if (s < g_n_pages) {
         return g_root_ram && g_root_ram->data
-               ? g_root_ram->data + (size_t)s * psize : NULL;
+               ? g_root_ram->data + ((size_t)s << g_page_shift) : NULL;
     }
-    return g_slot_va ? g_slot_va + (size_t)s * psize : NULL;
+    return g_slot_va ? g_slot_va + ((size_t)s << g_page_shift) : NULL;
+}
+
+uint8_t *sf_slot_page(uint32_t s)
+{
+    return slot_page(s);
 }
 
 uint32_t sf_slot_page_of(uint32_t s)
@@ -709,14 +709,37 @@ SfVersion sf_version_at_or_above(uint32_t p, uint32_t depth, size_t *steps)
     return v;
 }
 
-uint8_t *sf_backing_page(SfPageKey key)
+/*
+ * The owner_active page for the guest page at host VA @host, in one straight
+ * line (plan 2026-09-01-01 D59 (2)): block scan, shift to the dense index,
+ * versions[] read, slot arithmetic — no call, no division, no getpagesize() on
+ * the way. This is what the per-dirty-page plan builder resolves through, so
+ * it stays in one translation unit (-fPIC: nothing crosses a PLT). NULL when
+ * unarmed, when @host lies outside every block, or when the slot is unmapped.
+ * Off the hot path a candidate whose versions[] entry is still SF_SLOT_NONE
+ * takes the lazy fill through sf_version_of().
+ */
+uint8_t *sf_backing_page_host(const void *host)
 {
-    size_t p;
+    uint64_t va = (uint64_t)(uintptr_t)host;
 
-    if (!g_versions || !sf_key_to_pidx(key, &p)) {
+    if (!g_versions) {
         return NULL;
     }
-    return sf_slot_page(sf_version_of((uint32_t)p).slot);
+    for (size_t b = 0; b < sf_n_blocks; b++) {
+        uint64_t off = va - (uint64_t)(uintptr_t)sf_blocks[b].host;
+
+        if (off < sf_blocks[b].len) {
+            size_t p = g_pgbase[b] + (off >> g_page_shift);
+            uint32_t slot = g_versions[p].slot;
+
+            if (slot == SF_SLOT_NONE) {
+                slot = sf_version_of((uint32_t)p).slot;
+            }
+            return slot_page(slot);
+        }
+    }
+    return NULL;
 }
 
 void sf_backing_set_active(SfSnapNode *n)
