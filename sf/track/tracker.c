@@ -338,6 +338,10 @@ static void sf_track_drain_hybrid(SfDrainEvent ev, uint32_t src_id, uint32_t dst
      * order 2's scan_anomaly watchdog) differs. evict_limit = 0 above is what
      * keeps it a pure diagnostic: rationed evictions would be order-dependent. */
     g_ahdr->probe_order = sf_config()->probe_order;
+    /* track.probe_prefetch: software-prefetch distance inside the kernel's
+     * judgement loop (probe_order 0 only). Diagnostic, verdict unchanged — a
+     * prefetch has no architectural effect. */
+    g_ahdr->prefetch_dist = sf_config()->probe_prefetch;
     g_ahdr->flags = 0;
     /* diagnostics: bit0 (track.harvest_noflush) skip the post-clear TLB flush,
      * INCORRECT for real runs; bit1 (track.harvest_prewarm) kernel read-sweeps
@@ -378,7 +382,7 @@ static void sf_track_drain_hybrid(SfDrainEvent ev, uint32_t src_id, uint32_t dst
          * unattributed rest of a doorbell is cyc_total minus the other six. */
         fprintf(stderr, "sf-hybrid: round=%zu n_cand=%llu out_n=%llu new_start=%llu "
                 "new_count=%llu tail=%llu spill=%llu host_marks=%llu flags=%u "
-                "probe_order=%u scan_anomaly=%u cyc_prep=%llu cyc_sort=%llu "
+                "probe_order=%u prefetch=%u scan_anomaly=%u cyc_prep=%llu cyc_sort=%llu "
                 "cyc_judge=%llu cyc_newseg=%llu cyc_compact=%llu cyc_flush=%llu "
                 "cyc_total=%llu\n",
                 g_round,
@@ -388,7 +392,7 @@ static void sf_track_drain_hybrid(SfDrainEvent ev, uint32_t src_id, uint32_t dst
                 (unsigned long long)g_ahdr->tail,
                 (unsigned long long)g_ahdr->spill,
                 (unsigned long long)g_ahdr->host_marks, g_ahdr->flags,
-                g_ahdr->probe_order, g_ahdr->scan_anomaly,
+                g_ahdr->probe_order, g_ahdr->prefetch_dist, g_ahdr->scan_anomaly,
                 (unsigned long long)g_ahdr->cyc[KVM_SF_PH_PREP],
                 (unsigned long long)g_ahdr->cyc[KVM_SF_PH_SORT],
                 (unsigned long long)g_ahdr->cyc[KVM_SF_PH_JUDGE],

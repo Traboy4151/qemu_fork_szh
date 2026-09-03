@@ -644,6 +644,14 @@ struct kvm_sf_arena_hdr {
 				 * candidate, i.e. the "candidate == writable leaf"
 				 * membership invariant is broken and that write would
 				 * be missed */
+	__u32 prefetch_dist;	/* in: probe_order 0 only — before judging candidate i,
+				 * software-prefetch the leaf SPTE of candidate
+				 * i + prefetch_dist (0 = no prefetch, production
+				 * default). DIAGNOSTIC and verdict-neutral: a
+				 * prefetch has no architectural effect, it only
+				 * overlaps the "read sptep[i] then dereference it"
+				 * dependent DRAM access with the candidates ahead. */
+	__u32 pad2;
 	__u64 cyc[KVM_SF_PH_NR];/* out: rdtsc cycles per phase, indexed by KVM_SF_PH_* */
 };
 #define KVM_SF_ARENA_MAGIC	0x53464136u	/* 'SFA6': ignore range (was single ignore_gfn) */
@@ -1388,10 +1396,11 @@ struct kvm_enable_cap {
  * plausible-looking zeros (plan 2026-09-01-01 D22). Bump it on every change to
  * the sf KVM side that userspace can see; the engine fail-stops on a mismatch.
  * 1 = npt-dbit harvest + arena + tsc-freeze + cap + guest stack sampler.
- * 2 = + arena phase clock / probe_order / scan_anomaly (plan 2026-09-01-01 T9b). */
+ * 2 = + arena phase clock / probe_order / scan_anomaly (plan 2026-09-01-01 T9b).
+ * 3 = + arena prefetch_dist (plan 2026-09-01-01 T9c). */
 #define KVM_SF_CAP_VERSION_SHIFT 16
 #define KVM_SF_CAP_VERSION_MASK	0x00ff0000
-#define KVM_SF_PATCH_VERSION 2
+#define KVM_SF_PATCH_VERSION 3
 #define KVM_CAP_ARM_EL2 240
 #define KVM_CAP_ARM_EL2_E2H0 241
 #define KVM_CAP_RISCV_MP_STATE_RESET 242
