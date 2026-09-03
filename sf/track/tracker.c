@@ -333,6 +333,11 @@ static void sf_track_drain_hybrid(SfDrainEvent ev, uint32_t src_id, uint32_t dst
     g_ahdr->round = g_round;
     g_ahdr->aging = sf_config()->evict_after;
     g_ahdr->evict_limit = 0;   /* kernel default: cap (no per-round limit) */
+    /* track.probe_order: which order the kernel walks the old candidates in.
+     * Diagnostic — the verdict is identical for all three, only the cost (and
+     * order 2's scan_anomaly watchdog) differs. evict_limit = 0 above is what
+     * keeps it a pure diagnostic: rationed evictions would be order-dependent. */
+    g_ahdr->probe_order = sf_config()->probe_order;
     g_ahdr->flags = 0;
     /* diagnostics: bit0 (track.harvest_noflush) skip the post-clear TLB flush,
      * INCORRECT for real runs; bit1 (track.harvest_prewarm) kernel read-sweeps
@@ -369,15 +374,28 @@ static void sf_track_drain_hybrid(SfDrainEvent ev, uint32_t src_id, uint32_t dst
      * DBG line as the sptep-cache invalidation diagnostic. */
 
     if (sf_config()->hybrid_dbg) {
+        /* The cyc_* columns are the kernel's rdtsc phase clock (KVM_SF_PH_*); the
+         * unattributed rest of a doorbell is cyc_total minus the other six. */
         fprintf(stderr, "sf-hybrid: round=%zu n_cand=%llu out_n=%llu new_start=%llu "
-                "new_count=%llu tail=%llu spill=%llu host_marks=%llu flags=%u\n",
+                "new_count=%llu tail=%llu spill=%llu host_marks=%llu flags=%u "
+                "probe_order=%u scan_anomaly=%u cyc_prep=%llu cyc_sort=%llu "
+                "cyc_judge=%llu cyc_newseg=%llu cyc_compact=%llu cyc_flush=%llu "
+                "cyc_total=%llu\n",
                 g_round,
                 (unsigned long long)g_ahdr->n_cand, (unsigned long long)g_ahdr->out_n,
                 (unsigned long long)g_ahdr->new_start,
                 (unsigned long long)g_ahdr->new_count,
                 (unsigned long long)g_ahdr->tail,
                 (unsigned long long)g_ahdr->spill,
-                (unsigned long long)g_ahdr->host_marks, g_ahdr->flags);
+                (unsigned long long)g_ahdr->host_marks, g_ahdr->flags,
+                g_ahdr->probe_order, g_ahdr->scan_anomaly,
+                (unsigned long long)g_ahdr->cyc[KVM_SF_PH_PREP],
+                (unsigned long long)g_ahdr->cyc[KVM_SF_PH_SORT],
+                (unsigned long long)g_ahdr->cyc[KVM_SF_PH_JUDGE],
+                (unsigned long long)g_ahdr->cyc[KVM_SF_PH_NEWSEG],
+                (unsigned long long)g_ahdr->cyc[KVM_SF_PH_COMPACT],
+                (unsigned long long)g_ahdr->cyc[KVM_SF_PH_FLUSH],
+                (unsigned long long)g_ahdr->cyc[KVM_SF_PH_TOTAL]);
     }
     sf_dtrace_record(ev, src_id, dst_id);
 }

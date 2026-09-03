@@ -594,6 +594,18 @@ struct kvm_sf_arena {
  * This round's new pages are the segment [new_start, new_start+new_count) that
  * userspace fills src[] for + copies (not in out_idx). Kernel-private {sptep,age}
  * parallel va[] but never enter the arena. */
+/* sf/ per-doorbell phase clock (plan 2026-09-01-01 T9b): rdtsc cycles the harvest
+ * spent in each phase, indices into kvm_sf_arena_hdr.cyc[]. The unattributed
+ * residue is TOTAL minus the sum of the others. Diagnostic: nothing keys off it. */
+#define KVM_SF_PH_PREP		0	/* header validation + private-array (re)size */
+#define KVM_SF_PH_SORT		1	/* probe_order 1/2: build the gfn-ordered index */
+#define KVM_SF_PH_JUDGE		2	/* old-candidate probe + evict loop */
+#define KVM_SF_PH_NEWSEG	3	/* the new-page segment [n_cand, tail) */
+#define KVM_SF_PH_COMPACT	4	/* kernel-owned compaction + out_idx build */
+#define KVM_SF_PH_FLUSH		5	/* kvm_flush_remote_tlbs */
+#define KVM_SF_PH_TOTAL		6	/* the whole doorbell */
+#define KVM_SF_PH_NR		7
+
 struct kvm_sf_arena_hdr {
 	__u32 magic;		/* 'SFA4' = 0x53464134 */
 	__u32 cap;		/* max va[]/src[] entries (= total guest pages) */
@@ -620,6 +632,19 @@ struct kvm_sf_arena_hdr {
 				 * encoding — there is no base sentinel) */
 	__u32 flags;		/* out sticky: bit0 va[] full, bit1 out_idx[] full */
 	__u32 pad;		/* in: diag bits (bit0 skip-flush, bit1 prewarm) */
+	__u32 probe_order;	/* in: the order the harvest walks the old candidates in.
+				 * DIAGNOSTIC — all three decide identically, only the
+				 * memory-access pattern differs. 0 = candidate-array
+				 * order (production default); 1 = ascending gfn;
+				 * 2 = read every leaf page table the candidates touch
+				 * 512 entries at a time in address order, judging the
+				 * candidates among them in lockstep. */
+	__u32 scan_anomaly;	/* out: probe_order 2 only — leaves swept that are
+				 * present + writable + D-set while their gfn is NOT a
+				 * candidate, i.e. the "candidate == writable leaf"
+				 * membership invariant is broken and that write would
+				 * be missed */
+	__u64 cyc[KVM_SF_PH_NR];/* out: rdtsc cycles per phase, indexed by KVM_SF_PH_* */
 };
 #define KVM_SF_ARENA_MAGIC	0x53464136u	/* 'SFA6': ignore range (was single ignore_gfn) */
 #define KVM_SF_ARENA_FLAG_ENTFULL 0x1u
@@ -1362,10 +1387,11 @@ struct kvm_enable_cap {
  * from a different sf tree than the engine says so instead of handing back
  * plausible-looking zeros (plan 2026-09-01-01 D22). Bump it on every change to
  * the sf KVM side that userspace can see; the engine fail-stops on a mismatch.
- * 1 = npt-dbit harvest + arena + tsc-freeze + cap + guest stack sampler. */
+ * 1 = npt-dbit harvest + arena + tsc-freeze + cap + guest stack sampler.
+ * 2 = + arena phase clock / probe_order / scan_anomaly (plan 2026-09-01-01 T9b). */
 #define KVM_SF_CAP_VERSION_SHIFT 16
 #define KVM_SF_CAP_VERSION_MASK	0x00ff0000
-#define KVM_SF_PATCH_VERSION 1
+#define KVM_SF_PATCH_VERSION 2
 #define KVM_CAP_ARM_EL2 240
 #define KVM_CAP_ARM_EL2_E2H0 241
 #define KVM_CAP_RISCV_MP_STATE_RESET 242
