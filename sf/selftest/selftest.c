@@ -151,7 +151,7 @@ static void sf_selftest_track(Monitor *mon, bool *all_ok)
     void *tgt = (void *)0x1;
     void *tgt2 = (void *)0x2;
     char buf[160];
-    bool ok, full = true, rebase = true, possplit = true;
+    bool ok, full = true, rebase = true;
 
     FlatStore *st = sf_flat_store_new(&blk, 1, sf_tst_resolve, &c, SF_WP_ALL_EVERY_N, 0, 0);
 
@@ -185,22 +185,6 @@ static void sf_selftest_track(Monitor *mon, bool *all_ok)
         sf_flat_set_active(st, tgt2);    /* switch baseline → reset + clear */
         bool base0 = (sf_flat_plan(st, tgt)->n == 0);
         rebase = base2 && base0;
-        sf_flat_free(st);
-
-        /* pos-split tooth: a fresh generation is all net increment (unsure_n==0);
-         * after an in-place restore the kept set is carried (unsure prefix), the
-         * next drain's pages are net increment. build_diff memcmps only [0,unsure_n). */
-        struct sf_tst_rctx c4 = { region, shadow, 0 };
-        st = sf_flat_store_new(&blk, 1, sf_tst_resolve, &c4, SF_WP_ALL_EVERY_N, 0, 0);
-        sf_flat_set_active(st, tgt);
-        sf_flat_note_batch(st, b1, 3);                       /* 2 distinct, fresh gen */
-        const SfRestorePlan *pp = sf_flat_plan(st, tgt);
-        bool fresh = (pp->n == 2) && (pp->unsure_n == 0);
-        sf_flat_after_restore(st, tgt);                      /* in-place BLIND keep → pos=2 */
-        sf_flat_note_batch(st, b2, 2);                       /* p2 new (p1 dup) */
-        pp = sf_flat_plan(st, tgt);
-        bool carried = (pp->n == 3) && (pp->unsure_n == 2);
-        possplit = fresh && carried;
         sf_flat_free(st);
 
         /* FULL in-place after_restore clears; active must be set so it counts as
@@ -274,9 +258,9 @@ static void sf_selftest_track(Monitor *mon, bool *all_ok)
 
     snprintf(buf, sizeof(buf), "dedup+incremental (resolves=%d) radix=%s blind-keep%s",
              c.calls, radix ? "ok" : "MISMATCH",
-             kvm_enabled() ? "" : " + full-clear + rebase-switch + pos-split + reset_every_n + warmup_reset");
+             kvm_enabled() ? "" : " + full-clear + rebase-switch + reset_every_n + warmup_reset");
     report(mon, all_ok, "R3 flat-store logic",
-           ok && full && rebase && possplit && radix, buf);
+           ok && full && rebase && radix, buf);
     g_free(region);
     g_free(shadow);
 }

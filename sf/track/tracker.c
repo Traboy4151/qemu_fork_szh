@@ -438,7 +438,6 @@ static const SfRestorePlan *sf_wpcold_plan(void *target)
         pp = w;
     }
     g_wp_out.n = pp - g_wp_plan;
-    g_wp_out.unsure_n = 0;   /* every entry is a definite this-round write (D-bit) */
     g_wp_out.pages = g_wp_plan;
     return &g_wp_out;
 }
@@ -981,8 +980,8 @@ void sf_track_apply(const SfPlanPage *pages, size_t n)
         return;
     }
     if (sf_apply_merge()) {
-        /* Address-sort a scratch copy (the store's plan order carries the
-         * unsure_n carry semantics — don't touch it). Sort cost lands inside
+        /* Address-sort a scratch copy (the store's plan order is insertion
+         * order — don't touch it). Sort cost lands inside
          * the caller's ram timing window, so measurements stay honest. */
         static SfPlanPage *scratch;
         static size_t scratch_cap;

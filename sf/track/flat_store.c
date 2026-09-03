@@ -37,7 +37,6 @@ struct FlatStore {
     unsigned long    *member;        /* page-idx bitmap: in this generation's set */
     SfPlanPage       *plan;          /* insertion-ordered {dst,src} */
     size_t            n, cap, resolved_upto;
-    size_t            pos;           /* n as of the last restore = unsure/net-increment split */
     void             *plan_target;   /* target the src[0..resolved_upto) resolve to */
     void             *active;        /* set_active hint (fast path == plan_target) */
     SfRestorePlan     out;           /* returned by pointer */
@@ -105,7 +104,6 @@ const SfRestorePlan *sf_flat_plan(FlatStore *f, void *target)
 
     f->out.pages = f->plan;
     f->out.n = f->n;
-    f->out.unsure_n = f->pos;   /* carried/unsure prefix vs net-increment split */
     return &f->out;
 }
 
@@ -173,7 +171,6 @@ static void flat_clear_generation(FlatStore *f)
     bitmap_zero(f->member, f->blk_pgbase[f->n_blocks]);   /* [n_blocks] = total pages */
     f->n = 0;
     f->resolved_upto = 0;
-    f->pos = 0;               /* fresh generation: nothing carried, all net increment */
     f->inplace_since_reset = 0;
 }
 
@@ -210,7 +207,6 @@ size_t sf_flat_after_restore(FlatStore *f, void *target)
                 f->warmup_reset_done = true;
                 return n_reprotect;
             }
-            f->pos = f->n;
             return 0;
         }
         /* C1 reset_every_n: every N in-place rounds reprotect + clear (n=1 ≡ FULL).
@@ -221,9 +217,7 @@ size_t sf_flat_after_restore(FlatStore *f, void *target)
             flat_clear_generation(f);
             return n_reprotect;
         }
-        /* Keep writable + keep plan. Whole set is now carried → unsure next
-         * time; notes after this are the next generation's net increment. */
-        f->pos = f->n;
+        /* Keep writable + keep plan. */
         return 0;
     }
     n_reprotect = sf_kvm_reset_ring();  /* WP_ALL: reprotect this round's dirty */

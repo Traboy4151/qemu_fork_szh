@@ -676,11 +676,9 @@ SfSnapNode *sf_snap_build_diff(SfSnapNode *parent, bool activate,
                                SfSnapDiffTiming *timing_out, Error **errp)
 {
     size_t psize = qemu_real_host_page_size();
-    /* Default: confirm the WHOLE tracked set against the parent (memcmp ≈0.2-0.3us/
-     * page, cheaper than a page fault; drops ~9-26% write-same pages from the diff).
-     * snap.diff_unsure_only restricts the confirm to the carried/unsure prefix
-     * [0,unsure_n) — the pos-split fast path for save-latency-sensitive workloads. */
-    bool memcmp_all = !sf_config()->diff_unsure_only;
+    /* snap.diff_memcmp: confirm the tracked set against the parent and drop the
+     * write-same pages (~25% on tidb) — or store the whole set as-is. */
+    bool do_memcmp = sf_config()->diff_memcmp;
     bool timing = timing_out != NULL;
     SfSnapNode *node;
     const SfRestorePlan *plan;
@@ -728,13 +726,9 @@ SfSnapNode *sf_snap_build_diff(SfSnapNode *parent, bool activate,
         n_cand++;
         /* Diff dedup vs parent (plan 09-01 §4 D): drop pages that already equal the
          * parent — restore resolves through to the parent for them anyway, so they
-         * only bloat the diff. KVM dirty = "written", not "changed", so even the
-         * net-increment [unsure_n,n) holds write-same pages (~8-22% measured); the
-         * default memcmps the whole set to catch them. snap.diff_unsure_only limits it
-         * to the carried prefix [0,unsure_n) (the ones restored back → most likely
-         * ==parent) to save memcmp. Correctness identical (dropped pages == parent). */
-        if ((memcmp_all || i < plan->unsure_n) && src &&
-            sf_page_same(host, src, psize)) {
+         * only bloat the diff. KVM dirty = "written", not "changed", so the set
+         * holds write-same pages. Correctness identical either way. */
+        if (do_memcmp && src && sf_page_same(host, src, psize)) {
             continue;
         }
         size_t p;
@@ -753,7 +747,7 @@ SfSnapNode *sf_snap_build_diff(SfSnapNode *parent, bool activate,
      * to a run with diff_stat off). */
     if (sf_config()->diff_stat) {
         uint64_t ts = sf_now_ns();
-        size_t un_t = 0, un_s = 0, ni_t = 0, ni_s = 0;
+        size_t same = 0;
         uint64_t chg[4] = {0};
         for (size_t i = 0; i < plan->n; i++) {
             const uint8_t *s = plan->pages[i].src;
@@ -761,18 +755,16 @@ SfSnapNode *sf_snap_build_diff(SfSnapNode *parent, bool activate,
             if (nl) {
                 chg[nl == 1 ? 0 : nl <= 4 ? 1 : nl <= 16 ? 2 : 3]++;
             }
-            if (i < plan->unsure_n) { un_t++; un_s += (nl == 0); }
-            else                    { ni_t++; ni_s += (nl == 0); }
+            same += (nl == 0);
         }
         /* memcmp_all_us = cost of one full-set compare pass over pages the select
          * loop just walked, i.e. HOT — not the cost that pass would have cold.
          * chg* = histogram over the pages that differ, by how many 64 B lines of
          * the page changed (1 / 2-4 / 5-16 / 17-64): dense rewrite vs scattered. */
-        fprintf(stderr, "sf-diff-stat: parent=%u n=%zu unsure_n=%zu "
-                "unsure_same=%zu/%zu net_inc_same=%zu/%zu memcmp_all_us=%.1f "
+        fprintf(stderr, "sf-diff-stat: parent=%u n=%zu same=%zu memcmp_all_us=%.1f "
                 "chg1=%" PRIu64 " chg2_4=%" PRIu64 " chg5_16=%" PRIu64 " "
                 "chg17_64=%" PRIu64 "\n",
-                parent->id, plan->n, plan->unsure_n, un_s, un_t, ni_s, ni_t,
+                parent->id, plan->n, same,
                 (sf_now_ns() - ts) / 1000.0, chg[0], chg[1], chg[2], chg[3]);
     }
 

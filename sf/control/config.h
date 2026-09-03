@@ -127,7 +127,7 @@ typedef struct {
     bool          slot_populate;
     uint32_t      slot_pool_mb;
     bool          save_nt;
-    bool          diff_unsure_only;
+    bool          diff_memcmp;
     bool          diff_stat;
     uint32_t      restore_delay_us;
     bool          mmu_stats;
