@@ -588,12 +588,10 @@ struct kvm_sf_arena {
  * hooks DURING the round (no memslot dirty bitmap, no dirty-logging arming);
  * the doorbell consumes them as the new segment. Parallel arrays [0,n_cand):
  *   va[]  (__u64) page-aligned host VA (kernel-owned).
- *   src[] (__u64) golden source ptr; userspace fills it for the new-page segment
- *         only, the kernel moves it as an opaque payload when it compacts.
  * out_idx[] (__u32) = POST-compaction indices of OLD candidates dirty this round.
  * This round's new pages are the segment [new_start, new_start+new_count) that
- * userspace fills src[] for + copies (not in out_idx). Kernel-private {sptep,age}
- * parallel va[] but never enter the arena. */
+ * userspace copies (not in out_idx). Kernel-private {sptep,age} parallel va[]
+ * but never enter the arena. */
 /* sf/ per-doorbell phase clock (plan 2026-09-01-01 T9b): rdtsc cycles the harvest
  * spent in each phase, indices into kvm_sf_arena_hdr.cyc[]. The unattributed
  * residue is TOTAL minus the sum of the others. Diagnostic: nothing keys off it. */
@@ -608,11 +606,10 @@ struct kvm_sf_arena {
 
 struct kvm_sf_arena_hdr {
 	__u32 magic;		/* 'SFA4' = 0x53464134 */
-	__u32 cap;		/* max va[]/src[] entries (= total guest pages) */
+	__u32 cap;		/* max va[] entries (= total guest pages) */
 	__u32 out_cap;		/* max out_idx[] entries */
 	__u32 evict_limit;	/* in: max pages evicted per round (0 = cap) */
 	__u64 off_va;		/* byte offset of va[]  (__u64) */
-	__u64 off_src;		/* byte offset of src[] (__u64) */
 	__u64 off_out;		/* byte offset of out_idx[] (__u32) */
 	__u64 n_cand;		/* in/out: persistent candidate count (kernel updates) */
 	__u64 round;		/* in: current round number (aging clock) */
@@ -1397,10 +1394,12 @@ struct kvm_enable_cap {
  * the sf KVM side that userspace can see; the engine fail-stops on a mismatch.
  * 1 = npt-dbit harvest + arena + tsc-freeze + cap + guest stack sampler.
  * 2 = + arena phase clock / probe_order / scan_anomaly (plan 2026-09-01-01 T9b).
- * 3 = + arena prefetch_dist (plan 2026-09-01-01 T9c). */
+ * 3 = + arena prefetch_dist (plan 2026-09-01-01 T9c).
+ * 4 = arena src[] dropped: the layout is hdr / va[] / out_idx[] (plan
+ *     2026-09-01-01 T9e). */
 #define KVM_SF_CAP_VERSION_SHIFT 16
 #define KVM_SF_CAP_VERSION_MASK	0x00ff0000
-#define KVM_SF_PATCH_VERSION 3
+#define KVM_SF_PATCH_VERSION 4
 #define KVM_CAP_ARM_EL2 240
 #define KVM_CAP_ARM_EL2_E2H0 241
 #define KVM_CAP_RISCV_MP_STATE_RESET 242

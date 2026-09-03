@@ -53,13 +53,6 @@ static uint64_t                 *g_arena;        /* mmap base (owns) */
 static size_t                    g_arena_bytes;
 static struct kvm_sf_arena_hdr  *g_ahdr;
 static uint64_t                 *g_ava;          /* arena va[]  (candidate host VAs) */
-/* arena src[]: RETIRED (plan 2026-08-29-03 T1). The resident backing table makes
- * resolving a candidate an O(1) array read, so the per-candidate golden-pointer
- * cache — and the full re-resolve it forced whenever the restore target moved —
- * bought nothing and cost a whole invalidation rule. Userspace neither reads nor
- * writes the slot now; the kernel-side arena layout still carries it, and P2 of
- * that plan removes it there in one separate cut. */
-static uint64_t                 *g_asrc;
 static uint32_t                 *g_aout;         /* arena out_idx[] (dirty old candidates) */
 static size_t                    g_acap;         /* va/src/out capacity = total guest pages */
 static size_t                    g_round;
@@ -75,8 +68,7 @@ static void sf_track_arena_init(size_t total_pages)
 {
     size_t psize = qemu_real_host_page_size();
     size_t off_va = psize;                                /* hdr occupies page 0 */
-    size_t off_src = off_va + total_pages * sizeof(uint64_t);
-    size_t off_out = off_src + total_pages * sizeof(uint64_t);
+    size_t off_out = off_va + total_pages * sizeof(uint64_t);
     size_t bytes = ROUND_UP(off_out + total_pages * sizeof(uint32_t), psize);
 
     if (g_arena_bytes < bytes) {                          /* (re)map only on growth */
@@ -103,7 +95,6 @@ static void sf_track_arena_init(size_t total_pages)
     g_ahdr->cap = (uint32_t)total_pages;
     g_ahdr->out_cap = (uint32_t)total_pages;
     g_ahdr->off_va = off_va;
-    g_ahdr->off_src = off_src;
     g_ahdr->off_out = off_out;
     g_ahdr->n_cand = 0;
     /* The sf-shm TEMPORARY segment is the exclusion range: restore never copies
@@ -117,7 +108,6 @@ static void sf_track_arena_init(size_t total_pages)
     g_ahdr->ignore_base = (SF_SHM_GPA + SF_SHM_TEMP_OFF) >> 12;
     g_ahdr->ignore_n = sf_shm_len >> 12;
     g_ava = (uint64_t *)((uint8_t *)g_arena + off_va);
-    g_asrc = (uint64_t *)((uint8_t *)g_arena + off_src);
     g_aout = (uint32_t *)((uint8_t *)g_arena + off_out);
 
     /* Aging (track.evict_after, published per round below): evict a candidate
