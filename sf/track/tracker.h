@@ -23,8 +23,11 @@ typedef struct {
 /*
  * Resolve a live guest page's pristine restore source for target @target.
  * @host = live page; returns a pointer to its snapshot copy (owner ≤ target), or
- * NULL if it has none. Injected so the tracker/store stay independent of the
- * snapshot tree (prod wires sf_resolve; RAM-only tests wire a shadow lookup).
+ * NULL if it has none. Injected so the flat store stays independent of the
+ * snapshot tree: production wires the snap layer's resolve, the R3 selftest
+ * wires a counting shadow lookup (sf/selftest/selftest.c «flat restore-store»),
+ * which is what its "resolve called once per page" teeth measure. The wp-cold
+ * plan builder does NOT go through this — it resolves inline (sf_snap_page_src).
  * Stable for a fixed @target while its node chain lives (append-only tree).
  */
 typedef uint8_t *(*SfResolveFn)(void *target, void *host, void *user);
@@ -153,7 +156,7 @@ void sf_flat_free(FlatStore *f);
  * after_restore. begin arms KVM dirty tracking + a clean slate; end disarms.
  */
 void sf_track_begin(const SfBlockReg *blocks, size_t n_blocks,
-                    SfResolveFn resolve, void *user, FlatStore *store);
+                    FlatStore *store);
 void sf_track_end(void);
 
 /*

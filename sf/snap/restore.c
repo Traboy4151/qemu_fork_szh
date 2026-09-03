@@ -352,8 +352,9 @@ static int sf_root_selfcheck(Monitor *mon)
 /* ---- restore-tracker session (plan 2026-07-08-03 R4) --------------------- *
  * One flat restore-store per snapshot tree, armed over the block registry. The
  * store holds the persistent collect∪HOT set; the snap layer adds cross-node
- * path pages at restore time. Resolve is injected: host → key → sf_resolve, with
- * NO_RESTORE pages resolving to NULL (never rolled back). */
+ * path pages at restore time. Both the store and the wp-cold plan builder
+ * resolve through sf_snap_page_src (sf/snap/backing.h), with NO_RESTORE pages
+ * resolving to NULL (never rolled back). */
 
 static FlatStore      *g_snap_store;
 static SfBlockReg     *g_snap_blockregs;   /* borrowed by g_snap_store */
@@ -371,10 +372,9 @@ static void sf_snap_set_active_node(SfSnapNode *node)
     }
 }
 
-/* The general resolve — any target, any page — kept out of line so the hot
- * callback below carries no stack object (and so no stack canary). */
-static __attribute__((noinline)) uint8_t *sf_snap_resolve_walk(void *target,
-                                                               void *host)
+/* The general resolve — any target, any page. Out of line (the hot case is the
+ * header inline sf_snap_page_src) and taking no stack object, so no canary. */
+uint8_t *sf_snap_resolve_walk(void *target, void *host)
 {
     SfPageKey key;
 
@@ -384,27 +384,12 @@ static __attribute__((noinline)) uint8_t *sf_snap_resolve_walk(void *target,
     return sf_resolve((SfSnapNode *)target, key);
 }
 
+/* What production plugs into the flat store's injected resolve (ring/full-scan
+ * modes; the wp-cold builder calls sf_snap_page_src straight). */
 static uint8_t *sf_snap_resolve_cb(void *target, void *host, void *user)
 {
     (void)user;
-    if (sf_shm_contains(host)) {
-        return NULL;   /* NO_RESTORE: not saved, not rolled back */
-    }
-    /* versions[] IS the active baseline, so the hot case — every in-place
-     * restore, and the plan of every cross restore, both resolved to the active
-     * node — is one straight line from the host VA to the page (plus, once per
-     * page per session, the walk that fills it). It answers NULL when unarmed,
-     * for a VA outside every block, or for an unmapped slot; the walk below
-     * gives the same answer for those, and any other target walks the tree,
-     * which keeps sf_resolve general (sf_root_selfcheck leans on it). */
-    if ((SfSnapNode *)target == sf_active) {
-        uint8_t *p = sf_backing_page_host(host);
-
-        if (p) {
-            return p;
-        }
-    }
-    return sf_snap_resolve_walk(target, host);
+    return sf_snap_page_src(target, host);
 }
 
 void sf_snap_tracker_disarm(void)
@@ -442,7 +427,7 @@ int sf_snap_tracker_arm(SfSnapNode *active, Error **errp)
     sf_backing_build(active);
     /* wp-cold (Stage A) is store-less — the kernel-owned arena IS the candidate
      * store; the tracker builds the plan from it. The other modes use flat_store
-     * (member/plan + ring/full-scan drain). Resolve is injected either way. */
+     * (member/plan + ring/full-scan drain, resolve injected). */
     g_snap_store = (sf_track_mode() == SF_WP_COLD) ? NULL :
                    sf_flat_store_new(g_snap_blockregs, sf_n_blocks,
                                      sf_snap_resolve_cb, NULL, sf_track_mode(),
@@ -450,8 +435,7 @@ int sf_snap_tracker_arm(SfSnapNode *active, Error **errp)
                                       * sf_track_validate before we get here */
                                      (size_t)MAX(sf_config()->reset_every_n, 0),
                                      sf_config()->warmup_reset);
-    sf_track_begin(g_snap_blockregs, sf_n_blocks, sf_snap_resolve_cb, NULL,
-                   g_snap_store);
+    sf_track_begin(g_snap_blockregs, sf_n_blocks, g_snap_store);
     sf_track_set_active(active);
     return 0;
 }

@@ -33,6 +33,7 @@
 #define SF_SNAP_BACKING_H
 
 #include "sf/snap/node.h"
+#include "sf/shm.h"      /* sf_shm_contains: NO_RESTORE pages have no source */
 
 #define SF_SLOT_NONE 0xFFFFFFFFu
 
@@ -100,9 +101,90 @@ void      sf_version_set(uint32_t p, uint32_t slot);
 /* The version of @p that @from (or an ancestor) sees — the Bloom up-walk. Used
  * for the lazy fill (from = active) and by a cross restore (from = LCA). */
 SfVersion sf_version_walk(SfSnapNode *from, uint32_t p, size_t *steps);
-/* owner_active page for the guest page at host VA @host (the per-dirty-page
- * hot resolve), or NULL when unarmed / outside every block / slot unmapped. */
-uint8_t  *sf_backing_page_host(const void *host);
+/* ---- the per-dirty-page hot resolve --------------------------------------
+ * Everything sf_backing_page_host reads, in one object, so that resolve can be
+ * a header inline: the plan builder lives in sf/track and -fPIC gives it no way
+ * to inline a call into backing.c. backing.c owns every write; readers treat it
+ * as read-only. */
+typedef struct SfBackingHot {
+    SfVersion *versions;    /* versions[p]; NULL = no tracker session armed */
+    size_t    *pgbase;      /* [b] = first dense idx of block b; [n] = N */
+    uint8_t   *root_data;   /* the root store's copies: slots [0,N) */
+    uint8_t   *slot_va;     /* reservation base (slot 0 would live here) */
+    size_t     n_pages;     /* N */
+    unsigned   page_shift;  /* log2(host page): slot/page arithmetic is a shift */
+} SfBackingHot;
+extern SfBackingHot sf_backing_hot;
+
+/* data[s] for a slot known not to be SF_SLOT_NONE. NULL if its half of the
+ * space is unmapped (no root store / no reservation). */
+static inline uint8_t *sf_backing_slot_page(uint32_t s)
+{
+    uint8_t *base = s < sf_backing_hot.n_pages ? sf_backing_hot.root_data
+                                               : sf_backing_hot.slot_va;
+    return base ? base + ((size_t)s << sf_backing_hot.page_shift) : NULL;
+}
+
+/* The lazy fill: @p has no versions[] entry yet (backing.c). */
+uint8_t *sf_backing_page_slow(size_t p);
+
+/*
+ * The owner_active page for the guest page at host VA @host, in one straight
+ * line (plan 2026-09-01-01 D59 (2)): block scan, shift to the dense index,
+ * versions[] read, slot arithmetic — no call, no division, no getpagesize() on
+ * the way. NULL when unarmed, when @host lies outside every block, or when the
+ * slot is unmapped.
+ */
+static inline uint8_t *sf_backing_page_host(const void *host)
+{
+    uint64_t va = (uint64_t)(uintptr_t)host;
+
+    if (!sf_backing_hot.versions) {
+        return NULL;
+    }
+    for (size_t b = 0; b < sf_n_blocks; b++) {
+        uint64_t off = va - (uint64_t)(uintptr_t)sf_blocks[b].host;
+
+        if (off < sf_blocks[b].len) {
+            size_t p = sf_backing_hot.pgbase[b] + (off >> sf_backing_hot.page_shift);
+            uint32_t slot = sf_backing_hot.versions[p].slot;
+
+            if (slot == SF_SLOT_NONE) {
+                return sf_backing_page_slow(p);
+            }
+            return sf_backing_slot_page(slot);
+        }
+    }
+    return NULL;
+}
+
+/* The general resolve — any target, any page (sf/snap/restore.c). */
+uint8_t *sf_snap_resolve_walk(void *target, void *host);
+
+/*
+ * The pristine restore source of live guest page @host for restore target
+ * @target, or NULL if it has none. THE per-dirty-page resolve: the plan builder
+ * in sf/track calls it once per candidate, so it is an inline whose hot case —
+ * every in-place restore, and the plan of every cross restore, both resolved to
+ * the active node — is the straight line above. versions[] IS the active
+ * baseline; any other target, and any page the table answers NULL for, walks
+ * the tree out of line (which keeps sf_resolve general: sf_root_selfcheck leans
+ * on it).
+ */
+static inline uint8_t *sf_snap_page_src(void *target, void *host)
+{
+    if (sf_shm_contains(host)) {
+        return NULL;   /* NO_RESTORE: not saved, not rolled back */
+    }
+    if ((SfSnapNode *)target == sf_active) {
+        uint8_t *p = sf_backing_page_host(host);
+
+        if (p) {
+            return p;
+        }
+    }
+    return sf_snap_resolve_walk(target, host);
+}
 /* The node versions[] is baselined to. Moves with the active node. */
 void sf_backing_set_active(SfSnapNode *n);
 

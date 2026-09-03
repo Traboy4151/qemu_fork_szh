@@ -2,8 +2,7 @@
  * sf/track/tracker — thin glue between the KVM dirty-ring primitives and a
  * pluggable restore store (plan 2026-07-08-03 §3.2). It owns nothing but the
  * drain buffer + the 2-thread apply worker; all policy lives in the store, all
- * protection in the store's boundary hooks. resolve is injected so the tracker
- * stays independent of the snapshot tree. Clean-room: no Nyx code.
+ * protection in the store's boundary hooks. Clean-room: no Nyx code.
  */
 #include "qemu/osdep.h"
 #include <sched.h>
@@ -21,11 +20,11 @@
 #include "system/ramblock.h"     /* sf_track_arena_register: total guest pages */
 #include "system/ramlist.h"
 #include "sf/track/tracker.h"
+#include "sf/snap/node.h"
+#include "sf/snap/backing.h"     /* sf_snap_page_src: the per-dirty-page resolve */
 #include "sf/shm.h"              /* SF_SHM_GPA + sf_shm_len: the arena ignore range */
 #include "sf/control/config.h"   /* the track.* / vm.mlock rows of the config table */
 
-static SfResolveFn       g_resolve;
-static void             *g_user;
 static FlatStore        *g_store;
 static bool              g_armed;
 
@@ -394,16 +393,9 @@ static void sf_track_drain_hybrid(SfDrainEvent ev, uint32_t src_id, uint32_t dst
     sf_dtrace_record(ev, src_id, dst_id);
 }
 
-/* Resolve one candidate's golden src via the injected resolver (host VA -> golden
- * ptr for @target; NO_RESTORE pages resolve to NULL and are skipped on apply). */
-static inline uint64_t sf_wp_resolve(void *target, uint64_t va)
-{
-    return (uint64_t)(uintptr_t)g_resolve(target, (void *)(uintptr_t)va, g_user);
-}
-
 /* Stage A wp-cold plan builder: build the restore plan straight from the arena.
  * out_idx = old scattered dirty; the [new_start,new_count) segment = this round
- * new pages. Every entry resolves through g_resolve on the spot: that is one
+ * new pages. Every entry resolves on the spot: that is one
  * backing-table read per page (plan 2026-08-29-03 T1), so there is no arena src
  * cache to keep and no "target moved, re-resolve all n_cand" cliff any more. */
 static const SfRestorePlan *sf_wpcold_plan(void *target)
@@ -425,7 +417,7 @@ static const SfRestorePlan *sf_wpcold_plan(void *target)
             continue;   /* selftest teeth: keep the dropped page out */
         }
         g_wp_plan[k].dst = dst;
-        g_wp_plan[k].src = (uint8_t *)(uintptr_t)sf_wp_resolve(target, g_ava[i]);
+        g_wp_plan[k].src = sf_snap_page_src(target, dst);
         k++;
     }
     for (uint64_t i = new_start; i < new_start + new_count; i++) {
@@ -434,7 +426,7 @@ static const SfRestorePlan *sf_wpcold_plan(void *target)
             continue;
         }
         g_wp_plan[k].dst = dst;
-        g_wp_plan[k].src = (uint8_t *)(uintptr_t)sf_wp_resolve(target, g_ava[i]);
+        g_wp_plan[k].src = sf_snap_page_src(target, dst);
         k++;
     }
     g_wp_out.unsure_n = 0;   /* every entry is a definite this-round write (D-bit) */
@@ -541,14 +533,12 @@ void sf_track_validate(void)
 }
 
 void sf_track_begin(const SfBlockReg *blocks, size_t n_blocks,
-                    SfResolveFn resolve, void *user, FlatStore *store)
+                    FlatStore *store)
 {
     SfTrackMode mode = sf_track_mode();
     bool dbit = sf_track_dbit(mode);
     size_t cap;
 
-    g_resolve = resolve;
-    g_user = user;
     g_store = store;
     /* Borrowed for the session (the caller freezes it for the tree's lifetime),
      * with the prefix sum that makes host VA -> dense page index one add. */
@@ -633,7 +623,6 @@ void sf_track_end(void)
 {
     /* Detach only; the snap layer owns the store's lifetime (sf_flat_free). */
     g_store = NULL;
-    g_resolve = NULL;
     if (g_armed) {
         SfTrackMode mode = sf_track_mode();
         if (mode == SF_WP_COLD) {
