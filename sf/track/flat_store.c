@@ -15,7 +15,7 @@
 #include "qemu/bitmap.h"
 #include "system/kvm.h"
 #include "sf/track/tracker.h"
-#include "sf/control/config.h"   /* track.dirty_trace */
+#include "sf/control/config.h"   /* track.overlap_trace */
 
 struct FlatStore {
     const SfBlockReg *blocks;        /* borrowed; page-index space */
@@ -46,7 +46,7 @@ struct FlatStore {
      * moved into the kernel-owned arena (sf/track/tracker.c + the kvm patch), so
      * flat_store no longer carries round_idx/sub/last_dirty/mark/remap. */
 
-    /* A3/A4 debug trace (track.dirty_trace): per steady/in-place round member plus
+    /* A3/A4 debug trace (track.overlap_trace): per steady/in-place round member plus
      * running intersection/union. FULL only (blind's member accumulates, no
      * per-round isolation). Untouched + unallocated unless enabled -> hot path
      * zero intrusion. */
@@ -158,7 +158,7 @@ static void flat_dbg_note(FlatStore *f)
     }
 
     fprintf(stderr,
-            "sf-dirty-trace: round=%zu this=%zu common=%zu union=%zu "
+            "sf-overlap-trace: round=%zu this=%zu common=%zu union=%zu "
             "overlap_prev=%zu overlap_union=%zu union_per_round=%.3f "
             "runs=%zu run_max=%zu run_mean=%.1f pages_in_runs_ge8=%zu singles=%zu\n",
             f->dbg_rounds, pc_this, pc_common, pc_union,
@@ -310,7 +310,7 @@ FlatStore *sf_flat_store_new(const SfBlockReg *blocks, size_t n_blocks,
     f->blk_pgbase[n_blocks] = base;
     f->member = bitmap_new(base ? base : 1);
 
-    f->dbg_on = sf_config()->dirty_trace;   /* A3: opt-in, FULL diagnostic */
+    f->dbg_on = sf_config()->overlap_trace;   /* A3: opt-in, FULL diagnostic */
     if (f->dbg_on) {
         f->dbg_common = bitmap_new(base ? base : 1);
         f->dbg_union = bitmap_new(base ? base : 1);

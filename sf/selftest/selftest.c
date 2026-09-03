@@ -415,7 +415,7 @@ static size_t sf_tst_rollback(void)
 {
     const SfRestorePlan *p;
 
-    sf_track_drain();
+    sf_track_drain(SF_DRAIN_EVENT_NONE, sf_active->id, sf_active->id);
     p = sf_track_plan(sf_active);
     sf_track_apply(p->pages, p->n);
     sf_track_after_restore(sf_active);
@@ -1723,7 +1723,7 @@ bool sf_r3_spike_run(Monitor *mon, hwaddr gpa)
     uint32_t pre = sf_rd32(gpa);
     sf_run_guest_ms(60);
     uint32_t post = sf_rd32(gpa);
-    sf_track_drain();
+    sf_track_drain(SF_DRAIN_EVENT_NONE, sf_active->id, sf_active->id);
     uint64_t collected = sf_track_plan(sf_active)->n;
 
     bool survived = true;   /* we're here → guest did not crash */
@@ -1871,7 +1871,7 @@ bool sf_remap_all_run(Monitor *mon)
     pre = sf_rd32(SF_ST_BASE);
     sf_run_guest_ms(60);
     post = sf_rd32(SF_ST_BASE);
-    sf_track_drain();
+    sf_track_drain(SF_DRAIN_EVENT_NONE, sf_active->id, sf_active->id);
     collected = sf_track_plan(sf_active)->n;
 
     survived = true;            /* we're here → no stale-EPT crash */

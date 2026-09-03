@@ -105,7 +105,8 @@ typedef struct {
     bool          harvest_prewarm;
     bool          hybrid_dbg;
     bool          dbit1_log;
-    bool          dirty_trace;         /* flat-store common/union bitmaps */
+    bool          overlap_trace;       /* flat-store common/union bitmaps */
+    char          dirty_trace[256];    /* wp-cold per-round dirty trace: output DIR */
     bool          apply_merge_trace;   /* the achieved-merge-rate line */
     bool          apply_nt;
     bool          apply_merge;

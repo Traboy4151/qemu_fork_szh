@@ -4128,7 +4128,9 @@ int kvm_cpu_exec(CPUState *cpu)
             if (sf_track_active()) {
                 /* sf owns the ring: drain the full ring into the restore store
                  * and reclaim the slots (store's after_drain policy). */
-                sf_track_drain();
+                /* Mid-round ring-full drain: no boundary, and no node in reach
+                 * from the accel layer. */
+                sf_track_drain(SF_DRAIN_EVENT_NONE, SF_DTRACE_NO_NODE, SF_DTRACE_NO_NODE);
                 sf_track_after_drain();
             } else {
                 /*

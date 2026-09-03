@@ -11,6 +11,7 @@
 #define SF_TRACK_TRACKER_H
 
 #include "qemu/osdep.h"
+#include "sf/track/sf-dtrace.h"   /* SfDrainEvent + the trace wire format */
 
 /* Guest RAM region registry: defines the dense page-index space + idx↔host.
  * Reuses the snap layer's block enumeration ({host,len} per RAMBlock). */
@@ -155,7 +156,16 @@ void sf_track_begin(const SfBlockReg *blocks, size_t n_blocks,
                     SfResolveFn resolve, void *user, FlatStore *store);
 void sf_track_end(void);
 
-void sf_track_drain(void);                        /* ring/scan → flat note_batch (wp-cold: arena doorbell) */
+/*
+ * What this drain is a boundary OF, in terms of the tracked baseline: the
+ * candidate set's write probability jumps at exactly these events, so the
+ * predictor (plan 2026-09-01-01 D55) conditions on them and track.dirty_trace
+ * records them. SfDrainEvent + the id conventions are the wire definition in
+ * sf-dtrace.h (source: tools/sf/wire/src/dtrace.rs); callers with no node at
+ * hand (the ring-full path) pass SF_DTRACE_NO_NODE.
+ * The drain itself: ring/scan → flat note_batch (wp-cold: arena doorbell).
+ */
+void sf_track_drain(SfDrainEvent ev, uint32_t src_id, uint32_t dst_id);
 const SfRestorePlan *sf_track_plan(void *target); /* live-dirty rollback plan */
 #ifdef __x86_64__
 /* Non-temporal page copy: streaming stores skip the destination's write-allocate

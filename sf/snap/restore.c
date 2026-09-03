@@ -639,7 +639,9 @@ SfSnapNode *sf_snap_build_diff(SfSnapNode *parent, bool activate,
 
     /* plan = drain + plan (dirty set vs parent). */
     if (timing) { t_plan0 = sf_now_ns(); }
-    sf_track_drain();
+    /* STEP: the baseline moves from @parent to the node this call is about to
+     * create, whose id sf_node_new will hand out next. */
+    sf_track_drain(SF_DRAIN_EVENT_STEP, parent->id, sf_node_peek_next_id());
     plan = sf_track_plan(parent);
     if (timing) { t_plan1 = sf_now_ns(); }
 
@@ -1158,7 +1160,8 @@ int sf_snap_delta_restore(uint32_t dst_id, Error **errp)
         return -EPERM;
     }
 
-    sf_track_drain();
+    sf_track_drain(dst == src ? SF_DRAIN_EVENT_NONE : SF_DRAIN_EVENT_JUMP,
+                   src->id, dst->id);
     /* Resolve the live-dirty plan against the CURRENT baseline: that is the one
      * target the backing table answers in O(1), and a cross restore recomputes
      * the sources it needs anyway (sf_restore_apply_ram). */
@@ -1515,7 +1518,8 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
     if (timing) {
         t_pre = sf_now_ns();
     }
-    sf_track_drain();
+    sf_track_drain(dst == src ? SF_DRAIN_EVENT_NONE : SF_DRAIN_EVENT_JUMP,
+                   src->id, dst->id);
     if (timing) {
         t_drain = sf_now_ns();
     }

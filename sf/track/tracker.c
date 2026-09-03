@@ -29,6 +29,11 @@ static void             *g_user;
 static FlatStore        *g_store;
 static bool              g_armed;
 
+/* Guest RAM registry, kept for host VA -> dense page index (track.dirty_trace). */
+static const SfBlockReg *g_blocks;
+static size_t            g_n_blocks;
+static uint64_t         *g_blk_pgbase;   /* prefix sum of block page counts */
+
 /* Drain scratch: host pages read from the ring in one batch (reused). Sized to
  * the whole ring so a single drain never truncates. */
 static void  **g_hostbuf;
@@ -221,7 +226,108 @@ static void sf_spill_at_round_maybe(void)
     }
 }
 
-static void sf_track_drain_hybrid(void)
+/* ---- track.dirty_trace: the policy-free per-round dirty record --------------
+ * One record per wp-cold drain: what boundary it was, which baseline nodes it
+ * ran between, the kernel's own candidate-set counters, and this round's dirty
+ * page set (old candidates the harvest found dirty + the new-page segment —
+ * together the exact set the restore plan is built from). Page identity is the
+ * dense page index (the block registry laid end to end), i.e. the numbering the
+ * snapshot layer's page_of arrays and root.ram already use.
+ *
+ * Policy-free on purpose: the offline replayer (tools/sf/dirtytrace) re-derives
+ * ANY candidate-set policy from it, so the engine never has to run one to be
+ * measured (plan 2026-09-01-01 D55). Format = sf-dtrace.h (wire source
+ * tools/sf/wire/src/dtrace.rs).
+ */
+static FILE     *g_dtrace;
+static uint32_t *g_dtrace_buf;
+static size_t    g_dtrace_cap;
+
+/* host VA -> dense page index; fail-loud, a candidate outside guest RAM is a bug
+ * (the kernel only ever appends guest pages). */
+static uint32_t sf_dtrace_pidx(uint64_t va)
+{
+    size_t psize = qemu_real_host_page_size();
+
+    for (size_t b = 0; b < g_n_blocks; b++) {
+        uint64_t base = (uint64_t)(uintptr_t)g_blocks[b].host;
+        if (va >= base && va < base + g_blocks[b].len) {
+            return (uint32_t)(g_blk_pgbase[b] + (va - base) / psize);
+        }
+    }
+    error_report("sf: dirty_trace: candidate VA 0x%llx outside every guest RAM block",
+                 (unsigned long long)va);
+    abort();
+}
+
+/* track.dirty_trace names a DIRECTORY, not a file: builder and worker QEMUs are
+ * spawned with the launcher's cwd (sf/controller spawn_qemu sets none), so a
+ * plain relative path would have them writing the same file. The pid in the name
+ * is what keeps them apart. O_EXCL because batch products are never auto-cleaned
+ * (CLAUDE.md): a re-run into a used name stops instead of overwriting evidence. */
+static void sf_dtrace_open(void)
+{
+    const char *dir = sf_config()->dirty_trace;
+    SfDtraceFileHdr hdr = {
+        .magic = SF_DTRACE_MAGIC,
+        .version = SF_DTRACE_VERSION,
+        .page_size = (uint32_t)qemu_real_host_page_size(),
+        .total_pages = g_acap,
+    };
+    char path[512];
+    int fd;
+
+    if (!dir[0] || sf_track_mode() != SF_WP_COLD || g_dtrace) {
+        return;
+    }
+    snprintf(path, sizeof(path), "%s/round-trace.%d.bin", dir, (int)getpid());
+    fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    if (fd < 0 || !(g_dtrace = fdopen(fd, "w"))) {
+        error_report("sf: track.dirty_trace: cannot create %s: %s", path, strerror(errno));
+        abort();
+    }
+    if (fwrite(&hdr, sizeof(hdr), 1, g_dtrace) != 1) {
+        error_report("sf: track.dirty_trace: header write to %s failed", path);
+        abort();
+    }
+    fprintf(stderr, "sf-dirty-trace: writing %s\n", path);
+}
+
+static void sf_dtrace_record(SfDrainEvent ev, uint32_t src_id, uint32_t dst_id)
+{
+    uint64_t out_n = g_ahdr->out_n, new_start = g_ahdr->new_start;
+    uint64_t new_count = g_ahdr->new_count, n = out_n + new_count;
+    SfDtraceRecHdr hdr = {
+        .round = (uint32_t)g_round, .event = ev, .src_id = src_id, .dst_id = dst_id,
+        .n_cand = (uint32_t)g_ahdr->n_cand, .out_n = (uint32_t)out_n,
+        .new_count = (uint32_t)new_count, .n_pages = (uint32_t)n,
+    };
+    size_t k = 0;
+
+    if (!g_dtrace) {
+        return;
+    }
+    if (g_dtrace_cap < n) {
+        g_dtrace_cap = n;
+        g_dtrace_buf = g_renew(uint32_t, g_dtrace_buf, g_dtrace_cap);
+    }
+    for (uint64_t j = 0; j < out_n; j++) {
+        g_dtrace_buf[k++] = sf_dtrace_pidx(g_ava[g_aout[j]]);
+    }
+    for (uint64_t i = new_start; i < new_start + new_count; i++) {
+        g_dtrace_buf[k++] = sf_dtrace_pidx(g_ava[i]);
+    }
+    if (fwrite(&hdr, sizeof(hdr), 1, g_dtrace) != 1 ||
+        (n && fwrite(g_dtrace_buf, 4, n, g_dtrace) != n) ||
+        /* flushed per record: a run normally ends with the worker QEMU killed,
+         * and a half-buffered tail would silently shorten the trace. */
+        fflush(g_dtrace)) {
+        error_report("sf: track.dirty_trace: write failed: %s", strerror(errno));
+        abort();
+    }
+}
+
+static void sf_track_drain_hybrid(SfDrainEvent ev, uint32_t src_id, uint32_t dst_id)
 {
     g_round++;
     g_ahdr->round = g_round;
@@ -273,6 +379,7 @@ static void sf_track_drain_hybrid(void)
                 (unsigned long long)g_ahdr->spill,
                 (unsigned long long)g_ahdr->host_marks, g_ahdr->flags);
     }
+    sf_dtrace_record(ev, src_id, dst_id);
 }
 
 /* Resolve one candidate's golden src via the injected resolver (host VA -> golden
@@ -431,6 +538,15 @@ void sf_track_begin(const SfBlockReg *blocks, size_t n_blocks,
     g_resolve = resolve;
     g_user = user;
     g_store = store;
+    /* Borrowed for the session (the caller freezes it for the tree's lifetime),
+     * with the prefix sum that makes host VA -> dense page index one add. */
+    g_blocks = blocks;
+    g_n_blocks = n_blocks;
+    g_blk_pgbase = g_renew(uint64_t, g_blk_pgbase, n_blocks ? n_blocks : 1);
+    for (size_t b = 0, acc = 0; b < n_blocks; b++) {
+        g_blk_pgbase[b] = acc;
+        acc += DIV_ROUND_UP(blocks[b].len, qemu_real_host_page_size());
+    }
 
     if (dbit) {
         /* NPT D-bit mode (plan 2026-07-14-03): pages stay writable, hardware sets
@@ -453,6 +569,7 @@ void sf_track_begin(const SfBlockReg *blocks, size_t n_blocks,
              * range is only known once the region exists, i.e. after presetup).
              * The 4K gate has been on since machine_init_done either way. */
             sf_track_arena_init(cap);
+            sf_dtrace_open();   /* needs g_acap; one file per process, re-arm reuses it */
             /* Baseline discard: one doorbell to drop anything appended between
              * arena registration and now (n_cand=0), then the one REPROTECT_ALL
              * of the session (sf_wpcold_arm) to arm the hooks and set t=0. */
@@ -549,14 +666,14 @@ static void sf_tripwire_inject_at_drain_maybe(void)
     }
 }
 
-void sf_track_drain(void)
+void sf_track_drain(SfDrainEvent ev, uint32_t src_id, uint32_t dst_id)
 {
     size_t n;
     SfTrackMode mode = sf_track_mode();
 
     sf_tripwire_inject_at_drain_maybe();
     if (mode == SF_WP_COLD) {   /* Stage A: store-less arena doorbell */
-        sf_track_drain_hybrid();
+        sf_track_drain_hybrid(ev, src_id, dst_id);
         return;
     }
     if (!g_store) {
