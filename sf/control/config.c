@@ -226,7 +226,7 @@ static SfCfgItem sf_cfg_table[] = {
       .help = "confirm only the carried/unsure prefix when building a diff — faster saves, keeps some write-same pages. Correctness is unaffected either way: a dropped page is one that already equals the parent" },
     { .key = "snap.diff_stat", .type = SF_T_BOOL, .def = "0", .runtime = true,
       .dst = &sf_cfg.diff_stat,
-      .help = "diagnostic: one sf-diff-stat: line per save (write-same hit rates), timed outside the four save buckets. It is a whole extra memcmp pass, so it pays back what snap.diff_unsure_only saves" },
+      .help = "diagnostic: one sf-diff-stat: line per save — write-same hit rates plus the chg1/chg2_4/chg5_16/chg17_64 histogram of how many 64 B lines a differing page changed. Timed outside the four save buckets, and run after the select loop, so its memcmp_all_us reads already-hot pages" },
     { .key = "snap.restore_delay_us", .type = SF_T_U32, .def = "0", .runtime = true,
       .dst = &sf_cfg.restore_delay_us,
       .help = "diagnostic: idle-sleep this many us at the end of every restore, to equalise guest duty cycle across modes. The sleep sits INSIDE the timed window, so perf.restore_time's wall figures carry it (the cpu figures do not)" },

@@ -572,17 +572,84 @@ SfSnapNode *sf_snap_ram_root(const char *root_dir, Error **errp)
     return node;
 }
 
-/* Ascending dense page index, for the diff's own page_of segment. */
-static int sf_pidx_cmp(const void *a, const void *b)
+/* Ascending dense page index, for the diff's own page_of segment. LSD radix,
+ * one 8-bit pass per byte the max value spans (the dense space is the block
+ * registry's page count, so a few-GB guest = 3 passes over a few-k array).
+ * Tooth: sf/selftest/selftest.c R3 checks it byte-for-byte against qsort. */
+void sf_pidx_sort(uint32_t *a, size_t n)
 {
-    uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+    uint32_t max = 0, *tmp, *src = a, *dst;
+    unsigned passes = 0;
 
-    return (x > y) - (x < y);
+    if (n < 2) {
+        return;
+    }
+    for (size_t i = 0; i < n; i++) {
+        if (a[i] > max) {
+            max = a[i];
+        }
+    }
+    for (; max; max >>= 8) {
+        passes++;
+    }
+    dst = tmp = g_new(uint32_t, n);
+    for (unsigned shift = 0; shift < passes * 8; shift += 8) {
+        size_t cnt[256] = {0}, sum = 0;
+
+        for (size_t i = 0; i < n; i++) {
+            cnt[(src[i] >> shift) & 0xff]++;
+        }
+        for (unsigned b = 0; b < 256; b++) {
+            size_t c = cnt[b];
+            cnt[b] = sum;
+            sum += c;
+        }
+        for (size_t i = 0; i < n; i++) {
+            dst[cnt[(src[i] >> shift) & 0xff]++] = src[i];
+        }
+        uint32_t *swap = src; src = dst; dst = swap;
+    }
+    if (src != a) {
+        memcpy(a, src, n * sizeof(*a));
+    }
+    g_free(tmp);
 }
 
-/* How many 64 B lines of this page differ. Same single pass over the page as the
- * whole-page memcmp it replaces under timing — it just cannot stop at the first
- * difference, which is what the plain memcmp does. */
+#if defined(__x86_64__) && defined(CONFIG_AVX2_OPT)
+/* Early-exit whole-page compare: 64 B per iteration, two 32 B lanes each side.
+ * The compiler turns the plain memcmp-per-line form into a non-early-exiting
+ * scalar 8 B xor chain (~2400 instructions/page); this stops at the first
+ * differing line, which is where the win is — most differing pages differ early
+ * (host microbench 531 → 253 ns/candidate, t9h). */
+static bool __attribute__((target("avx2")))
+sf_page_same_avx2(const uint8_t *a, const uint8_t *b, size_t psize)
+{
+    for (size_t o = 0; o < psize; o += 64) {
+        __m256i e0 = _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(a + o)),
+                                       _mm256_loadu_si256((const __m256i *)(b + o)));
+        __m256i e1 = _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(a + o + 32)),
+                                       _mm256_loadu_si256((const __m256i *)(b + o + 32)));
+        if (_mm256_movemask_epi8(_mm256_and_si256(e0, e1)) != -1) {
+            return false;
+        }
+    }
+    return true;
+}
+#endif
+
+static bool sf_page_same(const void *a, const void *b, size_t psize)
+{
+#if defined(__x86_64__) && defined(CONFIG_AVX2_OPT)
+    if (__builtin_cpu_supports("avx2")) {
+        return sf_page_same_avx2(a, b, psize);
+    }
+#endif
+    return memcmp(a, b, psize) == 0;
+}
+
+/* How many 64 B lines of this page differ (snap.diff_stat only — the shape of a
+ * change, dense rewrite vs scattered). Cannot stop at the first difference,
+ * which is why it is not on the select path. */
 static unsigned sf_diff_lines(const uint8_t *a, const uint8_t *b, size_t psize)
 {
     unsigned n = 0;
@@ -625,7 +692,7 @@ SfSnapNode *sf_snap_build_diff(SfSnapNode *parent, bool activate,
     uint64_t t_plan0 = 0, t_plan1 = 0, t_mc0 = 0, t_mc1 = 0;
     uint64_t t_save1 = 0, t_rebase1 = 0;
     uint64_t t_map1 = 0, t_acct1 = 0, t_copy1 = 0;
-    uint64_t n_cand = 0, chg_lines[4] = {0};
+    uint64_t n_cand = 0;
 
     if (timing_out) {
         memset(timing_out, 0, sizeof(*timing_out));
@@ -647,24 +714,6 @@ SfSnapNode *sf_snap_build_diff(SfSnapNode *parent, bool activate,
     plan = sf_track_plan(parent);
     if (timing) { t_plan1 = sf_now_ns(); }
 
-    /* snap.diff_stat (debug, opt-in): outside the four save buckets. */
-    if (sf_config()->diff_stat) {
-        uint64_t ts = sf_now_ns();
-        size_t un_t = 0, un_s = 0, ni_t = 0, ni_s = 0;
-        for (size_t i = 0; i < plan->n; i++) {
-            const uint8_t *s = plan->pages[i].src;
-            bool same = s && memcmp(plan->pages[i].dst, s, psize) == 0;
-            if (i < plan->unsure_n) { un_t++; un_s += same; }
-            else                    { ni_t++; ni_s += same; }
-        }
-        /* memcmp_all_us = cost of memcmp-ing the WHOLE set (what a full-set confirm
-         * would add to a save); dropped_same = pages it would remove from the diff. */
-        fprintf(stderr, "sf-diff-stat: parent=%u n=%zu unsure_n=%zu "
-                "unsure_same=%zu/%zu net_inc_same=%zu/%zu memcmp_all_us=%.1f\n",
-                parent->id, plan->n, plan->unsure_n, un_s, un_t, ni_s, ni_t,
-                (sf_now_ns() - ts) / 1000.0);
-    }
-
     /* memcmp = key select (drop write-same) + qsort. The plan is already deduped
      * (membership bitmap), so a plain sort suffices — no uniq pass. */
     if (timing) { t_mc0 = sf_now_ns(); }
@@ -684,19 +733,9 @@ SfSnapNode *sf_snap_build_diff(SfSnapNode *parent, bool activate,
          * default memcmps the whole set to catch them. snap.diff_unsure_only limits it
          * to the carried prefix [0,unsure_n) (the ones restored back → most likely
          * ==parent) to save memcmp. Correctness identical (dropped pages == parent). */
-        if ((memcmp_all || i < plan->unsure_n) && src) {
-            /* Under timing the same pass also says HOW MUCH of the page changed
-             * (64 B lines, bucketed 1 / 2-4 / 5-16 / 17-64) — that is what tells
-             * a dense rewrite from a scattered one. */
-            if (timing) {
-                unsigned nl = sf_diff_lines(host, src, psize);
-                if (nl == 0) {
-                    continue;
-                }
-                chg_lines[nl == 1 ? 0 : nl <= 4 ? 1 : nl <= 16 ? 2 : 3]++;
-            } else if (memcmp(host, src, psize) == 0) {
-                continue;
-            }
+        if ((memcmp_all || i < plan->unsure_n) && src &&
+            sf_page_same(host, src, psize)) {
+            continue;
         }
         size_t p;
         if (sf_host_to_key_safe(host, &k) && sf_key_to_pidx(k, &p)) {
@@ -706,8 +745,36 @@ SfSnapNode *sf_snap_build_diff(SfSnapNode *parent, bool activate,
     /* Ascending dense index == ascending page key (the dense space is the block
      * registry in order), so this is the same ordering the old key index had —
      * which is what lets a lookup bsearch the page_of range. */
-    qsort(pidx, nk, sizeof(uint32_t), sf_pidx_cmp);
+    sf_pidx_sort(pidx, nk);
     if (timing) { t_mc1 = sf_now_ns(); }
+
+    /* snap.diff_stat (debug, opt-in): outside the four save buckets, and AFTER the
+     * select loop so that loop's memcmp bucket still reads cold pages (comparable
+     * to a run with diff_stat off). */
+    if (sf_config()->diff_stat) {
+        uint64_t ts = sf_now_ns();
+        size_t un_t = 0, un_s = 0, ni_t = 0, ni_s = 0;
+        uint64_t chg[4] = {0};
+        for (size_t i = 0; i < plan->n; i++) {
+            const uint8_t *s = plan->pages[i].src;
+            unsigned nl = s ? sf_diff_lines(plan->pages[i].dst, s, psize) : 64;
+            if (nl) {
+                chg[nl == 1 ? 0 : nl <= 4 ? 1 : nl <= 16 ? 2 : 3]++;
+            }
+            if (i < plan->unsure_n) { un_t++; un_s += (nl == 0); }
+            else                    { ni_t++; ni_s += (nl == 0); }
+        }
+        /* memcmp_all_us = cost of one full-set compare pass over pages the select
+         * loop just walked, i.e. HOT — not the cost that pass would have cold.
+         * chg* = histogram over the pages that differ, by how many 64 B lines of
+         * the page changed (1 / 2-4 / 5-16 / 17-64): dense rewrite vs scattered. */
+        fprintf(stderr, "sf-diff-stat: parent=%u n=%zu unsure_n=%zu "
+                "unsure_same=%zu/%zu net_inc_same=%zu/%zu memcmp_all_us=%.1f "
+                "chg1=%" PRIu64 " chg2_4=%" PRIu64 " chg5_16=%" PRIu64 " "
+                "chg17_64=%" PRIu64 "\n",
+                parent->id, plan->n, plan->unsure_n, un_s, un_t, ni_s, ni_t,
+                (sf_now_ns() - ts) / 1000.0, chg[0], chg[1], chg[2], chg[3]);
+    }
 
     /* save = ramstore create + page copies. When @persist_dir is set (op `S`) the
      * store is created FILE-backed straight in nodes/<id>.ram, so pages are copied
@@ -821,7 +888,6 @@ SfSnapNode *sf_snap_build_diff(SfSnapNode *parent, bool activate,
         timing_out->save_copy_ns = t_copy1 - t_acct1;
         timing_out->save_acct_ns = (t_acct1 - t_map1) + (t_save1 - t_copy1);
         timing_out->n_cand = n_cand;
-        memcpy(timing_out->chg_lines, chg_lines, sizeof(chg_lines));
     }
     return node;
 }
@@ -1379,8 +1445,6 @@ int sf_snap_save_diff(const char *persist_dir,
                 "rebase=%.1fus device=%.1fus "
                 "dev_grab=%.1fus dev_preparse=%.1fus dev_hot=%.1fus slots_reused=%u "
                 "slots_pool_hit=%u cand=%" PRIu64 " "
-                "chg1=%" PRIu64 " chg2_4=%" PRIu64 " chg5_16=%" PRIu64 " "
-                "chg17_64=%" PRIu64 " "
                 "(diff=%u pages, device mblocks=%zu gets=%zu posts=%zu)%s\n",
                 diff_t.plan_ns / 1000.0, diff_t.memcmp_ns / 1000.0,
                 diff_t.save_ns / 1000.0,
@@ -1390,8 +1454,7 @@ int sf_snap_save_diff(const char *persist_dir,
                 dev_t.grab_ns / 1000.0, dev_t.preparse_ns / 1000.0,
                 dev_t.hot_ns / 1000.0, sf_slots_last_reused(),
                 sf_slots_last_pool_hit(),
-                diff_t.n_cand, diff_t.chg_lines[0], diff_t.chg_lines[1],
-                diff_t.chg_lines[2], diff_t.chg_lines[3],
+                diff_t.n_cand,
                 node->ram.n_pages, node->dev.tables.n_mblocks,
                 node->dev.tables.n_gets, node->dev.tables.n_posts, mem_fields);
     }

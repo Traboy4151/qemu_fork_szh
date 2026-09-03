@@ -126,6 +126,12 @@ static void report(Monitor *mon, bool *all_ok, const char *name, bool ok,
  * BLIND path touches no KVM (runs both passes); FULL's after_restore calls
  * sf_kvm_reset_ring so its sub-check is gated to the TCG pass. */
 struct sf_tst_rctx { uint8_t *region, *shadow; int calls; };
+static int sf_tst_u32_cmp(const void *a, const void *b)
+{
+    uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+
+    return (x > y) - (x < y);
+}
 static uint8_t *sf_tst_resolve(void *target, void *host, void *user)
 {
     struct sf_tst_rctx *c = user;
@@ -248,9 +254,29 @@ static void sf_selftest_track(Monitor *mon, bool *all_ok)
         }
     }
 
-    snprintf(buf, sizeof(buf), "dedup+incremental (resolves=%d) blind-keep%s",
-             c.calls, kvm_enabled() ? "" : " + full-clear + rebase-switch + pos-split + reset_every_n + warmup_reset");
-    report(mon, all_ok, "R3 flat-store logic", ok && full && rebase && possplit, buf);
+    /* Page-index radix sort (sf_pidx_sort) vs qsort, byte for byte. */
+    bool radix = true;
+    {
+        uint32_t *ra = g_new(uint32_t, 4096), *rb = g_new(uint32_t, 4096);
+        GRand *rng = g_rand_new_with_seed(0x5f5f);
+        for (unsigned i = 0; i < 4096; i++) {
+            /* mixed magnitudes: exercises the 1-, 2- and 4-byte pass counts */
+            ra[i] = g_rand_int(rng) >> (g_rand_int_range(rng, 0, 4) * 8);
+        }
+        memcpy(rb, ra, 4096 * sizeof(*ra));
+        sf_pidx_sort(ra, 4096);
+        qsort(rb, 4096, sizeof(*rb), sf_tst_u32_cmp);
+        radix = memcmp(ra, rb, 4096 * sizeof(*ra)) == 0;
+        g_rand_free(rng);
+        g_free(ra);
+        g_free(rb);
+    }
+
+    snprintf(buf, sizeof(buf), "dedup+incremental (resolves=%d) radix=%s blind-keep%s",
+             c.calls, radix ? "ok" : "MISMATCH",
+             kvm_enabled() ? "" : " + full-clear + rebase-switch + pos-split + reset_every_n + warmup_reset");
+    report(mon, all_ok, "R3 flat-store logic",
+           ok && full && rebase && possplit && radix, buf);
     g_free(region);
     g_free(shadow);
 }
