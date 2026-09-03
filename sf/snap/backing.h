@@ -116,13 +116,44 @@ typedef struct SfBackingHot {
 } SfBackingHot;
 extern SfBackingHot sf_backing_hot;
 
+/*
+ * A per-call copy of every global the hot resolve reads. The plan builder loads
+ * it ONCE before its loop (sf_snap_hot_load) and passes the local in: through
+ * the globals themselves every store to plan[k] would force a reload of all of
+ * them next iteration (GCC keeps every pointer type in one alias set), which
+ * was ~12 of the loop's instructions. A local whose address only reaches
+ * inlines is scalarised into registers.
+ */
+typedef struct SfSnapHot {
+    SfBackingHot      b;
+    const SfBlockDesc *blocks;
+    size_t            n_blocks;
+    uint64_t          shm_host, shm_len;   /* sf_shm_contains */
+    void             *target;
+} SfSnapHot;
+
+static inline void sf_snap_hot_load(SfSnapHot *h, void *target)
+{
+    h->b = sf_backing_hot;
+    h->blocks = sf_blocks;
+    h->n_blocks = sf_n_blocks;
+    h->shm_host = sf_shm_host;
+    h->shm_len = sf_shm_len;
+    h->target = target;
+    /* Not the active node, or no table armed: the straight line cannot answer,
+     * so make its block scan empty once here instead of testing per page. */
+    if (!h->b.versions || target != sf_active) {
+        h->n_blocks = 0;
+    }
+}
+
 /* data[s] for a slot known not to be SF_SLOT_NONE. NULL if its half of the
  * space is unmapped (no root store / no reservation). */
-static inline uint8_t *sf_backing_slot_page(uint32_t s)
+static inline uint8_t *sf_backing_slot_page(const SfBackingHot *hb, uint32_t s)
 {
-    uint8_t *base = s < sf_backing_hot.n_pages ? sf_backing_hot.root_data
-                                               : sf_backing_hot.slot_va;
-    return base ? base + ((size_t)s << sf_backing_hot.page_shift) : NULL;
+    uint8_t *base = s < hb->n_pages ? hb->root_data : hb->slot_va;
+
+    return base ? base + ((size_t)s << hb->page_shift) : NULL;
 }
 
 /* The lazy fill: @p has no versions[] entry yet (backing.c). */
@@ -135,26 +166,27 @@ uint8_t *sf_backing_page_slow(size_t p);
  * the way. NULL when unarmed, when @host lies outside every block, or when the
  * slot is unmapped.
  */
-static inline uint8_t *sf_backing_page_host(const void *host)
+static inline uint8_t *sf_backing_page_host(const SfSnapHot *h, const void *host)
 {
     uint64_t va = (uint64_t)(uintptr_t)host;
+    size_t b = 0;
 
-    if (!sf_backing_hot.versions) {
+    if (!h->n_blocks) {
         return NULL;
     }
-    for (size_t b = 0; b < sf_n_blocks; b++) {
-        uint64_t off = va - (uint64_t)(uintptr_t)sf_blocks[b].host;
+    do {    /* block 0 first, no loop set-up: it is nearly always the hit */
+        uint64_t off = va - (uint64_t)(uintptr_t)h->blocks[b].host;
 
-        if (off < sf_blocks[b].len) {
-            size_t p = sf_backing_hot.pgbase[b] + (off >> sf_backing_hot.page_shift);
-            uint32_t slot = sf_backing_hot.versions[p].slot;
+        if (off < h->blocks[b].len) {
+            size_t p = h->b.pgbase[b] + (off >> h->b.page_shift);
+            uint32_t slot = h->b.versions[p].slot;
 
             if (slot == SF_SLOT_NONE) {
                 return sf_backing_page_slow(p);
             }
-            return sf_backing_slot_page(slot);
+            return sf_backing_slot_page(&h->b, slot);
         }
-    }
+    } while (++b < h->n_blocks);
     return NULL;
 }
 
@@ -163,7 +195,7 @@ uint8_t *sf_snap_resolve_walk(void *target, void *host);
 
 /*
  * The pristine restore source of live guest page @host for restore target
- * @target, or NULL if it has none. THE per-dirty-page resolve: the plan builder
+ * h->target, or NULL if it has none. THE per-dirty-page resolve: the plan builder
  * in sf/track calls it once per candidate, so it is an inline whose hot case —
  * every in-place restore, and the plan of every cross restore, both resolved to
  * the active node — is the straight line above. versions[] IS the active
@@ -171,19 +203,19 @@ uint8_t *sf_snap_resolve_walk(void *target, void *host);
  * the tree out of line (which keeps sf_resolve general: sf_root_selfcheck leans
  * on it).
  */
-static inline uint8_t *sf_snap_page_src(void *target, void *host)
+static inline uint8_t *sf_snap_page_src(const SfSnapHot *h, void *host)
 {
-    if (sf_shm_contains(host)) {
+    if ((uint64_t)(uintptr_t)host - h->shm_host < h->shm_len) {
         return NULL;   /* NO_RESTORE: not saved, not rolled back */
     }
-    if ((SfSnapNode *)target == sf_active) {
-        uint8_t *p = sf_backing_page_host(host);
+    {
+        uint8_t *p = sf_backing_page_host(h, host);
 
         if (p) {
             return p;
         }
     }
-    return sf_snap_resolve_walk(target, host);
+    return sf_snap_resolve_walk(h->target, host);
 }
 /* The node versions[] is baselined to. Moves with the active node. */
 void sf_backing_set_active(SfSnapNode *n);

@@ -388,8 +388,11 @@ uint8_t *sf_snap_resolve_walk(void *target, void *host)
  * modes; the wp-cold builder calls sf_snap_page_src straight). */
 static uint8_t *sf_snap_resolve_cb(void *target, void *host, void *user)
 {
+    SfSnapHot h;
+
     (void)user;
-    return sf_snap_page_src(target, host);
+    sf_snap_hot_load(&h, target);
+    return sf_snap_page_src(&h, host);
 }
 
 void sf_snap_tracker_disarm(void)

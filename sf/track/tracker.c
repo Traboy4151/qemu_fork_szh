@@ -402,36 +402,44 @@ static const SfRestorePlan *sf_wpcold_plan(void *target)
 {
     uint64_t out_n = g_ahdr->out_n;
     uint64_t new_start = g_ahdr->new_start, new_count = g_ahdr->new_count;
-    size_t k = 0, need;
+    size_t need;
+    /* Loop invariants as locals (lessons sf-engine-optimize): the stores to
+     * plan[] below would otherwise force every global back through memory
+     * each page. */
+    const uint32_t *aout = g_aout;
+    const uint64_t *ava = g_ava;
+    SfPlanPage *pp;
+    SfSnapHot h;
 
     need = out_n + new_count;
     if (g_wp_plan_cap < need) {
         g_wp_plan_cap = need ? need : 1;
         g_wp_plan = g_renew(SfPlanPage, g_wp_plan, g_wp_plan_cap);
     }
+    pp = g_wp_plan;
+    sf_snap_hot_load(&h, target);
 
-    for (uint64_t j = 0; j < out_n; j++) {
-        uint32_t i = g_aout[j];
-        void *dst = (void *)(uintptr_t)g_ava[i];
-        if (g_inject_drop && dst == g_inject_drop) {
-            continue;   /* selftest teeth: keep the dropped page out */
-        }
-        g_wp_plan[k].dst = dst;
-        g_wp_plan[k].src = sf_snap_page_src(target, dst);
-        k++;
+    for (uint64_t j = 0; j < out_n; j++, pp++) {
+        pp->dst = (void *)(uintptr_t)ava[aout[j]];
+        pp->src = sf_snap_page_src(&h, pp->dst);
     }
-    for (uint64_t i = new_start; i < new_start + new_count; i++) {
-        void *dst = (void *)(uintptr_t)g_ava[i];
-        if (g_inject_drop && dst == g_inject_drop) {
-            continue;
-        }
-        g_wp_plan[k].dst = dst;
-        g_wp_plan[k].src = sf_snap_page_src(target, dst);
-        k++;
+    for (uint64_t i = new_start; i < new_start + new_count; i++, pp++) {
+        pp->dst = (void *)(uintptr_t)ava[i];
+        pp->src = sf_snap_page_src(&h, pp->dst);
     }
+    if (g_inject_drop) {   /* selftest teeth: keep the dropped page out */
+        SfPlanPage *w = g_wp_plan;
+
+        for (SfPlanPage *r = g_wp_plan; r < pp; r++) {
+            if (r->dst != g_inject_drop) {
+                *w++ = *r;
+            }
+        }
+        pp = w;
+    }
+    g_wp_out.n = pp - g_wp_plan;
     g_wp_out.unsure_n = 0;   /* every entry is a definite this-round write (D-bit) */
     g_wp_out.pages = g_wp_plan;
-    g_wp_out.n = k;
     return &g_wp_out;
 }
 

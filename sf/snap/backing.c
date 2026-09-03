@@ -516,7 +516,7 @@ uint8_t *sf_slot_page(uint32_t s)
     if (s == SF_SLOT_NONE) {
         return NULL;
     }
-    return sf_backing_slot_page(s);
+    return sf_backing_slot_page(&sf_backing_hot, s);
 }
 
 uint32_t sf_slot_page_of(uint32_t s)
