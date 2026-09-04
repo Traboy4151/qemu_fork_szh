@@ -124,6 +124,8 @@ typedef struct {
     char          fault_inject_replay_skip[256];   /* device-replay skip spec (sf_parse_restore_debug) */
     bool          fault_inject_cp_skip_tsc;
     bool          fault_inject_cp_skip_kvmclock;
+    bool          root_thp;            /* MADV_HUGEPAGE the opened store mappings (restore source) */
+    bool          root_populate;       /* MADV_POPULATE_READ them at open time */
     bool          slot_thp;
     bool          slot_populate;
     uint32_t      slot_pool_mb;
