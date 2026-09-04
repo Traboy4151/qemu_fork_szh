@@ -109,9 +109,9 @@ static SfCfgItem sf_cfg_table[] = {
     { .key = "vm.tsc_freq_allow_mismatch", .type = SF_T_BOOL, .def = "0", .runtime = false,
       .dst = &sf_cfg.tsc_freq_allow_mismatch,
       .help = "a migrated tsc_khz differing from -cpu tsc-frequency keeps the cmdline rate instead of aborting the load (vm.tsc_scale matrix)" },
-    { .key = "vm.ram_thp", .type = SF_T_BOOL, .def = "1", .runtime = false,
+    { .key = "vm.ram_thp", .type = SF_T_BOOL, .def = "0", .runtime = false,
       .dst = &sf_cfg.ram_thp,
-      .help = "every RAMBlock gets MADV_HUGEPAGE at creation (stock QEMU behaviour, default on). 0 drops that one madvise, so guest RAM is left at the host THP policy and AnonHugePages/THPeligible go to zero for it — an OBSERVATION knob: the cost profile is taken with THP on and off, nothing else in the engine reads it. Boot-only: RAMBlocks are built once" },
+      .help = "every RAMBlock gets MADV_HUGEPAGE at creation (stock QEMU behaviour). Off by default: across eight arms on the production shape the on/off pair difference sits entirely inside the noise floor on both tidb1 and mysql1 (plan 2026-09-01-01 T15), so the engine drops the madvise and leaves one less source of THP pressure on the host. 1 restores stock behaviour, and is also how the cost profile takes its THP-on arm. Boot-only: RAMBlocks are built once. This madvise is NOT a no-op here: guest RAM is an anonymous mapping (the launcher passes plain -m, no memory-backend/mem-path, for worker and builder alike), so the host shmem_enabled policy does not reach it and smaps moves between AnonHugePages 4096 kB / THPeligible 1 and 0 / 0 with this key; the root.ram file mapping is a different mapping, the restore SOURCE (snap/node.c sf_slots_map_file), and this key never touches it" },
 
     /* ---- track.*: dirty tracking + the restore apply memcpy. Every row below
      * track.mode belongs to ONE backend and is silently ignored under the
