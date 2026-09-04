@@ -10,6 +10,7 @@
 #include "qemu/error-report.h"
 #include "qemu/queue.h"
 #include "qemu/crc32c.h"
+#include "qemu/cutils.h"   /* buffer_is_zero: the root backing leaves zero pages as holes */
 #include "exec/cpu-common.h"
 #include "system/memory.h"
 #include "system/address-spaces.h"
@@ -602,14 +603,48 @@ int sf_ramstore_pwrite_contig(SfRamStore *s, uint32_t i0, const uint8_t *buf,
                                "sf_ramstore_pwrite_contig", errp);
 }
 
+/*
+ * Full-RAM write into a root backing, **all-zero pages left as holes**. Both
+ * callers build a root backing from scratch (create_file ftruncate's it, then
+ * writes it once), so a skipped page reads back as the zero it would have been:
+ * a hole and a written zero page are indistinguishable to every reader — the
+ * cold-start maps the file, the resolve reads through that mapping. What it buys
+ * is disk (tmpfs: host memory): a tidb1 root is 4 GiB of which 66.6% of the 4 KiB
+ * pages are zero, so the file occupies ~1.4 GiB instead of 4.
+ *
+ * Only valid because the file starts empty — writing zeros over content that is
+ * already there would have to write them.
+ */
 int sf_rootstore_pwrite(SfRamStore *s, uint64_t off, const void *buf,
                         uint64_t len, Error **errp)
 {
+    size_t psize = qemu_real_host_page_size();
+    const uint8_t *p = buf;
+    uint64_t i = 0;
+
     if (s->backing != SF_BACKING_FILE || s->fd < 0) {
         error_setg(errp, "sf_rootstore_pwrite: not a file-backed root store");
         return -1;
     }
-    return sf_store_pwrite_raw(s->fd, off, buf, len, "sf_rootstore_pwrite", errp);
+    while (i < len) {
+        uint64_t run;
+
+        while (i < len && buffer_is_zero(p + i, MIN(psize, len - i))) {
+            i += psize;
+        }
+        if (i >= len) {
+            break;
+        }
+        for (run = i; run < len && !buffer_is_zero(p + run, MIN(psize, len - run));
+             run += psize) {
+        }
+        if (sf_store_pwrite_raw(s->fd, off + i, p + i, MIN(run, len) - i,
+                                "sf_rootstore_pwrite", errp) < 0) {
+            return -1;
+        }
+        i = run;
+    }
+    return 0;
 }
 
 int sf_ramstore_seal(SfRamStore *s, Error **errp)

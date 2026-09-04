@@ -24,6 +24,12 @@
  * a workload ever keeps tens of thousands of nodes alive at once. */
 #define SF_SLOT_VA_TRY0 (1ULL << 40)   /* 1 TiB; shrink if the process cannot */
 
+/* An anonymous slot mapping that is not carved out of a free interval is made
+ * this big at least, and the tail put on the free list: the mmap + MADV_HUGEPAGE
+ * + MADV_POPULATE_WRITE bill is per call, so a workload past its slot pool pays
+ * it once per block instead of once per store. */
+#define SF_SLOT_BLOCK_MB 256ULL
+
 /* Everything the per-dirty-page resolve reads, in one object: sf_backing_hot
  * (backing.h) is what makes that resolve a header inline. This file owns every
  * write to it; the fields carry the comments the statics used to. */
@@ -465,8 +471,11 @@ static uint32_t sf_seg_at(uint32_t s0)
 
 uint8_t *sf_slots_map_anon(uint32_t s0, uint32_t n, Error **errp)
 {
-    size_t bytes = (size_t)n * qemu_real_host_page_size();
+    size_t psize = qemu_real_host_page_size();
+    size_t bytes;
+    uint32_t blk = (uint32_t)((SF_SLOT_BLOCK_MB << 20) / psize);
     uint32_t at = sf_seg_at(s0);
+    uint32_t big = n;
     uint8_t *p;
 
     /* Carved out of a free interval: the writable mapping and its pages are
@@ -475,11 +484,25 @@ uint8_t *sf_slots_map_anon(uint32_t s0, uint32_t n, Error **errp)
     if (at < g_n_segs && g_segs[at].map == SF_SLOT_MAP_ANON) {
         return sf_slot_page(s0);
     }
-    p = sf_slots_map(s0, n, PROT_READ | PROT_WRITE,
+    /*
+     * Not carved out ⇒ a fresh mapping, and mmap + THP + POPULATE is paid per
+     * call, not per page: map a **block** of at least SF_SLOT_BLOCK_MB and put
+     * the tail on the free list, so the stores that follow carve out of pages
+     * that are already faulted in instead of each paying the kernel again. Held
+     * to the gap we are in (the next range up is someone else's) and to the
+     * reservation's cap.
+     */
+    if (at < g_n_segs && n < blk) {
+        uint32_t limit = at + 1 < g_n_segs ? g_segs[at + 1].s0 : g_slot_cap;
+
+        big = MIN(blk, limit - s0);
+    }
+    p = sf_slots_map(s0, big, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0, errp);
     if (!p) {
         return NULL;
     }
+    bytes = (size_t)big * qemu_real_host_page_size();
     /* THP over the page copies: a store is written end to end the moment it is
      * created, so one 2 MiB fault replaces 512 4 KiB ones — the fault machinery,
      * not the copy, is what a save spends its time on. Guest RAM is a different
@@ -493,6 +516,9 @@ uint8_t *sf_slots_map_anon(uint32_t s0, uint32_t n, Error **errp)
     }
     if (at < g_n_segs) {
         g_segs[at].map = SF_SLOT_MAP_ANON;
+        if (big > n) {
+            sf_seg_insert(at + 1, s0 + n, big - n, NULL, SF_SLOT_MAP_ANON, true);
+        }
     }
     return p;
 }
