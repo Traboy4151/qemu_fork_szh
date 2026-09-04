@@ -75,10 +75,10 @@ static void sf_store_crc_report(const char *what, const char *path,
             us ? bytes / 1e3 / us : 0);
 }
 
-/* The layers a worker OPENS from files are the restore SOURCE: every page the
- * apply copies out of an ancestor is read through this mapping, and 55% of the
- * copied pages come from the root layer alone. Two knobs shape that mapping,
- * both off by default (plan 2026-09-01-01):
+/* root.ram is the restore SOURCE: 55% of the pages a restore copies are read
+ * through this one read-only private mapping of the tmpfs file
+ * (sf_rootstore_open_file, the cold-start path every worker takes). Two knobs
+ * shape that mapping, both off by default (plan 2026-09-01-01):
  *  - snap.root_thp:      MADV_HUGEPAGE, so the tmpfs page cache backing this
  *    file can hand out 2 MiB folios. Needs the mount to say huge=advise (that
  *    policy is the mount's, not the host shmem_enabled sysfs, which only rules
@@ -858,7 +858,6 @@ int sf_ramstore_open_file(SfRamStore *s, SfSnapNode *owner, const char *path,
         if (!s->data) {
             goto fail;
         }
-        sf_store_src_prep(s->data, data_len, path);
     }
     /* snap.store_verify=0 跳过 crc 校验(magic/version/size 检查保留)——测试期默认
      * 全验;跳过档给延迟敏感的量产跑(人类拍板 2026-07-18)。 */
@@ -991,6 +990,7 @@ int sf_rootstore_open_file(SfRamStore *s, const char *path, Error **errp)
         close(fd);
         return -1;
     }
+    sf_store_src_prep(base, len, path);
     s->fd = fd;
     s->data = base;
     s->map_base = base;
