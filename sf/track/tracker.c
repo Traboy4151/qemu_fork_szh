@@ -790,6 +790,30 @@ void sf_copy_nt(void *dst, const uint8_t *src, size_t bytes)
 }
 #endif
 
+/* track.apply_prefetch: bring the head of the NEXT page in while the current one
+ * is being copied. Page order is essentially random, so the hardware prefetcher
+ * cannot see it coming and every page starts on a full miss; two lines one page
+ * ahead is enough to cover that latency (config.c carries the microbench). The
+ * destination is left alone under NT stores: they bypass the cache, so pulling
+ * the destination line in is pure cost. */
+static void sf_prefetch_page(const SfPlanPage *pages, size_t j, size_t end,
+                             uint32_t lines, bool nt)
+{
+#ifdef __x86_64__
+    if (j >= end || !pages[j].src) {
+        return;
+    }
+    for (uint32_t l = 0; l < lines; l++) {
+        _mm_prefetch((const char *)(pages[j].src + l * 64), _MM_HINT_T0);
+        if (!nt && pages[j].dst) {
+            __builtin_prefetch((uint8_t *)pages[j].dst + l * 64, 1);
+        }
+    }
+#else
+    (void)pages; (void)j; (void)end; (void)lines; (void)nt;
+#endif
+}
+
 /* track.apply_merge: sf_track_apply hands this function an address-sorted
  * scratch copy of the plan; coalesce dst+src-contiguous neighbours into one
  * larger copy each (experiment knob, plan 07-14-02 follow-up; default off). */
@@ -801,6 +825,7 @@ static bool sf_apply_merge(void)
 static void sf_copy_slice(const SfPlanPage *pages, size_t start, size_t end)
 {
     size_t psize = qemu_real_host_page_size();
+    uint32_t pf = sf_config()->apply_prefetch;
     bool nt = false;
 #ifdef __x86_64__
     nt = sf_apply_nt();
@@ -818,6 +843,9 @@ static void sf_copy_slice(const SfPlanPage *pages, size_t start, size_t end)
                    pages[j].src == pages[i].src + (j - i) * psize) {
                 j++;
             }
+            if (pf) {
+                sf_prefetch_page(pages, j, end, pf, nt);
+            }
 #ifdef __x86_64__
             if (nt) {
                 sf_copy_nt(pages[i].dst, pages[i].src, (j - i) * psize);
@@ -832,6 +860,9 @@ static void sf_copy_slice(const SfPlanPage *pages, size_t start, size_t end)
 #ifdef __x86_64__
         for (size_t i = start; i < end; i++) {
             if (pages[i].dst && pages[i].src) {
+                if (pf) {
+                    sf_prefetch_page(pages, i + 1, end, pf, true);
+                }
                 sf_copy_nt(pages[i].dst, pages[i].src, psize);
             }
         }
@@ -839,6 +870,9 @@ static void sf_copy_slice(const SfPlanPage *pages, size_t start, size_t end)
     } else {
         for (size_t i = start; i < end; i++) {
             if (pages[i].dst && pages[i].src) {
+                if (pf) {
+                    sf_prefetch_page(pages, i + 1, end, pf, false);
+                }
                 memcpy(pages[i].dst, pages[i].src, psize);
             }
         }

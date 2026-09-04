@@ -112,6 +112,7 @@ typedef struct {
     bool          apply_merge_trace;   /* the achieved-merge-rate line */
     bool          apply_nt;
     bool          apply_merge;
+    uint32_t      apply_prefetch;      /* head lines of the next page to prefetch; 0 = off */
     unsigned      apply_threads;       /* 0 = auto (by affinity), else 1 or 2 */
     bool          apply_sibling;
 
