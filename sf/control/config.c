@@ -221,9 +221,9 @@ static SfCfgItem sf_cfg_table[] = {
     { .key = "snap.slot_pool_mb", .type = SF_T_U32, .def = "3072", .runtime = false,
       .dst = &sf_cfg.slot_pool_mb,
       .help = "MB of slot space to fault in once at arm time and then keep inside the process: layers carve their page copies out of it and give them back on delete, so a copy costs the memcpy and not the kernel's fault-and-clear of a fresh mapping (~305 ns of the ~710 ns a saved page costs). Ranges given back are MADV_FREE'd, so a host under memory pressure can still take them. The default covers a tx-reorder example's tree peak (~2.1 GB of live page copies), paid once at arm time. 0 = no pool, every layer maps fresh" },
-    { .key = "snap.save_nt", .type = SF_T_BOOL, .def = "0", .runtime = true,
+    { .key = "snap.save_nt", .type = SF_T_BOOL, .def = "1", .runtime = true,
       .dst = &sf_cfg.save_nt,
-      .help = "the save's page copies use non-temporal stores (same primitive as track.apply_nt on the restore side), skipping the destination RFO. Off by default: the SAVE never reads its copies back, but the next in-place restore reads them as its SOURCE, and on a VM that has the machine to itself pulling them from DRAM costs more than the RFO saved — turning NT off cut restore cpu 34%, save 12%, and the two host buckets together 22% (plan 2026-09-01-01 D33, T5a candidate 8, w4096). Under the bandwidth starvation of many pinned workers, the regime NT was once tuned for, nothing has been measured since — so a run whose affinity is a single CPU has to state 0 or 1 itself and the engine refuses to pick (sf/checkpoint.c sf_save_nt_gate)" },
+      .help = "the save's page copies use non-temporal stores (same primitive as track.apply_nt on the restore side), skipping the destination RFO. Which value wins is a function of the bandwidth state, not of the workload, and the two states answer opposite ways: ONE VM owning the machine — NT off wins, because the save never reads its copies back but the next in-place restore reads them as its SOURCE and pulling them from DRAM costs more than the RFO saved (restore cpu -34%, save -12%, plan 2026-09-01-01 T5a/T5c, w4096). EIGHT workers on one socket, the real production shape — NT on wins on both sides (tidb1, per case: engine -22.9k us, interleaved guest CPU -56.3k, the two together -81.6k; mysql1 same direction, T15). Default 1 = the production shape; a run that owns the machine says 0" },
     { .key = "snap.diff_memcmp", .type = SF_T_BOOL, .def = "0", .runtime = true,
       .dst = &sf_cfg.diff_memcmp,
       .help = "building a diff, compare every dirty page against the parent and drop the write-same ones (≈25% on tidb, ≈270 ns/page early-exit). Off by default: a save-heavy line (many snapshots per restore, tx-reorder) pays the filter on every save and never buys it back, so it stores the whole dirty set. A line that builds a snapshot once and restores it thousands of times (race-loop) sets 1: the filter is paid once and every restore copies fewer write-same pages. Correctness is unaffected either way: a dropped page is one that already equals the parent" },
@@ -655,19 +655,6 @@ int sf_config_set(const char *key, const char *val, Error **errp)
     return item_set(it, val, "monitor sf_config", errp);
 }
 
-/* Was this key's value set by anything but the table's own default? The
- * provenance label item_set already stores IS the marker: "default" can only
- * come from sf_config_load's first pass, every other entry point stamps where
- * it came from. A gate that refuses to pick for the caller (sf_save_nt_gate)
- * needs exactly this distinction — "explicitly set to the default value" has to
- * read as a decision, not as silence. */
-bool sf_config_is_default(const char *key)
-{
-    const SfCfgItem *it = find_item(key);
-
-    g_assert(it);       /* callers pass table keys as literals */
-    return !strcmp(it->src, "default");
-}
 
 char *sf_config_dump(void)
 {
