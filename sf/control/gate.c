@@ -675,6 +675,21 @@ static bool sf_gate_boundary_cmd(const SfCtlCmd *cmd)
         if (!sf_snap_have_snapshot()) {
             return sf_restore_fail(id, "no snapshot");
         }
+        /* **落点就是此刻站着的这个节点、而且快照之后一条指令都没跑** ⇒ 这次 restore 就是
+         * continue:没有要搬回去的页,也没有要推回去的 CPU 态。判据全用现成的状态字 ——
+         * SF_CS_PARKED_SNAPSHOT 的定义就是「停在一个 host 能 restore 回来的节点上」
+         * (三条入口:host `s`/`S`、exec 绕行的收尾 restore、冷启动 park;guest 跑起来之后
+         * 的边界是 PARKED_CHECKPOINT,不是它)。EXIT / RESTORE 两种意图排除在外,理由同
+         * SF_CTL_CONTINUE 的意图闸:那两种意图下 guest 等的不是「原地继续」。 */
+        qemu_mutex_lock(&sf_gate_mtx);
+        bool at_this_node = sf_gate_state == SF_CS_PARKED_SNAPSHOT
+                            && sf_gate_guest_intent != SF_CP_EXIT
+                            && sf_gate_guest_intent != SF_CP_RESTORE;
+        qemu_mutex_unlock(&sf_gate_mtx);
+        if (at_this_node && sf_active && id == sf_active->id) {
+            sf_gate_resume_boundary();
+            return true;
+        }
         Error *err = NULL;
         bql_lock();
         int r = sf_snap_restore(id, NULL, &err);
