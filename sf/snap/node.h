@@ -64,15 +64,6 @@ typedef uint64_t SfPageKey;
 #define SF_ID_LOCAL(id)   ((uint32_t)(id) & SF_ID_MAX_LOCAL)
 #define SF_ROOT_ID        0u
 
-/*
- * Per-node origin (plan 2026-07-11-04 §2.2) is DERIVED from the id, not stored:
- * common nodes (root + the shared read-only base tree, built by the worker-0
- * base builder) carry worker_id 0; a worker W's private nodes carry worker_id W.
- * So common ⟺ worker_id == 0. The persist skip (don't re-copy the common prefix
- * into a worker's private_dir) and the two-dir cold-start load both key off this.
- */
-#define SF_NODE_IS_COMMON(n)  (SF_ID_WORKER((n)->id) == 0u)
-
 /* No node "kind" field: root vs diff is exactly parent == NULL, so storing it —
  * in memory and again in nodes.log — was redundant state that could disagree
  * with the tree. Application-layer layer names (clean/schema/prefix) never
@@ -264,15 +255,16 @@ bool        sf_node_inject_skipped(const SfSnapNode *n);
 /* ---- Top-level save/restore (HMP + terminal route here) ---- */
 /* @persist_dir != NULL (op `S`, non-root only) builds the diff straight into its
  * file store and promotes it (durable in one pass, skipping promote's second copy);
- * @common_ref threads through to that promote. NULL/NULL = plain in-RAM `s`. */
+ * @ro_chain (the read-only layers below @persist_dir) threads through to that
+ * promote. NULL/NULL = plain in-RAM `s`. */
 /* Two distinct actions, not one function with a discriminator: building the root
  * DROPS any existing tree and re-shadows all of RAM, while a diff hangs off the
  * active node. Callers know which one they mean (the production path picks by
  * `sf_active ? diff : root`); a node's own root-ness is just parent == NULL. */
 int   sf_snap_save_root(const char *persist_dir,
-                        const char *common_ref, Error **errp);
+                        const char *ro_chain, Error **errp);
 int   sf_snap_save_diff(const char *persist_dir,
-                        const char *common_ref, Error **errp);
+                        const char *ro_chain, Error **errp);
 /* @debug is an optional device-replay skip-knob (HMP debug= / snap.fault_inject_replay_skip);
  * NULL for a normal restore. */
 int   sf_snap_restore(uint32_t dst_id, const SfReplayDebug *debug, Error **errp);

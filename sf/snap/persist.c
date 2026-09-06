@@ -498,11 +498,12 @@ out:
 /* manifest.json header (NO nodes — those are in nodes.log). Written atomically
  * (tmp+rename via g_file_set_contents). Used by sf_snap_persist and by promote
  * on the root (the first promote of a workdir, which establishes the header).
- * @common_ref != NULL marks a two-dir private manifest (plan 04 §2.2): it records
- * the read-only common base dir instead of a self-contained root.ram, so a
- * cold-start given only this private_dir can still find its common base. */
+ * @ro_chain != NULL marks a manifest that describes a LAYER (plan 04 §2.2, generalized
+ * to a stack): it records the read-only layers under it, bottom first, instead of a
+ * self-contained root.ram — so a cold-start given only this dir still finds everything
+ * below it. The tree's self-description (machine/image) stays where root.ram is. */
 static int sf_manifest_write_header(const char *dir, uint64_t root_ram_len,
-                                    const char *common_ref, Error **errp)
+                                    const char *ro_chain, Error **errp)
 {
     QDict *man = qdict_new();
     GString *json;
@@ -517,8 +518,16 @@ static int sf_manifest_write_header(const char *dir, uint64_t root_ram_len,
     qdict_put(man, "machine", sf_manifest_machine());
     qdict_put(man, "image", sf_manifest_image());
     qdict_put(man, "tags", sf_manifest_tags(dir));
-    if (common_ref) {
-        qdict_put_str(man, "common", common_ref);
+    if (ro_chain) {
+        g_auto(GStrv) layers = g_strsplit(ro_chain, ":", -1);
+        QList *l = qlist_new();
+
+        for (char **d = layers; *d; d++) {
+            if (**d) {
+                qlist_append_str(l, *d);
+            }
+        }
+        qdict_put(man, "ro_dirs", l);
     } else {
         qdict_put_int(man, "root_ram_len", (int64_t)root_ram_len);
     }
@@ -578,61 +587,63 @@ bool sf_manifest_cmd(const char *args)
 }
 
 /* Promote (file-back + record) every not-yet-PERSISTED node in @n's subtree, parent
- * before child so sf_snap_promote's persisted-ancestor invariant holds. Common-prefix
- * nodes are already PERSISTED (loaded read-only from common_dir) → skipped, but we
- * still recurse so private descendants hanging off them are flushed. */
+ * before child so sf_snap_promote's persisted-ancestor invariant holds. Nodes loaded
+ * from a read-only layer are already PERSISTED → skipped (that is what makes those
+ * layers read-only), but we still recurse so this run's own nodes hanging off them
+ * are flushed. */
 static int sf_persist_promote_subtree(SfSnapNode *n, const char *dir,
-                                      const char *common_ref, Error **errp)
+                                      const char *ro_chain, Error **errp)
 {
     SfSnapNode *child;
 
     if (n->state != SF_SNAP_PERSISTED &&
-        sf_snap_promote(n, dir, common_ref, errp) < 0) {
+        sf_snap_promote(n, dir, ro_chain, errp) < 0) {
         return -1;
     }
     QLIST_FOREACH(child, &n->children, sibling) {
-        if (sf_persist_promote_subtree(child, dir, common_ref, errp) < 0) {
+        if (sf_persist_promote_subtree(child, dir, ro_chain, errp) < 0) {
             return -1;
         }
     }
     return 0;
 }
 
-/* Prepare @dir to receive promoted nodes: create dir + nodes/, and in two-dir mode
- * write the private manifest header (records @common_ref) once so a single-dir
- * cold-start of @dir resolves its common base — no promote writes it there, since the
- * common root is already PERSISTED. Single-dir: sf_snap_promote(root) writes the
+/* Prepare @dir to receive promoted nodes: create dir + nodes/, and when it is a layer
+ * on top of others write its manifest header (records @ro_chain) once, so a cold-start
+ * given only @dir resolves the layers under it — no promote writes it there, since
+ * every node below is already PERSISTED. Single-dir: sf_snap_promote(root) writes the
  * header itself, so this only needs the dirs. Shared by persist (P) and durable
  * snapshot (S). */
-int sf_snap_persist_prepare(const char *dir, const char *common_ref, Error **errp)
+int sf_snap_persist_prepare(const char *dir, const char *ro_chain, Error **errp)
 {
     if (sf_persist_ensure_dirs(dir, errp) < 0) {
         return -1;
     }
-    if (common_ref &&
-        sf_manifest_write_header(dir, sf_blocks_root_len(), common_ref, errp) < 0) {
+    if (ro_chain &&
+        sf_manifest_write_header(dir, sf_blocks_root_len(), ro_chain, errp) < 0) {
         return -1;
     }
     return 0;
 }
 
-/* persist = flush the whole private subtree by promoting every node not yet on disk
- * (idempotent — already-PERSISTED nodes, including the common prefix, are skipped).
+/* persist = flush this run's whole subtree by promoting every node not yet on disk
+ * (idempotent — already-PERSISTED nodes, including everything loaded from a read-only
+ * layer, are skipped).
  * Replaces the old whole-tree truncate-and-rewrite: snapshot nodes are immutable, so
  * re-serializing already-persisted nodes was pure waste, and the two paths' divergent
  * bookkeeping forced the "don't mix persist/promote in one workdir" rule
  * (snapshot-tree.md «磁盘格式为什么这么定»). One mechanism now — promote — so that rule is gone. */
 int sf_snap_persist(SfSnapNode *root, const char *dir,
-                    const char *common_ref, Error **errp)
+                    const char *ro_chain, Error **errp)
 {
     if (!root || root->parent) {
         error_setg(errp, "sf_snap_persist: need the root node");
         return -EINVAL;
     }
-    if (sf_snap_persist_prepare(dir, common_ref, errp) < 0) {
+    if (sf_snap_persist_prepare(dir, ro_chain, errp) < 0) {
         return -1;
     }
-    return sf_persist_promote_subtree(root, dir, common_ref, errp);
+    return sf_persist_promote_subtree(root, dir, ro_chain, errp);
 }
 
 /* ---- promote side (connected prefix, in-place backing switch) ---- */
@@ -728,24 +739,24 @@ static int sf_promote_node_ram(SfSnapNode *n, const char *dir, Error **errp)
     return ret;
 }
 
+/* Every ancestor of the node being promoted must have its bytes on disk, or the
+ * child's diff chain dead-ends on load. WHERE they are is the node's own business: a
+ * store already backed by a file names it (this dir for what this run promoted, a
+ * read-only layer for what was loaded from one), and only a node with no file backing
+ * yet is looked for under @dir — where it is precisely what is missing.
+ * The tooth this keeps: a disconnected parent (prefix .ram absent) is rejected, in
+ * single-dir and layered promote alike. */
 static int sf_promote_check_parent_prefix(SfSnapNode *parent, const char *dir,
-                                          bool skip_common, Error **errp)
+                                          Error **errp)
 {
     for (SfSnapNode *n = parent; n; n = n->parent) {
         char name[32];
         char *path;
         bool exists;
 
-        /* Two-dir promote only: a common ancestor's prefix lives read-only in
-         * common_dir, not here — stop checking once we reach it (the whole rest
-         * of the chain up to root is common; plan 04 §2.2 does not re-validate
-         * the common base). In single-dir promote (skip_common=false) every node
-         * is worker 0, so this must stay off or the disconnected-parent tooth
-         * (an absent prefix .ram) would be skipped instead of rejected. */
-        if (skip_common && SF_NODE_IS_COMMON(n)) {
-            break;
-        }
-        if (!n->parent) {
+        if (n->ram.backing == SF_BACKING_FILE && n->ram.path) {
+            path = g_strdup(n->ram.path);
+        } else if (!n->parent) {
             path = g_build_filename(dir, "root.ram", NULL);
         } else {
             snprintf(name, sizeof(name), "nodes/%u.ram", n->id);
@@ -762,10 +773,9 @@ static int sf_promote_check_parent_prefix(SfSnapNode *parent, const char *dir,
     return 0;
 }
 
-int sf_snap_promote(SfSnapNode *node, const char *dir, const char *common_ref,
+int sf_snap_promote(SfSnapNode *node, const char *dir, const char *ro_chain,
                     Error **errp)
 {
-    bool skip_common = (common_ref != NULL);
     char dname[32];
 
     if (!node) {
@@ -793,8 +803,7 @@ int sf_snap_promote(SfSnapNode *node, const char *dir, const char *common_ref,
         }
         snprintf(dname, sizeof(dname), "root.dev");
     } else {
-        if (sf_promote_check_parent_prefix(node->parent, dir, skip_common,
-                                           errp) < 0) {
+        if (sf_promote_check_parent_prefix(node->parent, dir, errp) < 0) {
             return -EINVAL;
         }
         if (sf_promote_node_ram(node, dir, errp) < 0) {
@@ -822,7 +831,7 @@ int sf_snap_promote(SfSnapNode *node, const char *dir, const char *common_ref,
      * tmp+rename, merging whatever the dir already records). Only tagged nodes pay:
      * the header is otherwise stable and identical to what is already there. */
     if (node->parent && sf_snap_tag_of(node->id) &&
-        sf_manifest_write_header(dir, sf_blocks_root_len(), common_ref, errp) < 0) {
+        sf_manifest_write_header(dir, sf_blocks_root_len(), ro_chain, errp) < 0) {
         return -1;
     }
     return 0;
@@ -1362,33 +1371,44 @@ int sf_snap_load_overlay(const char *dir, SfSnapNode *base_root, Error **errp)
     return ret;
 }
 
-/* Peek a private manifest's 'common' base-dir reference (plan 04 §2.2). Returns
- * a newly-allocated string, or NULL if the dir has no manifest / no 'common'
- * field (a self-contained single-dir tree). Never errors — a missing manifest
- * just means "no ref". */
-char *sf_snap_read_common_ref(const char *dir)
+/* Peek the read-only layer chain a manifest records ('ro_dirs', bottom first — the
+ * generalization of plan 04 §2.2's single 'common' back-reference). Returns a
+ * NULL-terminated vector, or NULL if the dir has no manifest / no such field (a
+ * self-contained single-dir tree). Never errors — a missing manifest just means
+ * "no layers under this one". */
+char **sf_snap_read_ro_chain(const char *dir)
 {
-    char *mpath = g_build_filename(dir, "manifest.json", NULL);
-    gchar *jstr = NULL;
+    g_autofree char *mpath = g_build_filename(dir, "manifest.json", NULL);
+    g_autofree gchar *jstr = NULL;
     gsize jlen = 0;
     QObject *o;
     QDict *man;
-    char *ref = NULL;
+    QList *l;
+    GPtrArray *out;
+    const QListEntry *e;
 
-    if (g_file_get_contents(mpath, &jstr, &jlen, NULL)) {
-        o = qobject_from_json(jstr, NULL);
-        man = o ? qobject_to(QDict, o) : NULL;
-        if (man) {
-            const char *c = qdict_get_try_str(man, "common");
-            if (c && *c) {
-                ref = g_strdup(c);
-            }
-        }
-        qobject_unref(o);
-        g_free(jstr);
+    if (!g_file_get_contents(mpath, &jstr, &jlen, NULL)) {
+        return NULL;
     }
-    g_free(mpath);
-    return ref;
+    o = qobject_from_json(jstr, NULL);
+    man = o ? qobject_to(QDict, o) : NULL;
+    l = man ? qobject_to(QList, qdict_get(man, "ro_dirs")) : NULL;
+    if (!l) {
+        qobject_unref(o);
+        return NULL;
+    }
+    out = g_ptr_array_new();
+    QLIST_FOREACH_ENTRY(l, e) {
+        QString *qs = qobject_to(QString, qlist_entry_obj(e));
+        const char *d = qs ? qstring_get_str(qs) : NULL;
+
+        if (d && *d) {
+            g_ptr_array_add(out, g_strdup(d));
+        }
+    }
+    g_ptr_array_add(out, NULL);
+    qobject_unref(o);
+    return (char **)g_ptr_array_free(out, FALSE);
 }
 
 /* Post-order free of a loaded subtree; no tripwire touch (loaded trees are not

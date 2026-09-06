@@ -1304,7 +1304,7 @@ static int sf_snap_dev_capture(SfSnapNode *node, bool keep_stream,
 }
 
 int sf_snap_save_root(const char *persist_dir,
-                      const char *common_ref, Error **errp)
+                      const char *ro_chain, Error **errp)
 {
     Error *err = NULL;
     SfSnapNode *node;
@@ -1350,7 +1350,7 @@ int sf_snap_save_root(const char *persist_dir,
          * still reply success (a silent no-op behind a success reply). Promote
          * here so root behaves like every other layer: one op, one landing. */
         if (persist_dir &&
-            sf_snap_promote(node, persist_dir, common_ref, errp) < 0) {
+            sf_snap_promote(node, persist_dir, ro_chain, errp) < 0) {
             return -EIO;
         }
         if (timing) {
@@ -1381,7 +1381,7 @@ int sf_snap_save_root(const char *persist_dir,
 
 /* Diff save: hangs a dirty-page diff off the active node. */
 int sf_snap_save_diff(const char *persist_dir,
-                      const char *common_ref, Error **errp)
+                      const char *ro_chain, Error **errp)
 {
     Error *err = NULL;
     SfSnapNode *node;
@@ -1424,7 +1424,7 @@ int sf_snap_save_diff(const char *persist_dir,
      * leaving the node PERSISTED. Root header is written by the gate (two-dir) or by
      * promote (single-dir); this node is non-root so it just appends. */
     if (persist_dir &&
-        sf_snap_promote(node, persist_dir, common_ref, errp) < 0) {
+        sf_snap_promote(node, persist_dir, ro_chain, errp) < 0) {
         return -EIO;
     }
     if (timing) {

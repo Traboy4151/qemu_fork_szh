@@ -88,6 +88,11 @@ void sf_shm_stamp(void);
 void sf_shm_fill_desc(void *desc);
 void sf_shm_fill_params(void *params);
 
+/* Stamp the id the next snapshot will carry into the temporary segment's run
+ * parameters (SF_SHM_NEXT_ID_OFF). Every resume path calls it, so a guest that reads
+ * the field at any point of its run reads the id its next snapshot() will return. */
+void sf_shm_publish_next_id(void);
+
 /* Write the TEMPORARY experiment zone to <dir>/shm.buf, atomically (tmp+rename).
  * THE cross-time channel for temporary experiment content: its live backing is a
  * memfd that dies with the process, and cold start fills that zone from this

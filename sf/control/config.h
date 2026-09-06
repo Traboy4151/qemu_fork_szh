@@ -69,7 +69,8 @@ typedef enum {
 typedef enum { SF_IDENT_EXACT = 0, SF_IDENT_CACHED } SfIdentMode;
 
 typedef struct {
-    char          common_dir[1024];
+    /* snap.ro_dirs: the read-only layers, ':'-separated, bottom (root.ram) first. */
+    char          ro_dirs[1024];
     char          private_dir[1024];
     int64_t       flight_timeout_ms;    /* 0 = infinite */
     SfFlightClock flight_timeout_clock;

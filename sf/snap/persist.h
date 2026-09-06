@@ -28,17 +28,19 @@
 
 /* Persist the tree rooted at @root (must be a real root, parent==NULL) into
  * @dir (created if absent). Manifest written atomically (tmp+rename).
- * @common_ref != NULL selects a two-dir private persist (plan 04 §2.2/§2.4):
- * the common prefix (worker-0 nodes) and root.ram are skipped — they stay
- * read-only in @common_ref — and only the worker's private nodes are written,
- * with a 'common' back-reference recorded in the manifest. NULL = a
- * self-contained single-dir tree (the whole tree, root.ram included). */
+ * @ro_chain != NULL (the ':'-separated read-only layers this run stands on, bottom
+ * first — snap.ro_dirs) makes @dir a layer ON TOP of them: everything already on disk
+ * in a layer below is skipped (root.ram included), only what this run minted is
+ * written, and the chain itself is recorded in the manifest so a later cold-start
+ * given only @dir finds the layers under it. NULL = a self-contained single-dir tree
+ * (the whole tree, root.ram included). */
 int  sf_snap_persist(SfSnapNode *root, const char *dir,
-                     const char *common_ref, Error **errp);
+                     const char *ro_chain, Error **errp);
 
-/* Create @dir + nodes/ and (two-dir) write its private manifest header. Shared by
- * persist and durable snapshot (op `S`) so both leave a single-dir-cold-startable dir. */
-int  sf_snap_persist_prepare(const char *dir, const char *common_ref, Error **errp);
+/* Create @dir + nodes/ and, when it is a layer on top of others (@ro_chain), write its
+ * manifest header. Shared by persist and durable snapshot (op `S`) so both leave a dir
+ * that cold-starts on its own. */
+int  sf_snap_persist_prepare(const char *dir, const char *ro_chain, Error **errp);
 
 /* Bytes copied by promote's anon-diff → file materialization (memcpy②). Op `S`
  * (snapshot straight into its file store) seals in place and adds nothing; plain
@@ -51,10 +53,11 @@ extern uint64_t sf_promote_copy_bytes;
  * then exactly one record is appended to nodes.log (the commit point). The log
  * is never rewritten, so sibling branches promoted before/after are preserved
  * (snapshot-tree.md «root file-backed + seal»). Root promote also writes the manifest.json header.
- * @common_ref != NULL = two-dir promote into a worker's private_dir: a common
- * ancestor's prefix is assumed present read-only in common_dir and not
- * re-validated here (plan 04 §2.2). NULL = single-dir (verify the full prefix). */
-int  sf_snap_promote(SfSnapNode *node, const char *dir, const char *common_ref,
+ * @ro_chain (the read-only layers, see sf_snap_persist) is recorded in the header;
+ * WHERE each ancestor's prefix has to be found is not read off it — every node knows
+ * the file backing it, so the prefix walk checks each ancestor where it actually
+ * lives, in @dir or in whatever layer loaded it. */
+int  sf_snap_promote(SfSnapNode *node, const char *dir, const char *ro_chain,
                      Error **errp);
 
 /* Load a persisted tree from @dir into a fresh detached tree (*root_out).
@@ -102,9 +105,10 @@ bool sf_snap_tag_cmd(const char *args);
  * when no tree is loaded (having reported why). See the definition for the argument. */
 bool sf_manifest_cmd(const char *args);
 
-/* Peek a private manifest's 'common' base-dir back-reference, or NULL if none
- * (self-contained single-dir tree). Newly-allocated; caller g_free()s. */
-char *sf_snap_read_common_ref(const char *dir);
+/* Peek the read-only layer chain @dir's manifest records ('ro_dirs', bottom first),
+ * or NULL if it records none (a self-contained single-dir tree). Newly-allocated
+ * NULL-terminated vector; caller g_strfreev()s. */
+char **sf_snap_read_ro_chain(const char *dir);
 
 /* Free a tree returned by sf_snap_load (no tripwire side effects). */
 void sf_snap_free_loaded(SfSnapNode *root);

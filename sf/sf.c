@@ -271,7 +271,7 @@ void hmp_sf_remap_all(Monitor *mon, const QDict *qdict)
 /* Shared snapshot core. @persist_dir != NULL (op `S`) builds the diff straight into
  * its file store and promotes it durable in one pass; NULL = plain in-RAM `s`. The
  * TSC/kvmclock rewind around the save is identical either way. Returns 0 / -1. */
-static int sf_do_snapshot(const char *persist_dir, const char *common_ref)
+static int sf_do_snapshot(const char *persist_dir, const char *ro_chain)
 {
     Error *err = NULL;
     uint64_t clock0 = 0;
@@ -287,14 +287,13 @@ static int sf_do_snapshot(const char *persist_dir, const char *common_ref)
          * restore-return + cold-start (the serialized vcpu state carries it). Lets
          * the guest always-write prefix_id without first-arrival detection. Root=0. */
         if (kvm_enabled()) {
-            uint32_t next_id = sf_active ? sf_node_peek_next_id() : SF_ROOT_ID;
-            sf_kvm_put_rax(current_cpu, next_id);
+            sf_kvm_put_rax(current_cpu, sf_node_peek_next_id());
         }
     }
     /* save() builds a child of the active node (plan -04 §2): the first
      * CHECKPOINT builds root, subsequent ones build RUN diff layers on top. */
-    ok = (sf_active ? sf_snap_save_diff(persist_dir, common_ref, &err)
-                    : sf_snap_save_root(persist_dir, common_ref, &err)) == 0;
+    ok = (sf_active ? sf_snap_save_diff(persist_dir, ro_chain, &err)
+                    : sf_snap_save_root(persist_dir, ro_chain, &err)) == 0;
     if (!ok) {
         fprintf(stderr, "sf-cp: snapshot FAILED: %s\n", error_get_pretty(err));
         error_free(err);
@@ -322,9 +321,9 @@ void sf_checkpoint_snapshot(void)
 }
 
 /* Op `S`: snapshot the current boundary straight into @dir (durable, non-root). */
-int sf_checkpoint_snapshot_persist(const char *dir, const char *common_ref)
+int sf_checkpoint_snapshot_persist(const char *dir, const char *ro_chain)
 {
-    return sf_do_snapshot(dir, common_ref);
+    return sf_do_snapshot(dir, ro_chain);
 }
 
 /*

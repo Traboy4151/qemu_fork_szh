@@ -103,25 +103,20 @@ static void sf_prefault_after_cold_start(SfSnapNode *target)
             do_live ? "live" : do_root ? "store" : "diff");
 }
 
-/* Store copy of the shm region, overlay first: a two-dir worker that has
- * persisted its own copy overrides the common base's, one that has not yet
- * inherits it. NULL = neither dir has it. Caller frees. */
-static char *sf_shm_store_lookup(const char *overlay, const char *base)
+/* Store copy of the shm region, TOP LAYER FIRST: a run that has persisted its own
+ * copy overrides the layers it stands on, one that has not yet inherits the nearest
+ * copy below it. @dirs is the whole stack, bottom first, so the walk runs backwards.
+ * NULL = no layer has it. Caller frees. */
+static char *sf_shm_store_lookup(const char *const *dirs, size_t n_dirs)
 {
-    char *path;
+    for (size_t i = n_dirs; i-- > 0; ) {
+        char *path = sf_shm_path(dirs[i]);
 
-    if (overlay) {
-        path = sf_shm_path(overlay);
         if (g_file_test(path, G_FILE_TEST_IS_REGULAR)) {
             return path;
         }
         g_free(path);
     }
-    path = sf_shm_path(base);
-    if (g_file_test(path, G_FILE_TEST_IS_REGULAR)) {
-        return path;
-    }
-    g_free(path);
     return NULL;
 }
 
@@ -146,14 +141,14 @@ static char *sf_shm_store_lookup(const char *overlay, const char *base)
  * Where is a constant (SF_SHM_GPA plus the compile-time segment offsets), so
  * sf_gpa_to_host resolves it directly; how big is a constant too.
  *
- * No shm.buf under either dir = the experiment zone comes up ZEROED. The zone is
+ * No shm.buf under any layer = the experiment zone comes up ZEROED. The zone is
  * the application's own state: whoever wants content across processes writes it
  * (the store copy the exit hook leaves), and whoever does not want any starts from
  * zero rather than from root.ram's stale bytes. A store copy that IS there but
  * unreadable or the wrong size stays fail-loud — that is a broken tree, not an
  * absent one.
  */
-static int sf_cold_rebuild_shm(const char *overlay, const char *base, Error **errp)
+static int sf_cold_rebuild_shm(const char *const *dirs, size_t n_dirs, Error **errp)
 {
     uint8_t *w = sf_gpa_to_host(SF_SHM_GPA);
     gchar *content = NULL;
@@ -162,7 +157,7 @@ static int sf_cold_rebuild_shm(const char *overlay, const char *base, Error **er
     char *path;
     int ret;
 
-    path = sf_shm_store_lookup(overlay, base);
+    path = sf_shm_store_lookup(dirs, n_dirs);
     if (path && !g_file_get_contents(path, &content, &len, NULL)) {
         error_setg(errp, "sf_cold_start: read %s", path);
         g_free(path);
@@ -240,37 +235,58 @@ const char *sf_cold_loaded_tree(void)
     return sf_cold_tree;
 }
 
-int sf_cold_start(const char *common_dir, const char *private_dir,
+int sf_cold_start(const char *ro_dirs, const char *private_dir,
                   uint32_t dst_id, bool skip_checkpoint_outl, Error **errp)
 {
     SfSnapNode *loaded = NULL;
     SfSnapNode *target;
     char *root_path = NULL;
-    char *ref = NULL;         /* common base derived from a private manifest */
-    const char *base_dir;     /* holds root.ram + the common tree */
-    const char *overlay_dir;  /* private overlay grafted onto base, or NULL */
+    g_auto(GStrv) chain = NULL;   /* read-only chain read out of a private manifest */
+    g_auto(GStrv) split = NULL;   /* @ro_dirs cut on ':' */
+    g_autoptr(GPtrArray) dirs = NULL;   /* every layer, bottom first, write dir last */
+    const char *const *layers;
+    size_t n_ro;                  /* how many of @dirs are read-only */
     int fd = -1;
     int ret = -1;
 
     /*
-     * Resolve base (common, read-only, has root.ram) vs overlay (private,
-     * worker-writable) dirs (plan 04 §2.2). Cases:
-     *   common set        → base=common, overlay=private (if distinct)
-     *   only private set  → follow its manifest 'common' ref if present,
-     *                       else it is a self-contained single-dir tree.
+     * Build the layer stack, bottom first. @ro_dirs names it outright; with only a
+     * private_dir the stack is whatever chain its manifest records (empty = the dir
+     * is a self-contained single-dir tree and is its own bottom layer). The write dir
+     * goes on top, unless it is already one of the layers (single-dir mode).
      */
-    if (common_dir && *common_dir) {
-        base_dir = common_dir;
-        overlay_dir = (private_dir && *private_dir &&
-                       strcmp(private_dir, common_dir)) ? private_dir : NULL;
+    dirs = g_ptr_array_new();
+    if (ro_dirs && *ro_dirs) {
+        split = g_strsplit(ro_dirs, ":", -1);
+        for (char **p = split; *p; p++) {
+            if (**p) {
+                g_ptr_array_add(dirs, *p);
+            }
+        }
     } else if (private_dir && *private_dir) {
-        ref = sf_snap_read_common_ref(private_dir);
-        base_dir = ref ? ref : private_dir;
-        overlay_dir = ref ? private_dir : NULL;
-    } else {
+        chain = sf_snap_read_ro_chain(private_dir);
+        for (char **p = chain ? chain : NULL; p && *p; p++) {
+            g_ptr_array_add(dirs, *p);
+        }
+        if (dirs->len == 0) {
+            g_ptr_array_add(dirs, (gpointer)private_dir);
+        }
+    }
+    if (dirs->len == 0) {
         error_setg(errp, "sf_cold_start: missing snapshot dir");
         return -EINVAL;
     }
+    n_ro = dirs->len;
+    if (private_dir && *private_dir) {
+        bool is_layer = false;
+        for (size_t i = 0; i < n_ro; i++) {
+            is_layer |= !strcmp(g_ptr_array_index(dirs, i), private_dir);
+        }
+        if (!is_layer) {
+            g_ptr_array_add(dirs, (gpointer)private_dir);
+        }
+    }
+    layers = (const char *const *)dirs->pdata;
 
     if (sf_active) {
         SfSnapNode *root = sf_active;
@@ -285,7 +301,7 @@ int sf_cold_start(const char *common_dir, const char *private_dir,
         return -1;
     }
 
-    root_path = g_build_filename(base_dir, "root.ram", NULL);
+    root_path = g_build_filename(layers[0], "root.ram", NULL);
     fd = open(root_path, O_RDONLY);
     if (fd < 0) {
         error_setg_errno(errp, errno, "sf_cold_start: open %s", root_path);
@@ -299,14 +315,18 @@ int sf_cold_start(const char *common_dir, const char *private_dir,
     if (sf_cold_remap_live_ram(fd, errp) < 0) {
         goto out;
     }
-    if (sf_snap_load(base_dir, &loaded, errp) < 0) {
+    if (sf_snap_load(layers[0], &loaded, errp) < 0) {
         goto out;
     }
-    /* Graft the worker's private overlay (its parents resolve into the common
-     * tree just loaded) before we look up the restore target — dst_id may be a
-     * private node (plan 04 §2.2). */
-    if (overlay_dir && sf_snap_load_overlay(overlay_dir, loaded, errp) < 0) {
-        goto out;
+    /* Graft the layers above the bottom one, bottom-up: each node's parent id must
+     * already be in the tree when its own record is read, and a layer only ever
+     * branches off the layers below it. The write dir is the last of them — a re-used
+     * private dir brings its own nodes back the same way. Restore targets may sit in
+     * any layer, so all of them are in before the lookup below. */
+    for (size_t i = 1; i < dirs->len; i++) {
+        if (sf_snap_load_overlay(layers[i], loaded, errp) < 0) {
+            goto out;
+        }
     }
     /* Rebuild the NO_RESTORE region (registration + memfd backing + content)
      * before restore: the region is registered once per process by sf_shm_setup()
@@ -314,7 +334,7 @@ int sf_cold_start(const char *common_dir, const char *private_dir,
      * remap above blew away any existing backing (plan 04 §2.4 order ①). Without
      * it the worker has no excluded region and restore rolls back its experiment
      * segment (§4.2-3). */
-    if (sf_cold_rebuild_shm(overlay_dir, base_dir, errp) < 0) {
+    if (sf_cold_rebuild_shm(layers, dirs->len, errp) < 0) {
         goto out;
     }
     if (sf_rootstore_open_file(&loaded->ram, root_path, errp) < 0) {
@@ -352,7 +372,7 @@ int sf_cold_start(const char *common_dir, const char *private_dir,
     sf_prefault_after_cold_start(target);
     sf_tripwire_arm(true);
     g_free(sf_cold_tree);
-    sf_cold_tree = g_strdup(base_dir);   /* base_dir may be @ref, freed below */
+    sf_cold_tree = g_strdup(layers[0]);   /* layers[0] may be @chain's, freed below */
     ret = 0;
 
 out:
@@ -363,6 +383,5 @@ out:
         close(fd);
     }
     g_free(root_path);
-    g_free(ref);
     return ret;
 }

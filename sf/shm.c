@@ -10,7 +10,7 @@
 #include "qapi/error.h"
 #include "system/system.h"       /* qemu_add_exit_notifier: the save-on-exit hook */
 #include "sf/shm.h"
-#include "sf/snap/node.h"        /* sf_gpa_to_host */
+#include "sf/snap/node.h"        /* sf_gpa_to_host / sf_node_peek_next_id */
 #include "sf/control/config.h"   /* sf_config: tsc_khz / scale_ppm / scale_str / shm.* */
 
 uint64_t sf_shm_host;            /* exclusion range = the temporary segment */
@@ -256,6 +256,7 @@ void sf_shm_fill_params(void *params_out)
     uint8_t *p = params_out;
     uint64_t khz = c->tsc_khz;
     uint32_t ppm = c->scale_ppm;
+    uint32_t next_id = sf_node_peek_next_id();
     char str[SF_SHM_SCALE_STR_LEN];
 
     memset(str, 0, sizeof(str));
@@ -264,6 +265,26 @@ void sf_shm_fill_params(void *params_out)
     memcpy(p + SF_SHM_TSC_KHZ_OFF, &khz, sizeof(khz));
     memcpy(p + SF_SHM_SCALE_PPM_OFF, &ppm, sizeof(ppm));
     memcpy(p + SF_SHM_SCALE_STR_OFF, str, sizeof(str));
+    memcpy(p + SF_SHM_NEXT_ID_OFF, &next_id, sizeof(next_id));
+}
+
+/* Publish the id the next snapshot will carry, so the guest knows it BEFORE it takes
+ * that snapshot (the return value only exists at the return site, and a driver has to
+ * write the id into its own tables on the way in). Called on every path that hands the
+ * vcpu back to the guest — boundary self-execution (sf/checkpoint.c) and the gate's
+ * resume (sf/control/gate.c) — plus the seed written by sf_shm_fill_params, which is
+ * what the first snapshot of a fresh boot and the boot cold-start read.
+ *
+ * Writes the GUEST's view of the segment (sf_shm_temp), the same bytes the memfd
+ * carries in every normal run; no window yet = nothing to publish. */
+void sf_shm_publish_next_id(void)
+{
+    uint8_t *temp = sf_shm_temp();
+    uint32_t next_id = sf_node_peek_next_id();
+
+    if (temp) {
+        memcpy(temp + SF_SHM_NEXT_ID_OFF, &next_id, sizeof(next_id));
+    }
 }
 
 /* Stamp an engine opening into both views of its segment. Writing the guest page
@@ -287,7 +308,7 @@ static void sf_shm_stamp_one(const char *what, uint8_t *host, int fd,
 void sf_shm_stamp(void)
 {
     uint8_t desc[SF_SHM_DESC_LEN];
-    uint8_t params[SF_SHM_SCALE_STR_OFF + SF_SHM_SCALE_STR_LEN];
+    uint8_t params[SF_SHM_NEXT_ID_OFF + sizeof(uint32_t)];
     uint8_t *pers = sf_shm_pers(), *temp = sf_shm_temp();
 
     if (!pers || !temp) {

@@ -182,11 +182,17 @@ void sf_node_observe_id(uint32_t id)
     }
 }
 
-/* The id sf_node_new WILL assign to the next non-root child (peek, no advance).
- * The snapshot path bakes this into the vcpu %rax before capture so snapshot()
- * returns the node id uniformly — live, restore-return, and cold-start resume. */
+/* The id the NEXT snapshot will carry (peek, no advance). No active tree yet means
+ * that snapshot mints the root, whose id is reserved — hence the SF_ROOT_ID arm; a
+ * child gets this worker's next local id.
+ * Two consumers, one definition: the snapshot path bakes it into the vcpu %rax before
+ * the capture (so snapshot() returns the node id uniformly — live, restore-return and
+ * cold-start resume), and sf/shm.c publishes it to the guest before every resume. */
 uint32_t sf_node_peek_next_id(void)
 {
+    if (!sf_active) {
+        return SF_ROOT_ID;
+    }
     sf_id_init_once();
     return SF_ID(g_worker_id, g_next_local);
 }

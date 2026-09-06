@@ -42,7 +42,7 @@
 #include "sf/snap/cold.h"        /* sf_cold_start (boot cold-start) */
 #include "sf/kvm_tsc.h"        /* sf_kvm_put_rax (outl reply in %rax, Nyx-style) */
 #include "sf/snap/node.h"      /* sf_active */
-#include "sf/shm.h"            /* sf_shm_setup / sf_shm_stamp */
+#include "sf/shm.h"            /* sf_shm_setup / sf_shm_stamp / sf_shm_publish_next_id */
 #include "sf/track/tracker.h"  /* sf_track_validate + arena presetup at startup */
 #include "sf/perf/stacks.h"    /* sf_stacks_triggers_apply / perf marks */
 #include "sf/dump.h"           /* sf_dump_tag_hint */
@@ -186,6 +186,10 @@ bool sf_cp_execute_and_reply(uint32_t val)
     if (kvm_enabled()) {
         sf_kvm_put_rax(current_cpu, g_sf_cp_reply);
     }
+    /* The guest is about to run again (self-executed boundary: standalone, or a gate
+     * that let this one through). Republish the next snapshot id — the save/restore
+     * above is exactly what moves it. */
+    sf_shm_publish_next_id();
     return true;
 }
 
@@ -270,15 +274,15 @@ static void sf_boot_cold_start_bh(void *opaque)
     Error *err = NULL;
     bool was_running = runstate_is_running();
 
-    if (c->common_dir[0] == '\0' && c->private_dir[0] == '\0') {
+    if (c->ro_dirs[0] == '\0' && c->private_dir[0] == '\0') {
         error_report("sf-config: snap.cold_start_on_boot set but no "
-                     "snap.common_dir/snap.private_dir");
+                     "snap.ro_dirs/snap.private_dir");
         exit(1);
     }
     if (was_running) {
         vm_stop(RUN_STATE_RESTORE_VM);
     }
-    if (sf_cold_start(c->common_dir, c->private_dir, c->initial_node,
+    if (sf_cold_start(c->ro_dirs, c->private_dir, c->initial_node,
                       true, &err) < 0) {
         error_report("sf-config: boot cold-start failed: %s",
                      error_get_pretty(err));
@@ -288,8 +292,8 @@ static void sf_boot_cold_start_bh(void *opaque)
      * re-established the region with a HEADER stamped from the config as loaded;
      * stamp the worker's own scale over it so real_sleep reads it. */
     sf_shm_stamp();
-    fprintf(stderr, "sf-config: boot cold-start ok common=%s private=%s node=%u\n",
-            c->common_dir[0] ? c->common_dir : "(none)",
+    fprintf(stderr, "sf-config: boot cold-start ok ro=%s private=%s node=%u\n",
+            c->ro_dirs[0] ? c->ro_dirs : "(none)",
             c->private_dir[0] ? c->private_dir : "(none)", c->initial_node);
     if (was_running) {
         vm_start();

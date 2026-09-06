@@ -2475,12 +2475,12 @@ out:
     g_free(dir);
 }
 
-/* ---- two-dir common/private cold-start (S3 闸①, plan 2026-07-11-04 §2.2) -----
- * Build a worker-0 common base (root + C1), persist it to common_dir; then, as a
- * non-zero worker, branch a PRIVATE layer P1 off C1 and persist it two-dir to
- * private_dir (common_ref = common_dir). A cold-start given BOTH dirs must graft
- * P1 onto the loaded common tree and restore P1's exact RAM.
- * Teeth: (a) private_dir must NOT hold the common prefix (no root.ram, no C1.ram)
+/* ---- layered read-only/private cold-start (S3 闸①, plan 2026-07-11-04 §2.2) -----
+ * Build a worker-0 base (root + C1) and persist it to a dir of its own; then, as a
+ * non-zero worker, branch a PRIVATE layer P1 off C1 and persist it as a layer on top
+ * (ro_chain = that dir). A cold-start given BOTH must graft P1 onto the loaded base
+ * tree and restore P1's exact RAM.
+ * Teeth: (a) the private dir must NOT hold the layer below it (no root.ram, no C1.ram)
  * — proves the skip; (b) a private id that was never persisted is rejected.
  */
 static void sf_selftest_cold_start_twodir(Monitor *mon, bool *all_ok)
@@ -2525,8 +2525,8 @@ static void sf_selftest_cold_start_twodir(Monitor *mon, bool *all_ok)
         error_free(err);
         goto out;
     }
-    /* The common base carries the shm store copy; the private overlay does not
-     * (cold-start looks overlay-first, then falls back to base — T3b S6/gate E). */
+    /* The bottom layer carries the shm store copy; the layer on top does not
+     * (cold-start looks top-down and falls back to it — T3b S6/gate E). */
     if (sf_shm_save(cdir) < 0) {
         report(mon, all_ok, "2dir common shm save", false, "see stderr");
         goto out;
@@ -2545,14 +2545,14 @@ static void sf_selftest_cold_start_twodir(Monitor *mon, bool *all_ok)
         report(mon, all_ok, "2dir private is worker!=0", false, "worker==0");
         goto out;
     }
-    /* Two-dir persist: skip_common → only P1 written to private_dir. */
+    /* Layered persist: everything already on disk below is skipped → only P1 written. */
     if (sf_snap_persist(root, pdir, cdir, &err) < 0) {
         report(mon, all_ok, "2dir private persist", false, error_get_pretty(err));
         error_free(err);
         goto out;
     }
 
-    /* Teeth (a): the common prefix must not have been copied into private_dir. */
+    /* Teeth (a): the layer below must not have been copied into private_dir. */
     {
         char cname[32];
         p_root = g_build_filename(pdir, "root.ram", NULL);
@@ -2562,7 +2562,7 @@ static void sf_selftest_cold_start_twodir(Monitor *mon, bool *all_ok)
         bool no_cnode = !g_file_test(p_cnode, G_FILE_TEST_EXISTS);
         snprintf(buf, sizeof(buf), "no_root.ram=%d no_common_node=%d",
                  no_root, no_cnode);
-        report(mon, all_ok, "2dir private skips common prefix",
+        report(mon, all_ok, "2dir private skips the layer below",
                no_root && no_cnode, buf);
     }
 

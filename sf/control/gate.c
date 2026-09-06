@@ -201,6 +201,10 @@ void sf_gate_park_offer_at_node(uint32_t len, int fd)
 
 void sf_gate_resume_boundary(void)
 {
+    /* THE host-driven resume: whatever the host did while the guest was parked
+     * (snapshot, restore, cold-start, plain continue) may have moved the id the next
+     * snapshot will carry, and the guest reads it the moment it runs again. */
+    sf_shm_publish_next_id();
     qemu_mutex_lock(&sf_gate_mtx);
     sf_gate_state = SF_CS_RUNNING;
     sf_gate_pending = false;   /* no owed reply: the next stop reports this resume's outcome */
@@ -466,14 +470,24 @@ static void sf_gate_set_mask(uint32_t mask)
 /* ---- persist / promote to the configured private_dir (host-side disk ops;
  * guest stays parked). Shared by boundary + stopped dispatch. ---- */
 
+/* The read-only layers @dir sits on top of, or NULL when it IS the whole stack
+ * (single-dir mode: the tree that built itself). Everything that writes into the tree
+ * asks this, so "am I a layer, and on top of what" has one answer per run. */
+static const char *sf_gate_ro_chain(const char *dir)
+{
+    const char *ro = sf_config()->ro_dirs;
+
+    return (ro[0] && strcmp(ro, dir)) ? ro : NULL;
+}
+
 static void sf_gate_do_persist(void)
 {
     const SfConfig *c = sf_config();
     const char *dir = c->private_dir;
-    /* Two-dir when a distinct read-only common base is configured: persist only
-     * this worker's private nodes, back-referencing common (plan 04 §2.4). */
-    const char *common_ref = (c->common_dir[0] && strcmp(c->common_dir, dir))
-                             ? c->common_dir : NULL;
+    /* Layered when this run stands on read-only layers other than its own write dir:
+     * persist only what this run minted, recording the chain under it (plan 04 §2.4,
+     * generalized to a stack). */
+    const char *ro_chain = sf_gate_ro_chain(dir);
     SfSnapNode *root;
     Error *err = NULL;
 
@@ -488,7 +502,7 @@ static void sf_gate_do_persist(void)
     for (root = sf_active; root->parent; root = root->parent) {
         /* walk to root */
     }
-    if (sf_snap_persist(root, dir, common_ref, &err) < 0) {
+    if (sf_snap_persist(root, dir, ro_chain, &err) < 0) {
         fprintf(stderr, "sf-gate: persist %s failed: %s\n",
                 dir, error_get_pretty(err));
         error_free(err);
@@ -502,8 +516,7 @@ static void sf_gate_do_promote(const SfCtlCmd *cmd)
 {
     const SfConfig *c = sf_config();
     const char *dir = c->private_dir;
-    const char *common_ref = (c->common_dir[0] && strcmp(c->common_dir, dir))
-                             ? c->common_dir : NULL;
+    const char *ro_chain = sf_gate_ro_chain(dir);
     SfSnapNode *node = cmd->has_id ? sf_node_find(cmd->id) : sf_active;
     Error *err = NULL;
 
@@ -511,7 +524,7 @@ static void sf_gate_do_promote(const SfCtlCmd *cmd)
         sf_control_reply(SF_ST_ERROR, SF_ERR_PROMOTE_FAILED);
         return;
     }
-    if (sf_snap_promote(node, dir, common_ref, &err) < 0) {
+    if (sf_snap_promote(node, dir, ro_chain, &err) < 0) {
         fprintf(stderr, "sf-gate: promote %s failed: %s\n",
                 dir, error_get_pretty(err));
         error_free(err);
@@ -630,8 +643,7 @@ static bool sf_gate_boundary_cmd(const SfCtlCmd *cmd)
          * root and reply success anyway — fixed, see sf_snap_save_root. */
         const SfConfig *c = sf_config();
         const char *dir = c->private_dir;
-        const char *common_ref = (c->common_dir[0] && strcmp(c->common_dir, dir))
-                                 ? c->common_dir : NULL;
+        const char *ro_chain = sf_gate_ro_chain(dir);
         Error *err = NULL;
         qemu_mutex_lock(&sf_gate_mtx);
         bool ok = sf_gate_snapshot_ok_locked();
@@ -648,11 +660,11 @@ static bool sf_gate_boundary_cmd(const SfCtlCmd *cmd)
             sf_control_reply(SF_ST_ERROR, SF_ERR_PERSIST_FAILED);
             return false;
         }
-        int r = sf_snap_persist_prepare(dir, common_ref, &err);  /* dirs+header, no bql */
+        int r = sf_snap_persist_prepare(dir, ro_chain, &err);  /* dirs+header, no bql */
         if (r == 0) {
             bql_lock();   /* ponytail: promote disk I/O runs under bql (guest parked,
                            * single-vcpu); split out if bql contention ever matters */
-            r = sf_checkpoint_snapshot_persist(dir, common_ref);
+            r = sf_checkpoint_snapshot_persist(dir, ro_chain);
             bql_unlock();
         }
         if (r < 0) {
@@ -928,7 +940,7 @@ static void sf_gate_cold_start_cmd(const SfCtlCmd *cmd)
      * read callback may or may not hold the BQL depending on the dispatch path. */
     if (take_bql) { bql_lock(); }
     vm_stop(RUN_STATE_RESTORE_VM);
-    if (sf_cold_start(c->common_dir, c->private_dir, id, true, &err) < 0) {
+    if (sf_cold_start(c->ro_dirs, c->private_dir, id, true, &err) < 0) {
         /* A worker exists to run this tree; there is no degraded mode to fall back
          * to. Answer first so the host reads a diagnosis instead of a closed pipe. */
         error_report("sf-cold: cold-start(node=%u) failed: %s", id,
