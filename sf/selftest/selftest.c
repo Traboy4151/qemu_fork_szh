@@ -2483,7 +2483,7 @@ out:
  * Teeth: (a) the private dir must NOT hold the layer below it (no root.ram, no C1.ram)
  * — proves the skip; (b) a private id that was never persisted is rejected.
  */
-static void sf_selftest_cold_start_twodir(Monitor *mon, bool *all_ok)
+static void sf_selftest_cold_start_layered(Monitor *mon, bool *all_ok)
 {
     char buf[192];
     Error *err = NULL;
@@ -2492,15 +2492,15 @@ static void sf_selftest_cold_start_twodir(Monitor *mon, bool *all_ok)
     uint32_t v_p1, hot, cold, c1_id, p1_id;
 
     if (!kvm_enabled() || (!sf_kvm_dirty_ring_enabled() && !sf_track_dbit(sf_track_mode()))) {
-        monitor_printf(mon, "sf: selftest[cold-start-2dir]: SKIPPED "
+        monitor_printf(mon, "sf: selftest[cold-start-layered]: SKIPPED "
                        "(needs KVM + dirty ring)\n");
         return;
     }
 
-    cdir = g_dir_make_tmp("sf-common-XXXXXX", NULL);
+    cdir = g_dir_make_tmp("sf-base-XXXXXX", NULL);
     pdir = g_dir_make_tmp("sf-private-XXXXXX", NULL);
     if (!cdir || !pdir) {
-        report(mon, all_ok, "2dir cold-start", false, "g_dir_make_tmp failed");
+        report(mon, all_ok, "layered cold-start", false, "g_dir_make_tmp failed");
         goto out;
     }
 
@@ -2509,7 +2509,7 @@ static void sf_selftest_cold_start_twodir(Monitor *mon, bool *all_ok)
         goto out;
     }
 
-    /* Common base: worker 0 (default). root + one common diff layer C1. */
+    /* Base layer: worker 0 (default). root + one base diff layer C1. */
     sf_run_guest_ms(20);
     C1 = sf_make_layer(mon, all_ok);
     if (!C1) {
@@ -2521,18 +2521,18 @@ static void sf_selftest_cold_start_twodir(Monitor *mon, bool *all_ok)
         root = root->parent;
     }
     if (sf_snap_persist(root, cdir, NULL, &err) < 0) {
-        report(mon, all_ok, "2dir common persist", false, error_get_pretty(err));
+        report(mon, all_ok, "layered base persist", false, error_get_pretty(err));
         error_free(err);
         goto out;
     }
     /* The bottom layer carries the shm store copy; the layer on top does not
      * (cold-start looks top-down and falls back to it — T3b S6/gate E). */
     if (sf_shm_save(cdir) < 0) {
-        report(mon, all_ok, "2dir common shm save", false, "see stderr");
+        report(mon, all_ok, "layered base shm save", false, "see stderr");
         goto out;
     }
 
-    /* Private layer P1: a non-zero worker slot branches off the common C1. */
+    /* Private layer P1: a non-zero worker slot branches off the base C1. */
     sf_node_set_worker_id(1);
     sf_run_guest_ms(20);
     P1 = sf_make_layer(mon, all_ok);
@@ -2542,12 +2542,12 @@ static void sf_selftest_cold_start_twodir(Monitor *mon, bool *all_ok)
     p1_id = P1->id;
     v_p1 = sf_rd32(SF_ST_BASE);
     if (SF_ID_WORKER(p1_id) != 1) {
-        report(mon, all_ok, "2dir private is worker!=0", false, "worker==0");
+        report(mon, all_ok, "layered private is worker!=0", false, "worker==0");
         goto out;
     }
     /* Layered persist: everything already on disk below is skipped → only P1 written. */
     if (sf_snap_persist(root, pdir, cdir, &err) < 0) {
-        report(mon, all_ok, "2dir private persist", false, error_get_pretty(err));
+        report(mon, all_ok, "layered private persist", false, error_get_pretty(err));
         error_free(err);
         goto out;
     }
@@ -2560,35 +2560,35 @@ static void sf_selftest_cold_start_twodir(Monitor *mon, bool *all_ok)
         p_cnode = g_build_filename(pdir, cname, NULL);
         bool no_root = !g_file_test(p_root, G_FILE_TEST_EXISTS);
         bool no_cnode = !g_file_test(p_cnode, G_FILE_TEST_EXISTS);
-        snprintf(buf, sizeof(buf), "no_root.ram=%d no_common_node=%d",
+        snprintf(buf, sizeof(buf), "no_root.ram=%d no_base_node=%d",
                  no_root, no_cnode);
-        report(mon, all_ok, "2dir private skips the layer below",
+        report(mon, all_ok, "layered private skips the layer below",
                no_root && no_cnode, buf);
     }
 
     /* Hot baseline, then move RAM away so cold-start must reconstruct P1. */
     hot = v_p1;
     if (sf_snap_delta_restore(c1_id, &err) < 0) {
-        report(mon, all_ok, "2dir hot baseline", false, error_get_pretty(err));
+        report(mon, all_ok, "layered hot baseline", false, error_get_pretty(err));
         error_free(err);
         goto out;
     }
 
     if (sf_cold_start(cdir, pdir, p1_id, false, &err) < 0) {
-        report(mon, all_ok, "2dir cold-start", false, error_get_pretty(err));
+        report(mon, all_ok, "layered cold-start", false, error_get_pretty(err));
         error_free(err);
         goto out;
     }
     cold = sf_rd32(SF_ST_BASE);
     snprintf(buf, sizeof(buf), "hot=%u cold=%u P1=%u C1=%u", hot, cold, p1_id, c1_id);
-    report(mon, all_ok, "2dir cold-start equivalence", cold == hot, buf);
+    report(mon, all_ok, "layered cold-start equivalence", cold == hot, buf);
 
     /* Teeth (b): a private id never persisted must be rejected. */
     {
         bool rejected = (sf_cold_start(cdir, pdir, SF_ID(1, 99), false,
                                        &err) < 0);
         snprintf(buf, sizeof(buf), "missing-private rejected=%d", rejected);
-        report(mon, all_ok, "2dir missing-private teeth", rejected, buf);
+        report(mon, all_ok, "layered missing-private teeth", rejected, buf);
         error_free(err);
         err = NULL;
     }
@@ -2990,7 +2990,7 @@ bool sf_selftest_all(Monitor *mon, Error **errp)
     sf_shm_setup();
     sf_selftest_persist(mon, &all_ok);          /* needs KVM + dirty ring */
     sf_selftest_cold_start(mon, &all_ok);       /* needs KVM + dirty ring; destructive */
-    sf_selftest_cold_start_twodir(mon, &all_ok); /* S3 闸① common/private; destructive */
+    sf_selftest_cold_start_layered(mon, &all_ok); /* S3 闸① base/private; destructive */
     sf_selftest_durable_snapshot(mon, &all_ok); /* S7.4 op S skips memcpy②; needs KVM */
     sf_selftest_dev_stream(mon, &all_ok);       /* TCG only (reparse re-load) */
 
