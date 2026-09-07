@@ -471,13 +471,15 @@ static void sf_gate_set_mask(uint32_t mask)
  * guest stays parked). Shared by boundary + stopped dispatch. ---- */
 
 /* The read-only layers @dir sits on top of, or NULL when it IS the whole stack
- * (single-dir mode: the tree that built itself). Everything that writes into the tree
- * asks this, so "am I a layer, and on top of what" has one answer per run. */
+ * (single-dir mode: snap.ro_dirs empty, the tree that built itself). Everything that
+ * writes into the tree asks this, so "am I a layer, and on top of what" has one answer
+ * per run. @dir can never appear in the chain — sf_snap_check_layers rejects that
+ * pairing before the machine runs (sf/checkpoint.c) and at every cold-start. */
 static const char *sf_gate_ro_chain(const char *dir)
 {
     const char *ro = sf_config()->ro_dirs;
 
-    return (ro[0] && strcmp(ro, dir)) ? ro : NULL;
+    return ro[0] ? ro : NULL;
 }
 
 static void sf_gate_do_persist(void)

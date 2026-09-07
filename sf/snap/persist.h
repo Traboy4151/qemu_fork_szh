@@ -105,6 +105,17 @@ bool sf_snap_tag_cmd(const char *args);
  * when no tree is loaded (having reported why). See the definition for the argument. */
 bool sf_manifest_cmd(const char *args);
 
+/* The write dir may not also be one of the read-only layers: a run either stands on
+ * layers below it and mints into its own dir, or is a single-dir tree (only
+ * snap.private_dir given, no snap.ro_dirs). Listing the write dir among the read-only
+ * layers claims both at once — "all of them are read zero times over" and "everything
+ * this run mints goes here" cannot both hold of one directory. -EINVAL naming both
+ * when they collide; 0 otherwise (either side empty = nothing to collide).
+ *
+ * @ro_dirs is the ':'-separated list as configured (snap.ro_dirs). Everything that
+ * loads or writes a tree asks this, so the answer is one per run. */
+int sf_snap_check_layers(const char *ro_dirs, const char *private_dir, Error **errp);
+
 /* Peek the read-only layer chain @dir's manifest records ('ro_dirs', bottom first),
  * or NULL if it records none (a self-contained single-dir tree). Newly-allocated
  * NULL-terminated vector; caller g_strfreev()s. */

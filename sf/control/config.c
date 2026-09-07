@@ -181,7 +181,7 @@ static SfCfgItem sf_cfg_table[] = {
     /* ---- snap.*: snapshot / restore / cold-start. ---- */
     { .key = "snap.ro_dirs", .type = SF_T_STR, .def = "", .runtime = true,
       .dst = sf_cfg.ro_dirs, .cap = sizeof(sf_cfg.ro_dirs),
-      .help = "the read-only snapshot layers this run stands on, ':'-separated and BOTTOM FIRST (so a directory path may not contain ':'). The bottom one holds root.ram; each further one is an overlay grafted on the ones below it, e.g. an earlier run's private dir. All of them are read zero times over: everything this run mints goes to snap.private_dir. One dir equal to snap.private_dir = single-dir mode (the tree that built itself). Empty = none given here, and a cold-start then follows the chain snap.private_dir's own manifest records" },
+      .help = "the read-only snapshot layers this run stands on, ':'-separated and BOTTOM FIRST (so a directory path may not contain ':'). The bottom one holds root.ram; each further one is an overlay grafted on the ones below it, e.g. an earlier run's private dir. All of them are read zero times over: everything this run mints goes to snap.private_dir. snap.private_dir may not be listed here — the write dir is not a read-only layer, and a run that names it in both is refused before the machine starts; single-dir mode (the tree that built itself) = give snap.private_dir only. Empty = none given here, and a cold-start then follows the chain snap.private_dir's own manifest records" },
     { .key = "snap.private_dir", .type = SF_T_STR, .def = "", .runtime = true,
       .dst = sf_cfg.private_dir, .cap = sizeof(sf_cfg.private_dir),
       .help = "this worker's writable dir: persist/promote target, root.ram backing, shm.save output — everything that writes needs it" },

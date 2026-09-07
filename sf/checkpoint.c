@@ -40,6 +40,7 @@
 #include "sf/control/config.h"   /* sf_config: startup config + boot cold-start */
 #include "sf/control/init_script.h"
 #include "sf/snap/cold.h"        /* sf_cold_start (boot cold-start) */
+#include "sf/snap/persist.h"   /* sf_snap_check_layers: the write dir is not a layer */
 #include "sf/kvm_tsc.h"        /* sf_kvm_put_rax (outl reply in %rax, Nyx-style) */
 #include "sf/snap/node.h"      /* sf_active */
 #include "sf/shm.h"            /* sf_shm_setup / sf_shm_stamp / sf_shm_publish_next_id */
@@ -370,9 +371,20 @@ static void sf_kvm_gate(void)
 
 static void sf_cp_machine_done(Notifier *n, void *unused)
 {
+    const SfConfig *c = sf_config();
+    Error *err = NULL;
+
     /* The KVM side must be the one this binary was built against, whatever the
      * run is going to do. */
     sf_kvm_gate();
+
+    /* The write dir may not also be a read-only layer — refuse to run at all rather
+     * than let one dir be both (the cold-start path and every persist/`S` read the
+     * same pair). Here because it is true of the whole run, not of one command. */
+    if (sf_snap_check_layers(c->ro_dirs, c->private_dir, &err) < 0) {
+        error_report("sf-config: %s", error_get_pretty(err));
+        exit(1);
+    }
 
     /* The config table is already loaded (qemu_init, before the machine was
      * built); sf_control_init()->sf_gate_init() and the boot cold-start below
@@ -422,7 +434,7 @@ static void sf_cp_machine_done(Notifier *n, void *unused)
      * do this setup and then have it replaced by the same sf_cold_rebuild_shm
      * when the command lands — one wasted memfd, no observable difference (the
      * live remap and its fd are swapped wholesale). */
-    if (!sf_config()->cold_start_on_boot) {
+    if (!c->cold_start_on_boot) {
         sf_shm_setup();
     }
     /* exit hook ②: the experiment segment into the store on the way out (opt-in,
@@ -444,7 +456,7 @@ static void sf_cp_machine_done(Notifier *n, void *unused)
      * of -kernel boot before the BH are discarded
      * by cold_start's RAM remap; that's the intended "resume restored guest, not
      * the kernel". */
-    if (sf_config()->cold_start_on_boot) {
+    if (c->cold_start_on_boot) {
         aio_bh_schedule_oneshot(qemu_get_aio_context(),
                                 sf_boot_cold_start_bh, NULL);
     }

@@ -255,6 +255,9 @@ int sf_cold_start(const char *ro_dirs, const char *private_dir,
      * is a self-contained single-dir tree and is its own bottom layer). The write dir
      * goes on top, unless it is already one of the layers (single-dir mode).
      */
+    if (sf_snap_check_layers(ro_dirs, private_dir, errp) < 0) {
+        return -EINVAL;
+    }
     dirs = g_ptr_array_new();
     if (ro_dirs && *ro_dirs) {
         split = g_strsplit(ro_dirs, ":", -1);

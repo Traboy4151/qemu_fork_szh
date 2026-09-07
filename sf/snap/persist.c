@@ -1376,6 +1376,26 @@ int sf_snap_load_overlay(const char *dir, SfSnapNode *base_root, Error **errp)
  * NULL-terminated vector, or NULL if the dir has no manifest / no such field (a
  * self-contained single-dir tree). Never errors — a missing manifest just means
  * "no layers under this one". */
+int sf_snap_check_layers(const char *ro_dirs, const char *private_dir, Error **errp)
+{
+    g_auto(GStrv) split = NULL;
+
+    if (!ro_dirs || !*ro_dirs || !private_dir || !*private_dir) {
+        return 0;
+    }
+    split = g_strsplit(ro_dirs, ":", -1);
+    for (char **p = split; *p; p++) {
+        if (**p && !strcmp(*p, private_dir)) {
+            error_setg(errp, "snap.private_dir %s is also listed in snap.ro_dirs %s — "
+                       "the write dir is not a read-only layer. Single-dir mode = give "
+                       "snap.private_dir only, with no snap.ro_dirs",
+                       private_dir, ro_dirs);
+            return -EINVAL;
+        }
+    }
+    return 0;
+}
+
 char **sf_snap_read_ro_chain(const char *dir)
 {
     g_autofree char *mpath = g_build_filename(dir, "manifest.json", NULL);
