@@ -1421,8 +1421,9 @@ int sf_snap_save_diff(const char *persist_dir,
     sf_snap_set_active_node(node);
     /* Op `S`: the diff was built straight into nodes/<id>.ram, so sf_snap_promote
      * hits its in-place-seal branch (no memcpy②) and records dev + nodes.log,
-     * leaving the node PERSISTED. Root header is written by the gate (two-dir) or by
-     * promote (single-dir); this node is non-root so it just appends. */
+     * leaving the node PERSISTED. The root header is written by sf_snap_persist_prepare
+     * when this dir stacks on read-only layers, or by the root promote when the dir is
+     * a self-contained tree; this node is non-root so it just appends. */
     if (persist_dir &&
         sf_snap_promote(node, persist_dir, ro_chain, errp) < 0) {
         return -EIO;

@@ -99,7 +99,7 @@ static SfCfgItem sf_cfg_table[] = {
       .help = "perceived-time scale (1 = matched), stamped into the HEADER both as ppm and as the raw string. QEMU only records it; the launcher is what multiplies it into -cpu tsc-frequency and what bounds how far it may go" },
     { .key = "vm.worker_id", .type = SF_T_U32, .def = "0", .runtime = false,
       .dst = &sf_cfg.worker_id, .max = SF_ID_MAX_WORKER,
-      .help = "this process' worker identity 0..255 — the high field of every node id it mints, and 0 additionally declares the tree COMMON (a persist skips a common prefix). Out of range refuses to start, whether or not this run ever touches the snapshot tree" },
+      .help = "this process' worker identity 0..255 — the high field of every node id it mints. Worker 0 additionally starts its local id counter at 1, because the root node occupies local 0; every other worker starts at 0, its root being somebody else's node. Out of range refuses to start, whether or not this run ever touches the snapshot tree" },
     { .key = "vm.mlock", .type = SF_T_BOOL, .def = "0", .runtime = false,
       .dst = &sf_cfg.mlock,
       .help = "declare that the launcher pinned guest RAM (-overcommit mem-lock). Nothing here verifies the claim; track.fault_inject_spill_at_round is what turns it into an assertion, probing that a madvise-class zap really is refused (one succeeding means the pinning is absent, and aborts)" },

@@ -443,7 +443,7 @@ static void sf_cp_machine_done(Notifier *n, void *unused)
      * running the proven vm_stop→cold_start→vm_start sequence. A few instructions
      * of -kernel boot before the BH are discarded
      * by cold_start's RAM remap; that's the intended "resume restored guest, not
-     * the kernel". Single-dir in S1; two-dir common/private lands in S3. */
+     * the kernel". */
     if (sf_config()->cold_start_on_boot) {
         aio_bh_schedule_oneshot(qemu_get_aio_context(),
                                 sf_boot_cold_start_bh, NULL);

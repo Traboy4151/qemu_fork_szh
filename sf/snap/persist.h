@@ -68,10 +68,10 @@ int  sf_snap_promote(SfSnapNode *node, const char *dir, const char *ro_chain,
  * cold-start core maps root.ram as the root backing. */
 int  sf_snap_load(const char *dir, SfSnapNode **root_out, Error **errp);
 
-/* Two-dir cold-start: load a worker's private overlay from @dir and graft it
- * onto the already-loaded common tree @base_root (its parent ids resolve into
- * that tree). Reads only nodes.log + nodes/<id>.{ram,dev}; the common tree must
- * be loaded first. plan 04 §2.2. */
+/* Cold-start overlay: load this process' write domain (snap.private_dir) from
+ * @dir and graft it onto the already-loaded layer below, @base_root (its parent
+ * ids resolve into that layer). Reads only nodes.log + nodes/<id>.{ram,dev};
+ * the layer below must be loaded first. */
 int  sf_snap_load_overlay(const char *dir, SfSnapNode *base_root, Error **errp);
 
 /* ---- the opaque (tag -> node) table (plan 2026-08-24-02 §2「不透明 (tag → 节点) 表」) ----

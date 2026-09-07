@@ -555,8 +555,8 @@ static int sf_manifest_write_header(const char *dir, uint64_t root_ram_len,
  * boot cold-start BH, so it could never meet a loaded tree.
  *
  * Target = the dir the tree's self-description lives in (sf_cold_loaded_tree: the
- * single-dir base, or the common base of a two-dir pair) — never a private overlay,
- * whose manifest is a 'common' back-reference. Snapshot data is untouched: this
+ * bottom of the layer stack this process loaded) — never a layer stacked on top,
+ * whose manifest only records the layers under it. Snapshot data is untouched: this
  * rewrites manifest.json and nothing else, atomically, merging the tag table already
  * on disk (sf_manifest_tags). The "image" group names the kernel/initrd of THIS run.
  */
@@ -1345,12 +1345,12 @@ static void sf_index_tree(SfSnapNode *n, GHashTable *byid)
     }
 }
 
-/* Two-dir cold-start (plan 04 §2.2): load a worker's private overlay from @dir
- * and graft it onto the already-loaded common tree @base_root. Private nodes'
- * parent ids resolve against the common tree (or an earlier private node), so
- * the common tree MUST be loaded first. Only nodes.log + nodes/<id>.{ram,dev}
- * are read here — the private manifest is not needed (its blocks match live and
- * its 'common' ref was already consumed to pick @base_root). */
+/* Cold-start overlay: load this process' write domain from @dir and graft it onto
+ * the already-loaded layer below, @base_root. The write domain's nodes resolve their
+ * parent ids against that layer (or against an earlier node of their own), so the
+ * layer below MUST be loaded first. Only nodes.log + nodes/<id>.{ram,dev} are read
+ * here — the write domain's manifest is not needed (its blocks match live and its
+ * 'ro_dirs' chain was already consumed to pick @base_root). */
 int sf_snap_load_overlay(const char *dir, SfSnapNode *base_root, Error **errp)
 {
     char *lpath = sf_node_log_path(dir);
@@ -1371,8 +1371,8 @@ int sf_snap_load_overlay(const char *dir, SfSnapNode *base_root, Error **errp)
     return ret;
 }
 
-/* Peek the read-only layer chain a manifest records ('ro_dirs', bottom first — the
- * generalization of plan 04 §2.2's single 'common' back-reference). Returns a
+/* Peek the read-only layer chain a manifest records ('ro_dirs', bottom first).
+ * Returns a
  * NULL-terminated vector, or NULL if the dir has no manifest / no such field (a
  * self-contained single-dir tree). Never errors — a missing manifest just means
  * "no layers under this one". */
