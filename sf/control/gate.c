@@ -30,7 +30,7 @@
 #include "sf/shm.h"               /* sf_shm_stamp after a cold-start */
 #include "sf/snap/cold.h"         /* sf_cold_start: the `C` command */
 #include "sf/snap/node.h"         /* sf_snap_restore / sf_active / have_snapshot */
-#include "sf/snap/persist.h"      /* sf_snap_persist / sf_snap_promote */
+#include "sf/snap/persist.h"      /* sf_snap_persist / promote / check_layers */
 #include "sf/snap/backing.h"      /* sf_anchor_declare: the `A` command */
 #include "sf/control/channel.h"   /* sf_control_reply */
 #include "sf/control/config.h"    /* sf_config: default gate/timeout */
@@ -473,12 +473,16 @@ static void sf_gate_set_mask(uint32_t mask)
 /* The read-only layers @dir sits on top of, or NULL when it IS the whole stack
  * (single-dir mode: snap.ro_dirs empty, the tree that built itself). Everything that
  * writes into the tree asks this, so "am I a layer, and on top of what" has one answer
- * per run. @dir can never appear in the chain — sf_snap_check_layers rejects that
- * pairing before the machine runs (sf/checkpoint.c) and at every cold-start. */
-static const char *sf_gate_ro_chain(const char *dir)
+ * per run — and this is where @dir appearing in the chain is caught: both keys are
+ * .runtime, so an HMP sf_config after startup can still collide them. Sets *@errp and
+ * returns NULL on that; callers reply SF_ST_ERROR. */
+static const char *sf_gate_ro_chain(const char *dir, Error **errp)
 {
     const char *ro = sf_config()->ro_dirs;
 
+    if (sf_snap_check_layers(ro, dir, errp) < 0) {
+        return NULL;
+    }
     return ro[0] ? ro : NULL;
 }
 
@@ -489,10 +493,16 @@ static void sf_gate_do_persist(void)
     /* Layered when this run stands on read-only layers other than its own write dir:
      * persist only what this run minted, recording the chain under it (plan 04 §2.4,
      * generalized to a stack). */
-    const char *ro_chain = sf_gate_ro_chain(dir);
-    SfSnapNode *root;
     Error *err = NULL;
+    const char *ro_chain = sf_gate_ro_chain(dir, &err);
+    SfSnapNode *root;
 
+    if (err) {
+        error_report("sf-gate: persist refused: %s", error_get_pretty(err));
+        error_free(err);
+        sf_control_reply(SF_ST_ERROR, SF_ERR_PERSIST_FAILED);
+        return;
+    }
     if (!dir[0]) {
         sf_control_reply(SF_ST_ERROR, SF_ERR_PERSIST_FAILED);
         return;
@@ -518,10 +528,16 @@ static void sf_gate_do_promote(const SfCtlCmd *cmd)
 {
     const SfConfig *c = sf_config();
     const char *dir = c->private_dir;
-    const char *ro_chain = sf_gate_ro_chain(dir);
-    SfSnapNode *node = cmd->has_id ? sf_node_find(cmd->id) : sf_active;
     Error *err = NULL;
+    const char *ro_chain = sf_gate_ro_chain(dir, &err);
+    SfSnapNode *node = cmd->has_id ? sf_node_find(cmd->id) : sf_active;
 
+    if (err) {
+        error_report("sf-gate: promote refused: %s", error_get_pretty(err));
+        error_free(err);
+        sf_control_reply(SF_ST_ERROR, SF_ERR_PROMOTE_FAILED);
+        return;
+    }
     if (!dir[0] || !node) {
         sf_control_reply(SF_ST_ERROR, SF_ERR_PROMOTE_FAILED);
         return;
@@ -641,19 +657,24 @@ static bool sf_gate_boundary_cmd(const SfCtlCmd *cmd)
         /* Durable snapshot: build the node straight into private_dir + promote in
          * one pass (skips promote's 2nd copy). Works on the ROOT too: that path
          * promotes the already-file-backed RAM (zero-copy seal) plus its manifest
-         * header / root.dev / nodes.log record. It used to ignore persist_dir on
-         * root and reply success anyway — fixed, see sf_snap_save_root. */
+         * header / root.dev / nodes.log record (sf_snap_save_root). */
         const SfConfig *c = sf_config();
         const char *dir = c->private_dir;
-        const char *ro_chain = sf_gate_ro_chain(dir);
         Error *err = NULL;
+        const char *ro_chain = sf_gate_ro_chain(dir, &err);
+        if (err) {
+            error_report("sf-gate: snapshot-persist refused: %s",
+                         error_get_pretty(err));
+            error_free(err);
+            sf_control_reply(SF_ST_ERROR, SF_ERR_PERSIST_FAILED);
+            return false;
+        }
         qemu_mutex_lock(&sf_gate_mtx);
         bool ok = sf_gate_snapshot_ok_locked();
         qemu_mutex_unlock(&sf_gate_mtx);
-        /* Same guard as plain `s`. The old extra `|| !sf_active` was what made `S`
-         * root-only-rejecting: before the root exists there IS no active node, so
-         * the very first durable snapshot could never be taken and callers had to
-         * do `s` + a separate `P`. The caller picks save_root vs save_diff off sf_active. */
+        /* Same guard as plain `s`: no `|| !sf_active`, so the very first durable
+         * snapshot (root, before any active node exists) goes through in one pass.
+         * The caller picks save_root vs save_diff off sf_active. */
         if (!ok) {
             sf_control_reply(SF_ST_ERROR, SF_ERR_INVALID_STATE);
             return false;

@@ -253,7 +253,8 @@ int sf_cold_start(const char *ro_dirs, const char *private_dir,
      * Build the layer stack, bottom first. @ro_dirs names it outright; with only a
      * private_dir the stack is whatever chain its manifest records (empty = the dir
      * is a self-contained single-dir tree and is its own bottom layer). The write dir
-     * goes on top, unless it is already one of the layers (single-dir mode).
+     * goes on top; listing it among the layers is refused outright below, so
+     * single-dir mode means giving the write dir alone.
      */
     if (sf_snap_check_layers(ro_dirs, private_dir, errp) < 0) {
         return -EINVAL;
