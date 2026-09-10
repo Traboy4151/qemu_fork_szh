@@ -92,8 +92,19 @@ bool sf_bloom_test(const SfSnapNode *n, uint32_t p);
 int sf_store_lookup(const SfSnapNode *n, uint32_t p);
 
 /* ---- versions + anchors: live with the tracker session ---- */
-void sf_backing_build(SfSnapNode *active);   /* arm: versions=unknown, DFS anchor_prev */
+void sf_backing_build(SfSnapNode *active);   /* arm: versions=unknown */
 void sf_backing_free(void);
+
+/* anchor_prev of the copies a node brought in from disk, derived one node at a
+ * time as persist.c opens a root path's stores (sf_snap_open_path drives the
+ * pair). enter() claims @n's copies for the path — writing their anchor_prev when
+ * @derive, which is what a store that has just been opened still needs — and
+ * leave() puts back what it claimed, so the scratch is identity between paths.
+ * A copy's anchor_prev is the copy it displaced and only its own ancestors decide
+ * that, so a path derived in isolation carries the same numbers as one derived
+ * with the whole tree present. */
+void sf_backing_path_enter(SfSnapNode *n, bool derive);
+void sf_backing_path_leave(SfSnapNode *n);
 
 /* versions[p], filling it in from the active chain on first ask. */
 SfVersion sf_version_of(uint32_t p);

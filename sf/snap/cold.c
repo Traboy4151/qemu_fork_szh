@@ -351,7 +351,10 @@ int sf_cold_start(const char *ro_dirs, const char *snap_dir,
     sf_active = loaded;
     loaded = NULL; /* active tree now owns it */
 
-    target = sf_node_find(dst_id);
+    /* Not in the logs this process just read ⇒ ask them again before giving up:
+     * another QEMU writing the same snap.dir may have promoted it in between
+     * (persist.h「按需开 store」/ sf_snap_find_refresh). */
+    target = sf_snap_find_refresh(dst_id);
     if (!target) {
         error_setg(errp, "sf_cold_start: target id %u not found", dst_id);
         goto out;

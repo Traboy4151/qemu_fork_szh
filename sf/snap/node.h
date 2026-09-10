@@ -164,6 +164,15 @@ typedef struct SfSnapNode {
     uint32_t              bloom_blocks;
     SfDevCapture          dev;
     SfKvmCapture          kvm;
+    /* A node whose record has been read but whose on-disk state is not open yet
+     * (persist.h「按需开 store」): the layer directory its record came from, plus
+     * what that record said about its device stream. dir == NULL ⇔ there is
+     * nothing left to open — a node minted here, or one already opened. */
+    struct {
+        char    *dir;
+        uint64_t dev_len;
+        uint32_t dev_crc;
+    } lazy;
 } SfSnapNode;
 
 /* Global active node (protocol spec: save's parent, restore only changes it). */

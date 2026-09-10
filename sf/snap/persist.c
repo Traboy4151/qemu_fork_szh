@@ -37,6 +37,8 @@ static int sf_write_file(const char *path, const void *buf, size_t len,
 
 static int sf_write_all(int fd, const void *buf, size_t len);  /* defined below */
 static int sf_persist_ensure_dirs(const char *dir, Error **errp);  /* defined below */
+static int sf_manifest_claim(const char *dir, const char *ro_chain, bool may_write,
+                             Error **errp);  /* defined below */
 
 /* Bytes copied by promote's anon-diff → file materialization (memcpy②). A snapshot
  * built straight into its file store (op `S`) seals in place and adds nothing here;
@@ -197,6 +199,107 @@ static QDict *sf_manifest_image(void)
         qdict_put(img, "initrd", f);
     }
     return img;
+}
+
+/* ---- what has been read out of each layer ------------------------------- */
+
+/*
+ * Every directory this process has loaded a tree out of, bottom layer first, with
+ * how far each of its two append-only logs has been consumed. Both logs are shared
+ * with whatever other QEMU writes the same snap.dir, so what is new is exactly the
+ * bytes past these offsets — which is what sf_snap_find_refresh continues from, and
+ * what makes a refresh cost O(new records) instead of O(tree).
+ *
+ * A record counts as consumed only once its terminating newline is there: a writer
+ * appends the whole line in one write, so an unterminated tail is either a crash
+ * artifact or an append still in flight, and in both cases the bytes are read again
+ * next time rather than folded into the offset.
+ */
+typedef struct SfLayer {
+    char  *dir;
+    gsize  nodes_off;
+    gsize  tags_off;
+} SfLayer;
+
+/* Boxed, not inline in the array: a caller holds the record it got while it reads a
+ * whole log, and adding the next layer must not move it. */
+static GPtrArray *sf_layers;
+
+/* The record for @dir, created (offsets 0) the first time this process reads it. */
+static SfLayer *sf_layer_get(const char *dir)
+{
+    SfLayer *l;
+
+    if (!sf_layers) {
+        sf_layers = g_ptr_array_new_with_free_func(g_free);
+    }
+    for (guint i = 0; i < sf_layers->len; i++) {
+        l = g_ptr_array_index(sf_layers, i);
+        if (!strcmp(l->dir, dir)) {
+            return l;
+        }
+    }
+    l = g_new0(SfLayer, 1);
+    l->dir = g_strdup(dir);
+    g_ptr_array_add(sf_layers, l);
+    return l;
+}
+
+/* A cold start loads a whole stack from the bottom up, so sf_snap_load resets the
+ * table and each sf_snap_load_overlay adds its own layer on top. */
+static void sf_layers_reset(void)
+{
+    if (!sf_layers) {
+        return;
+    }
+    for (guint i = 0; i < sf_layers->len; i++) {
+        g_free(((SfLayer *)g_ptr_array_index(sf_layers, i))->dir);
+    }
+    g_ptr_array_set_size(sf_layers, 0);
+}
+
+/* Read <dir>/<name> from @off to EOF into a fresh buffer (*len bytes, caller frees).
+ * A file that is not there is *len = 0: a write domain on its first boot has no log
+ * yet, and one may appear later. */
+static bool sf_log_tail(const char *dir, const char *name, gsize off,
+                        gchar **buf, gsize *len, Error **errp)
+{
+    g_autofree char *path = g_build_filename(dir, name, NULL);
+    struct stat st;
+    ssize_t got;
+    int fd;
+
+    *buf = NULL;
+    *len = 0;
+    fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        if (errno == ENOENT) {
+            return true;
+        }
+        error_setg_errno(errp, errno, "sf_snap_load: open %s", path);
+        return false;
+    }
+    if (fstat(fd, &st) < 0) {
+        error_setg_errno(errp, errno, "sf_snap_load: stat %s", path);
+        close(fd);
+        return false;
+    }
+    if ((gsize)st.st_size > off) {
+        *len = (gsize)st.st_size - off;
+        *buf = g_malloc(*len);
+        got = pread(fd, *buf, *len, (off_t)off);
+        if (got < 0) {
+            error_setg_errno(errp, errno, "sf_snap_load: read %s", path);
+            g_free(*buf);
+            *buf = NULL;
+            *len = 0;
+            close(fd);
+            return false;
+        }
+        *len = (gsize)got;
+    }
+    close(fd);
+    return true;
 }
 
 /* ---- the opaque (tag -> node) table ---- */
@@ -396,48 +499,51 @@ static char *sf_tag_record_parse(const char *line, size_t len, uint32_t *id)
     return sf_tag_unescape(tok[1]);
 }
 
-/* Read <dir>/tags.log into the process table. No file = this dir binds no tags (a
- * tree that never used one, or a write domain on its first boot).
+/* Read what is new in <@lay->dir>/tags.log into the process table, continuing from
+ * @lay->tags_off. No file = this dir binds no tags (a tree that never used one, or a
+ * write domain on its first boot).
  *
  * The one invariant the table has is that a tag names exactly one node, so a tag
  * found on two DIFFERENT ids stops the load naming the tag and both ids — a consumer
  * that resolves it would otherwise silently get whichever line came last. The same
- * binding twice is the idempotent case (a re-registration) and is absorbed. */
-static int sf_tag_log_load(const char *dir, Error **errp)
+ * binding twice is the idempotent case (a re-registration, or this process reading
+ * back a line it appended itself) and is absorbed. */
+static int sf_tag_log_load(SfLayer *lay, Error **errp)
 {
-    g_autofree char *path = g_build_filename(dir, SF_TAG_LOG_NAME, NULL);
     g_autofree gchar *buf = NULL;
     gsize blen = 0;
     const char *p;
 
-    if (!g_file_get_contents(path, &buf, &blen, NULL)) {
+    if (!sf_log_tail(lay->dir, SF_TAG_LOG_NAME, lay->tags_off, &buf, &blen, errp)) {
+        return -1;
+    }
+    if (!blen) {
         return 0;
     }
     for (p = buf; p < buf + blen; ) {
         const char *nl = memchr(p, '\n', (size_t)(buf + blen - p));
-        size_t len = nl ? (size_t)(nl - p) : (size_t)(buf + blen - p);
         uint32_t id = 0, bound;
-        g_autofree char *tag = sf_tag_record_parse(p, len, &id);
+        g_autofree char *tag = NULL;
 
+        if (!nl) {
+            break;   /* no newline yet: a crash tail, or an append still in flight */
+        }
+        tag = sf_tag_record_parse(p, (size_t)(nl - p), &id);
         if (!tag) {
-            if (!nl) {
-                break;   /* a crash truncated the tail line — drop it */
-            }
-            error_setg(errp, "sf_snap_load: %s: malformed record", path);
+            error_setg(errp, "sf_snap_load: %s/" SF_TAG_LOG_NAME ": malformed record",
+                       lay->dir);
             return -1;
         }
         if (sf_snap_tag_node(tag, &bound) && bound != id) {
-            error_setg(errp, "sf_snap_load: %s: tag '%s' names node %u and node %u — "
-                       "a tag is a unique name for exactly one node", path, tag,
-                       bound, id);
+            error_setg(errp, "sf_snap_load: %s/" SF_TAG_LOG_NAME ": tag '%s' names node "
+                       "%u and node %u — a tag is a unique name for exactly one node",
+                       lay->dir, tag, bound, id);
             return -1;
         }
         sf_snap_tag_put(tag, id, true);
-        if (!nl) {
-            break;
-        }
         p = nl + 1;
     }
+    lay->tags_off += (gsize)(p - buf);
     return 0;
 }
 
@@ -744,21 +850,16 @@ static int sf_persist_promote_subtree(SfSnapNode *n, const char *dir,
 }
 
 /* Prepare @dir to receive promoted nodes: create dir + nodes/, and when it is a layer
- * on top of others write its manifest header (records @ro_chain) once, so a cold-start
- * given only @dir resolves the layers under it — no promote writes it there, since
- * every node below is already PERSISTED. Single-dir: sf_snap_promote(root) writes the
- * header itself, so this only needs the dirs. Shared by persist (P) and durable
- * snapshot (S). */
+ * on top of others claim its manifest header (records @ro_chain), so a cold-start given
+ * only @dir resolves the layers under it — no promote writes it there, since every node
+ * below is already PERSISTED. Single-dir: sf_snap_promote(root) claims the header
+ * itself, so this only needs the dirs. Shared by persist (P) and durable snapshot (S). */
 int sf_snap_persist_prepare(const char *dir, const char *ro_chain, Error **errp)
 {
     if (sf_persist_ensure_dirs(dir, errp) < 0) {
         return -1;
     }
-    if (ro_chain &&
-        sf_manifest_write_header(dir, sf_blocks_root_len(), ro_chain, errp) < 0) {
-        return -1;
-    }
-    return 0;
+    return sf_manifest_claim(dir, ro_chain, ro_chain != NULL, errp);
 }
 
 /* persist = flush this run's whole subtree by promoting every node not yet on disk
@@ -891,6 +992,15 @@ static int sf_promote_check_parent_prefix(SfSnapNode *parent, const char *dir,
 
         if (n->ram.backing == SF_BACKING_FILE && n->ram.path) {
             path = g_strdup(n->ram.path);
+        } else if (n->lazy.dir) {
+            /* Loaded but not opened yet: its files are where its record came from,
+             * which for an ancestor out of a read-only layer is not @dir. */
+            if (n->parent) {
+                snprintf(name, sizeof(name), "nodes/%u.ram", n->id);
+                path = g_build_filename(n->lazy.dir, name, NULL);
+            } else {
+                path = g_build_filename(n->lazy.dir, "root.ram", NULL);
+            }
         } else if (!n->parent) {
             path = g_build_filename(dir, "root.ram", NULL);
         } else {
@@ -925,15 +1035,15 @@ int sf_snap_promote(SfSnapNode *node, const char *dir, const char *ro_chain,
     if (sf_persist_ensure_dirs(dir, errp) < 0) {
         return -1;
     }
+    /* Root promote establishes the workdir, so it is the one that may write the
+     * header. Everyone else inherits it — the header is tree-level and stable, so a
+     * later writer only checks itself against it (once) and appends its record. */
+    if (sf_manifest_claim(dir, node->parent ? ro_chain : NULL,
+                          node->parent == NULL, errp) < 0) {
+        return -1;
+    }
     if (!node->parent) {
         if (sf_promote_root_ram(node, dir, errp) < 0) {
-            return -1;
-        }
-        /* Root promote establishes the workdir: write the header (manifest.json)
-         * once. Non-root promotes inherit it — the header is tree-level and
-         * stable, so they only append their node record. */
-        if (sf_manifest_write_header(dir, sf_blocks_root_len(), NULL,
-                                     errp) < 0) {
             return -1;
         }
         snprintf(dname, sizeof(dname), "root.dev");
@@ -1051,12 +1161,22 @@ static SfSnapNode *sf_load_node_rec(const SfNodeRec *rec, GHashTable *byid,
 {
     SfSnapNode *n;
 
-    /* Two records for one id would silently make the second shadow the first in the
-     * tree index, and every restore of that id would then land on whichever won.
-     * Under one shared snap.dir this is what a worker_id collision looks like: the
-     * id's high byte is vm.worker_id, so two QEMUs configured alike mint the same
-     * composite ids (node.h «Composite node id»). */
     if (g_hash_table_contains(byid, GUINT_TO_POINTER(rec->id))) {
+        /* A record this process appended itself, read back by a refresh: promote
+         * writes into the same shared log, and a refresh reads whatever landed past
+         * its offset. sf_node_origin holds only nodes that came OFF disk, so a known
+         * id with no origin is one this process minted — record where its line
+         * lives now and hand the node back unchanged. */
+        if (!g_hash_table_contains(sf_node_origin, GUINT_TO_POINTER(rec->id))) {
+            g_hash_table_insert(sf_node_origin, GUINT_TO_POINTER(rec->id),
+                                g_strdup_printf("%s/" SF_NODE_LOG_NAME, dir));
+            return g_hash_table_lookup(byid, GUINT_TO_POINTER(rec->id));
+        }
+        /* Two records for one id would silently make the second shadow the first in
+         * the tree index, and every restore of that id would then land on whichever
+         * won. Under one shared snap.dir this is what a worker_id collision looks
+         * like: the id's high byte is vm.worker_id, so two QEMUs configured alike
+         * mint the same composite ids (node.h «Composite node id»). */
         error_setg(errp, "sf_snap_load: node id %u appears twice — already loaded from "
                    "%s, again in %s/" SF_NODE_LOG_NAME "; QEMUs sharing one snap.dir "
                    "need different vm.worker_id (the id's high byte)",
@@ -1072,6 +1192,11 @@ static SfSnapNode *sf_load_node_rec(const SfNodeRec *rec, GHashTable *byid,
     n->state = SF_SNAP_PERSISTED;
     n->ram.fd = -1;
     n->ram.s0 = SF_SLOT_NONE;
+    /* The record is all that is read here; the .ram and .dev files behind it are
+     * opened the first time the node is on a restore path (sf_snap_node_open). */
+    n->lazy.dir = g_strdup(dir);
+    n->lazy.dev_len = rec->dev_len;
+    n->lazy.dev_crc = rec->dev_crc;
     QLIST_INIT(&n->children);
 
     if (rec->parent >= 0) {
@@ -1153,17 +1278,95 @@ out:
     return ret;
 }
 
-static int sf_load_node_dev_rec(const char *dir, SfSnapNode *n,
-                                const SfNodeRec *rec, Error **errp)
+/* ---- open on demand ------------------------------------------------------ */
+
+/* Stores this process has opened and the bytes of node file they map. The read-out
+ * that says a cold start opened the target's own path and not the whole layer: a
+ * worker sharing a snap.dir pays nothing for the nodes its neighbours minted. */
+static uint64_t sf_stores_opened;
+static uint64_t sf_store_bytes_opened;
+
+int sf_snap_node_open(SfSnapNode *n, Error **errp)
 {
     char dname[32];
+    int ret;
 
+    if (!n->lazy.dir) {
+        return 0;                       /* minted here, or already open */
+    }
     if (n->parent) {
+        if (sf_load_node_ram(n->lazy.dir, n, errp) < 0) {
+            return -1;
+        }
         snprintf(dname, sizeof(dname), "nodes/%u.dev", n->id);
     } else {
         snprintf(dname, sizeof(dname), "root.dev");
     }
-    return sf_load_dev(dir, dname, rec->dev_len, rec->dev_crc, &n->dev, errp);
+    ret = sf_load_dev(n->lazy.dir, dname, n->lazy.dev_len, n->lazy.dev_crc,
+                      &n->dev, errp);
+    if (ret < 0) {
+        /* The node stays marked unopened, and what the .ram half did is undone, so a
+         * second try fails the same way instead of quietly resolving this node's pages
+         * through an empty store. */
+        if (n->parent) {
+            sf_ramstore_destroy(&n->ram);
+        }
+        return -1;
+    }
+    if (n->parent) {
+        sf_stores_opened++;
+        sf_store_bytes_opened += (uint64_t)n->ram.n_pages *
+                                 qemu_real_host_page_size();
+    }
+    g_free(n->lazy.dir);
+    n->lazy.dir = NULL;
+    return 0;
+}
+
+int sf_snap_open_path(SfSnapNode *dst, Error **errp)
+{
+    g_autoptr(GPtrArray) path = NULL;
+    SfSnapNode *n;
+    int ret = 0;
+
+    /* The unopened nodes on a path are always its deepest stretch — opening goes
+     * root first, so a node is open only when its ancestors are — which makes the
+     * common case (a restore inside a branch that has already been walked) this one
+     * pointer chase and nothing else. */
+    for (n = dst; n && n->lazy.dir; n = n->parent) {
+    }
+    if (n == dst) {
+        return 0;
+    }
+    path = g_ptr_array_new();
+    for (n = dst; n; n = n->parent) {
+        g_ptr_array_add(path, n);       /* dst first, root last */
+    }
+    /* Root first: a copy's anchor_prev names the copy it displaced, so the
+     * derivation has to meet a node's ancestors before the node itself. */
+    guint entered = 0;
+    for (guint k = path->len; k-- > 0; ) {
+        SfSnapNode *node = g_ptr_array_index(path, k);
+        bool fresh = node->lazy.dir != NULL;
+
+        if (fresh && sf_snap_node_open(node, errp) < 0) {
+            ret = -1;
+            break;
+        }
+        sf_backing_path_enter(node, fresh);
+        entered++;
+    }
+    /* Put the scratch back — including on the failure leg: what was entered is
+     * exactly what has to be left, deepest first. */
+    for (guint k = path->len - entered; k < path->len; k++) {
+        sf_backing_path_leave(g_ptr_array_index(path, k));
+    }
+    if (ret == 0) {
+        fprintf(stderr, "sf-store: path id=%u depth=%u opened=%" PRIu64
+                " bytes=%" PRIu64 "\n", dst->id, dst->depth, sf_stores_opened,
+                sf_store_bytes_opened);
+    }
+    return ret;
 }
 
 /* One string field of the machine shape, compared against @live. */
@@ -1300,6 +1503,143 @@ static int sf_load_validate_blocks(QDict *man, Error **errp)
     return 0;
 }
 
+/* ---- one directory, one manifest (02-H5 / 02-H6) ------------------------- */
+
+/* The kernel and rootfs the tree in @dir was built from, against this run's. Path +
+ * size only: the same bytes rebuilt once carry a new mtime, and a check that fired on
+ * that would refuse a run that is in fact identical (02-H7). */
+static int sf_manifest_check_image(const char *dir, QDict *man, Error **errp)
+{
+    QDict *rec = qobject_to(QDict, qdict_get(man, "image"));
+    QDict *live = sf_manifest_image();
+    static const char *const keys[] = { "kernel", "initrd" };
+    int ret = 0;
+
+    for (size_t i = 0; i < ARRAY_SIZE(keys) && ret == 0; i++) {
+        QDict *a = rec ? qobject_to(QDict, qdict_get(rec, keys[i])) : NULL;
+        QDict *b = qobject_to(QDict, qdict_get(live, keys[i]));
+        const char *pa = a ? qdict_get_try_str(a, "path") : NULL;
+        const char *pb = b ? qdict_get_try_str(b, "path") : NULL;
+        int64_t sa = a ? qdict_get_try_int(a, "size", -1) : -1;
+        int64_t sb = b ? qdict_get_try_int(b, "size", -1) : -1;
+
+        if (g_strcmp0(pa, pb) || sa != sb) {
+            error_setg(errp, "image.%s of the tree in %s is %s (%" PRId64 " bytes), "
+                       "this run's is %s (%" PRId64 " bytes)", keys[i], dir,
+                       pa ? pa : "(none)", sa, pb ? pb : "(none)", sb);
+            ret = -1;
+        }
+    }
+    qobject_unref(live);
+    return ret;
+}
+
+/* The read-only layers the tree in @dir records against the ones this run stands on,
+ * in order. Disagreeing here means the two writers do not even mean the same tree. */
+static int sf_manifest_check_ro(const char *dir, QDict *man, const char *ro_chain,
+                                Error **errp)
+{
+    g_auto(GStrv) mine = ro_chain ? g_strsplit(ro_chain, ":", -1) : NULL;
+    QList *rec = qobject_to(QList, qdict_get(man, "ro_dirs"));
+    const QListEntry *e;
+    guint i = 0, n_mine = 0;
+
+    for (char **d = mine; d && *d; d++) {
+        n_mine += **d ? 1 : 0;
+    }
+    if (rec) {
+        QLIST_FOREACH_ENTRY(rec, e) {
+            QString *qs = qobject_to(QString, qlist_entry_obj(e));
+            const char *want = qs ? qstring_get_str(qs) : NULL;
+            const char *got = NULL;
+            guint seen = 0;
+
+            for (char **d = mine; d && *d; d++) {
+                if (**d && seen++ == i) {
+                    got = *d;
+                }
+            }
+            if (g_strcmp0(want, got)) {
+                error_setg(errp, "ro_dirs[%u] of the tree in %s is %s, this run's is %s",
+                           i, dir, want ? want : "(none)", got ? got : "(none)");
+                return -1;
+            }
+            i++;
+        }
+    }
+    if (i != n_mine) {
+        error_setg(errp, "the tree in %s records %u read-only layer(s), this run stands "
+                   "on %u", dir, i, n_mine);
+        return -1;
+    }
+    return 0;
+}
+
+/* Directories whose manifest this process has already checked itself against: the
+ * header is a tree-level constant, so one comparison per directory is the whole check
+ * and every later persist / `S` skips it (02-H6). */
+static GHashTable *sf_manifest_checked;
+
+/*
+ * One directory, one manifest. Whoever creates the directory writes the header;
+ * everyone who writes into it afterwards compares their own start-up against it —
+ * machine shape, image identity, RAM blocks and read-only chain — and refuses to run
+ * on a mismatch, naming the group that differs. @may_write says whether THIS caller is
+ * the one that establishes the header when there is none (the root promote for a
+ * self-contained tree, the first prepare for a layer).
+ */
+static int sf_manifest_claim(const char *dir, const char *ro_chain, bool may_write,
+                             Error **errp)
+{
+    g_autofree char *mpath = g_build_filename(dir, "manifest.json", NULL);
+    g_autofree gchar *jstr = NULL;
+    gsize jlen = 0;
+    QObject *o;
+    QDict *man;
+    int ret;
+
+    if (!g_file_test(mpath, G_FILE_TEST_IS_REGULAR)) {
+        return may_write ?
+            sf_manifest_write_header(dir, sf_blocks_root_len(), ro_chain, errp) : 0;
+    }
+    if (sf_manifest_checked && g_hash_table_contains(sf_manifest_checked, dir)) {
+        return 0;
+    }
+    if (!g_file_get_contents(mpath, &jstr, &jlen, NULL)) {
+        error_setg(errp, "sf_snap: read %s", mpath);
+        return -1;
+    }
+    o = qobject_from_json(jstr, errp);
+    man = o ? qobject_to(QDict, o) : NULL;
+    if (!man) {
+        error_setg(errp, "sf_snap: %s is not a JSON object", mpath);
+        qobject_unref(o);
+        return -1;
+    }
+    ret = sf_load_validate_machine(man, errp);
+    if (ret == 0) {
+        ret = sf_manifest_check_image(dir, man, errp);
+    }
+    if (ret == 0) {
+        ret = sf_load_validate_blocks(man, errp);
+    }
+    if (ret == 0) {
+        ret = sf_manifest_check_ro(dir, man, ro_chain, errp);
+    }
+    qobject_unref(o);
+    if (ret < 0) {
+        error_prepend(errp, "sf_snap: refusing to write into %s — this run was started "
+                      "differently from the tree already there: ", dir);
+        return -1;
+    }
+    if (!sf_manifest_checked) {
+        sf_manifest_checked = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                    g_free, NULL);
+    }
+    g_hash_table_insert(sf_manifest_checked, g_strdup(dir), NULL);
+    return 0;
+}
+
 static int sf_load_check_root_ram(const char *dir, QDict *man, Error **errp)
 {
     char *path = g_build_filename(dir, "root.ram", NULL);
@@ -1326,94 +1666,61 @@ out:
 }
 
 /*
- * Read <dir>/nodes.log and rebuild the tree into @byid / @root_out. Each
- * complete line (terminated by '\n') must pass crc — a crc failure there is hard
- * corruption. The bytes after the final '\n' are a possibly-truncated tail: if
- * empty, fine; if it parses and crcs, accept it; if not, drop it (a crash wrote
- * a half line — snapshot-tree.md «root file-backed + seal» / «promote»). Parent records precede their
- * children in the log (enforced by promote's PERSISTED-ancestor invariant and
- * persist's pre-order walk), so file order is loadable.
+ * Read what is new in <@lay->dir>/nodes.log and graft it into @byid / @root_out,
+ * continuing from @lay->nodes_off. Each line must pass its crc — a crc failure is
+ * hard corruption. A tail without its newline is left for next time: a writer
+ * appends the whole line in one write, so those bytes are either a crash artifact
+ * or an append still in flight, and either way they are not a committed record
+ * (snapshot-tree.md «promote»). Parent records precede their children in the log
+ * (enforced by promote's PERSISTED-ancestor invariant and persist's pre-order
+ * walk), so file order is loadable.
  *
- * For each node: link to parent, open non-root .ram, re-preparse .dev.
+ * Only the tree shape comes in: no store is opened and no device stream is parsed
+ * (persist.h「按需开 store」).
  */
-static int sf_node_log_load(const char *dir, GHashTable *byid,
+static int sf_node_log_load(SfLayer *lay, GHashTable *byid,
                             SfSnapNode **root_out, bool require_root,
                             Error **errp)
 {
-    char *lpath = sf_node_log_path(dir);
     gchar *buf = NULL;
     gsize blen = 0;
-    GError *gerr = NULL;
     SfSnapNode *root = NULL;
-    const char *p, *nl;
+    const char *p;
     int ret = -1;
 
-    if (!g_file_get_contents(lpath, &buf, &blen, &gerr)) {
-        error_setg(errp, "sf_snap_load: read nodes.log: %s", gerr->message);
-        g_error_free(gerr);
-        g_free(lpath);
+    if (!sf_log_tail(lay->dir, SF_NODE_LOG_NAME, lay->nodes_off, &buf, &blen, errp)) {
         return -1;
     }
-    g_free(lpath);
-
-    p = buf;
-    nl = buf;
-    while (nl < buf + blen) {
-        const char *next = memchr(nl, '\n', (size_t)(buf + blen - nl));
-        if (!next) {
-            break;   /* trailing partial line — handled after the loop */
-        }
-        size_t line_len = (size_t)(next - nl);
+    for (p = buf; p < buf + blen; ) {
+        const char *nl = memchr(p, '\n', (size_t)(buf + blen - p));
         SfNodeRec rec;
         bool crc_ok;
         SfSnapNode *n;
 
-        if (sf_node_record_parse(nl, line_len, &rec, &crc_ok) < 0) {
-            error_setg(errp, "sf_snap_load: nodes.log malformed line");
+        if (!nl) {
+            break;   /* no newline yet: a crash tail, or an append still in flight */
+        }
+        if (sf_node_record_parse(p, (size_t)(nl - p), &rec, &crc_ok) < 0) {
+            error_setg(errp, "sf_snap_load: %s/" SF_NODE_LOG_NAME ": malformed line",
+                       lay->dir);
             goto out;
         }
         if (!crc_ok) {
-            error_setg(errp, "sf_snap_load: nodes.log crc mismatch (corrupt "
-                       "record, not a crash tail)");
+            error_setg(errp, "sf_snap_load: %s/" SF_NODE_LOG_NAME ": crc mismatch "
+                       "(corrupt record, not a crash tail)", lay->dir);
             goto out;
         }
-        n = sf_load_node_rec(&rec, byid, dir, errp);
+        n = sf_load_node_rec(&rec, byid, lay->dir, errp);
         if (!n) {
             goto out;
         }
         if (!n->parent) {
             root = n;
-        } else if (sf_load_node_ram(dir, n, errp) < 0) {
-            goto out;
         }
-        if (sf_load_node_dev_rec(dir, n, &rec, errp) < 0) {
-            goto out;
-        }
-        nl = next + 1;
-        p = nl;
+        p = nl + 1;
     }
-
-    /* Trailing tail after the last '\n': a crash may have written a partial
-     * line here. Accept it only if it parses AND crcs; otherwise drop it. */
-    if (p < buf + blen) {
-        SfNodeRec rec;
-        bool crc_ok;
-        if (sf_node_record_parse(p, (size_t)(buf + blen - p), &rec, &crc_ok) == 0
-            && crc_ok) {
-            SfSnapNode *n = sf_load_node_rec(&rec, byid, dir, errp);
-            if (!n) {
-                goto out;
-            }
-            if (!n->parent) {
-                root = n;
-            } else if (sf_load_node_ram(dir, n, errp) < 0) {
-                goto out;
-            }
-            if (sf_load_node_dev_rec(dir, n, &rec, errp) < 0) {
-                goto out;
-            }
-        }
-        /* else: incomplete tail — drop silently. */
+    if (blen) {
+        lay->nodes_off += (gsize)(p - buf);
     }
 
     if (require_root && !root) {
@@ -1443,6 +1750,7 @@ int sf_snap_load(const char *dir, SfSnapNode **root_out, Error **errp)
     QDict *man;
     GHashTable *byid = NULL;
     SfSnapNode *root = NULL;
+    SfLayer *lay;
     int ret = -1;
 
     if (!g_file_get_contents(mpath, &jstr, &jlen, &gerr)) {
@@ -1479,14 +1787,17 @@ int sf_snap_load(const char *dir, SfSnapNode **root_out, Error **errp)
     }
 
     /* Nodes live in nodes.log and tag bindings in tags.log (both append-only), not in
-     * manifest.json. This is the bottom of the stack, so the origin index starts here. */
+     * manifest.json. This is the bottom of the stack, so the origin index and the
+     * per-layer read offsets both start here. */
     if (sf_node_origin) {
         g_hash_table_destroy(sf_node_origin);
     }
     sf_node_origin = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
+    sf_layers_reset();
+    lay = sf_layer_get(dir);
     byid = g_hash_table_new(g_direct_hash, g_direct_equal);
-    if (sf_node_log_load(dir, byid, &root, true, errp) < 0 ||
-        sf_tag_log_load(dir, errp) < 0) {
+    if (sf_node_log_load(lay, byid, &root, true, errp) < 0 ||
+        sf_tag_log_load(lay, errp) < 0) {
         goto out;
     }
     *root_out = root;
@@ -1516,31 +1827,62 @@ static void sf_index_tree(SfSnapNode *n, GHashTable *byid)
 /* Cold-start overlay: load this process' write domain from @dir and graft it onto
  * the already-loaded layer below, @base_root. The write domain's nodes resolve their
  * parent ids against that layer (or against an earlier node of their own), so the
- * layer below MUST be loaded first. Only nodes.log + tags.log + nodes/<id>.{ram,dev}
- * are read here — the write domain's manifest is not needed (its blocks match live and
- * its 'ro_dirs' chain was already consumed to pick @base_root). */
+ * layer below MUST be loaded first. Only nodes.log + tags.log are read here — the
+ * stores behind those records are opened on demand (sf_snap_open_path), and the write
+ * domain's manifest is not needed (its blocks match live and its 'ro_dirs' chain was
+ * already consumed to pick @base_root). */
 int sf_snap_load_overlay(const char *dir, SfSnapNode *base_root, Error **errp)
 {
-    char *lpath = sf_node_log_path(dir);
-    bool has_log = g_file_test(lpath, G_FILE_TEST_IS_REGULAR);
+    /* Registered even when there is no nodes.log yet: an empty snap.dir is the valid
+     * first-boot state, and a refresh has to pick up what another QEMU writes into it
+     * later. No overlay to graft then, but a tags.log can still be there (a binding
+     * registered onto a node in a layer below). */
+    SfLayer *lay = sf_layer_get(dir);
     GHashTable *byid;
     int ret;
 
-    g_free(lpath);
-    /* An empty snap.dir (no nodes.log) is the valid first-boot state: it is
-     * the write target, not yet an overlay. No overlay to graft, but a tags.log can
-     * still be there (a binding registered onto a node in a layer below). */
-    if (!has_log) {
-        return sf_tag_log_load(dir, errp);
-    }
     byid = g_hash_table_new(g_direct_hash, g_direct_equal);
     sf_index_tree(base_root, byid);
-    ret = sf_node_log_load(dir, byid, NULL, false, errp);
+    ret = sf_node_log_load(lay, byid, NULL, false, errp);
     if (ret == 0) {
-        ret = sf_tag_log_load(dir, errp);
+        ret = sf_tag_log_load(lay, errp);
     }
     g_hash_table_destroy(byid);
     return ret;
+}
+
+SfSnapNode *sf_snap_find_refresh(uint32_t id)
+{
+    SfSnapNode *n = sf_node_find(id);
+    SfSnapNode *root;
+    GHashTable *byid;
+    Error *err = NULL;
+
+    if (n || !sf_layers || !sf_active) {
+        return n;
+    }
+    /* Another QEMU writing this snap.dir commits a node by appending its record
+     * (plan 2026-09-10-01「协议成立」), so everything minted since this process last
+     * looked is the bytes past each layer's offset. Only the tree shape comes in —
+     * no store is opened, so a node another worker minted costs this one a few index
+     * entries and nothing more. */
+    for (root = sf_active; root->parent; root = root->parent) {
+    }
+    byid = g_hash_table_new(g_direct_hash, g_direct_equal);
+    sf_index_tree(root, byid);
+    for (guint i = 0; i < sf_layers->len; i++) {
+        SfLayer *lay = g_ptr_array_index(sf_layers, i);
+
+        if (sf_node_log_load(lay, byid, NULL, false, &err) < 0 ||
+            sf_tag_log_load(lay, &err) < 0) {
+            /* A refresh is a lookup, not an operation of its own: say what went wrong
+             * with the log and let the caller's own "no such node" reach the host. */
+            error_report_err(err);
+            break;
+        }
+    }
+    g_hash_table_destroy(byid);
+    return sf_node_find(id);
 }
 
 /* The write dir may not also be one of the read-only layers: a run either stands on
@@ -1619,6 +1961,7 @@ void sf_snap_free_loaded(SfSnapNode *root)
         sf_snap_free_loaded(child);
     }
     sf_ramstore_destroy(&root->ram);
+    g_free(root->lazy.dir);
     g_free(root->bloom);
     g_free(root->dev.stream);    /* NULL for loaded trees (stream freed after parse) */
     if (root->dev.have) {

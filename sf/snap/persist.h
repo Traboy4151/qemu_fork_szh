@@ -3,28 +3,33 @@
  * Serialize a tree to a directory and load it back:
  *   <dir>/manifest.json     version/page_size/blocks/root_ram_len + the tree's
  *                           self-description (machine shape / kernel+rootfs identity;
- *                           see persist.c). Header only — NO nodes, NO tags here, and
- *                           written only when the root lands in this dir. The
+ *                           see persist.c). Header only — NO nodes, NO tags here.
+ *                           Written ONCE, by whoever creates the directory; every
+ *                           later writer checks its own start-up against it instead
+ *                           (once per process) and refuses to run on a mismatch. The
  *                           NO_RESTORE region is NOT recorded: its GPA is a
  *                           compile-time constant and its size falls from the store's
  *                           shm.buf (sf_cold_rebuild_shm).
  *   <dir>/nodes.log         append-only node log, one record per line:
  *                           id(parent composite)/parent/kind/depth/kvm_tsc/
- *                           dev_len/dev_crc + trailing crc32c; load drops a
- *                           truncated tail line (snapshot-tree.md «root file-backed + seal»).
+ *                           dev_len/dev_crc + trailing crc32c; a record counts as
+ *                           committed once its terminating newline is there, so a
+ *                           tail without one is left for the next read
+ *                           (snapshot-tree.md «root file-backed + seal»).
  *   <dir>/tags.log          append-only (tag -> node) log, one binding per line:
  *                           "<id> <tag> <crc08x>", the tag escaped into one
  *                           whitespace-free token ('\' -> "\\", every byte outside
  *                           printable ASCII -> "\xHH"). Same discipline as nodes.log
- *                           (one write + fsync, never rewritten, truncated tail line
- *                           dropped). A tag line is appended only after its node's
- *                           record, so a reader that sees the binding finds the node.
+ *                           (one write + fsync, never rewritten, a tail without its
+ *                           newline left for the next read). A tag line is appended
+ *                           only after its node's record, so a reader that sees the
+ *                           binding finds the node.
  *   <dir>/root.ram          root full-RAM shadow, raw block-order平铺(no hdr)
  *   <dir>/root.dev          root device stream (stock vmstate; 方案 B), if kept
  *   <dir>/nodes/<id>.ram    each non-root diff store (SfRamStore FILE format)
  *   <dir>/nodes/<id>.dev    each retained non-root device stream
- * Load re-parses each present .dev via sf_preparse_stream to rebuild the replay
- * tables (方案 B cold-start重建). Device-state真实端到端对拍待 microvm (selftest 8).
+ * The .dev of a node is re-parsed via sf_preparse_stream when that node's store is
+ * opened (方案 B cold-start重建). Device-state真实端到端对拍待 microvm (selftest 8).
  *
  * Include qemu/osdep.h before this header.
  */
@@ -70,11 +75,39 @@ int  sf_snap_promote(SfSnapNode *node, const char *dir, const char *ro_chain,
 
 /* Load a persisted tree from @dir into a fresh detached tree (*root_out).
  * Validates the manifest header against the live block registry (idstr/len) and
- * root.ram length, then replays nodes.log (crc per line, truncated tail
- * dropped) and each diff store's crc. Does NOT touch sf_active or remap guest
- * RAM (cold start does that, T7); the loaded root's RAM stays empty until the
- * cold-start core maps root.ram as the root backing. */
+ * root.ram length, then replays nodes.log (crc per line, unterminated tail left for
+ * next time). Records only: the .ram / .dev behind each of them is opened on demand
+ * (sf_snap_open_path), so loading a tree costs its record count and nothing per node
+ * file. Does NOT touch sf_active or remap guest RAM (cold start does that, T7); the
+ * loaded root's RAM stays empty until the cold-start core maps root.ram as the root
+ * backing. */
 int  sf_snap_load(const char *dir, SfSnapNode **root_out, Error **errp);
+
+/* ---- 按需开 store ----
+ * Loading a tree registers its nodes and nothing else. A node's diff store (slot
+ * range + mmap + snap.store_verify crc) and its device stream are opened the first
+ * time the node is actually used, which is when it is on the root path of a restore
+ * target. So a worker sharing one snap.dir with others never pays for the nodes its
+ * neighbours minted: their stores are never opened and their records are a few index
+ * entries. Once opened a store belongs to this process's memory and is not opened
+ * again.
+ *
+ * Open @n's own on-disk state; nothing when it is already open. The root's RAM is
+ * root.ram, mapped by the cold-start core, so only its device stream comes from
+ * here. */
+int  sf_snap_node_open(SfSnapNode *n, Error **errp);
+
+/* @dst is about to be used: open every store on its root path that is not open yet,
+ * parents first, and derive the anchor_prev of the copies that brings in. O(1) when
+ * the path is already open, which every restore inside a branch already walked is. */
+int  sf_snap_open_path(SfSnapNode *dst, Error **errp);
+
+/* The node @id names. Not in memory ⇒ read what is new in the append-only logs of
+ * every layer this process loaded, continuing from where each was last read, and look
+ * again: another QEMU sharing this snap.dir commits a node by appending its record, so
+ * one that was minted after this process loaded shows up exactly there. NULL = not
+ * there even then. Only the tree shape is read — no store is opened. */
+SfSnapNode *sf_snap_find_refresh(uint32_t id);
 
 /* Cold-start overlay: load this process' write domain (snap.dir) from
  * @dir and graft it onto the already-loaded layer below, @base_root (its parent

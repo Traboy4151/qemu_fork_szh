@@ -252,6 +252,7 @@ static void sf_node_destroy_rec(SfSnapNode *n)
     }
     sf_backing_forget(n);      /* drop the versions naming this node's copies */
     sf_ramstore_destroy(&n->ram);   /* hands the slot range back */
+    g_free(n->lazy.dir);
     g_free(n->bloom);
     g_free(n->dev.stream);       /* NULL when absent, dropped, or capture failed */
     if (n->dev.have) {

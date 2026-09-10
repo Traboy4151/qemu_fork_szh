@@ -1,13 +1,18 @@
 /*
- * sf/snap/cold — M3 cold-start core. Load a persisted tree, remap root.ram as
- * live RAM, rebuild replay tables from .dev streams, and restore to a target.
+ * sf/snap/cold — M3 cold-start core. Read every layer's node records, remap
+ * root.ram as live RAM, and restore to a target — which is where the stores and
+ * .dev streams on that target's own path get opened (persist.h「按需开 store」);
+ * the rest of the tree stays a few index entries.
  */
 #ifndef SF_SNAP_COLD_H
 #define SF_SNAP_COLD_H
 
 #include "qapi/error.h"
 
-/* Cold-start into a persisted tree and restore to @dst_id.
+/* Cold-start into a persisted tree and restore to @dst_id. A @dst_id that is in
+ * none of the layers' logs is looked for once more after re-reading them
+ * (sf_snap_find_refresh), so a node another QEMU promoted into this snap.dir in the
+ * meantime is reachable.
  *
  * @ro_dirs — the read-only layers, ':'-separated and bottom first (snap.ro_dirs).
  *            The bottom one holds root.ram + the manifest; every further one is an

@@ -979,35 +979,58 @@ void sf_backing_forget_versions(void)
 
 /* ---- arm / disarm -------------------------------------------------------- */
 
-/* One DFS deriving anchor_prev for a tree that arrived whole (cold start): with
- * no anchor declared yet, a copy's anchor_prev IS the copy it displaced, so the
- * walk is the classic "claim on the way down, put back on the way up". A tree
- * built node by node never needs this — sf_backing_note_diff already wrote it. */
-static void sf_backing_derive(SfSnapNode *n, uint32_t *cur)
+/*
+ * cur[p] = the copy of page p that is current at the node being entered. The
+ * derivation is the classic claim-on-the-way-down / put-back-on-the-way-up, run
+ * along ONE root path while persist.c opens that path's stores: a copy's
+ * anchor_prev is the copy it displaced, and only the node's own ancestors decide
+ * which copy that is, so deriving one path in isolation yields the same numbers a
+ * whole-tree walk would. Every path puts back what it claimed, so the array is
+ * identity again between opens — which is what lets the next path start at the
+ * root without knowing where the previous one went.
+ */
+static uint32_t *g_derive_cur;
+
+void sf_backing_path_enter(SfSnapNode *n, bool derive)
 {
-    SfSnapNode *c;
     uint32_t np = n->parent ? n->ram.n_pages : 0;   /* root claims by identity */
 
+    if (!np || !sf_backing_hot.n_pages) {
+        return;
+    }
+    if (!g_derive_cur) {
+        g_derive_cur = g_new(uint32_t, sf_backing_hot.n_pages);
+        for (size_t p = 0; p < sf_backing_hot.n_pages; p++) {
+            g_derive_cur[p] = (uint32_t)p;
+        }
+    }
     for (uint32_t i = 0; i < np; i++) {
         uint32_t s = n->ram.s0 + i, p = sf_slot_page_of(s);
 
-        sf_slot_set_ap(s, cur[p]);
-        cur[p] = s;
+        if (derive) {
+            sf_slot_set_ap(s, g_derive_cur[p]);
+        }
+        g_derive_cur[p] = s;
     }
-    QLIST_FOREACH(c, &n->children, sibling) {
-        sf_backing_derive(c, cur);
+}
+
+void sf_backing_path_leave(SfSnapNode *n)
+{
+    uint32_t np = n->parent ? n->ram.n_pages : 0;
+
+    if (!np || !g_derive_cur) {
+        return;
     }
     for (uint32_t i = 0; i < np; i++) {
         uint32_t s = n->ram.s0 + i;
 
-        cur[sf_slot_page_of(s)] = sf_slot_ap(s);
+        g_derive_cur[sf_slot_page_of(s)] = sf_slot_ap(s);
     }
 }
 
 void sf_backing_build(SfSnapNode *active)
 {
     SfSnapNode *root = active;
-    uint32_t *cur;
 
     sf_backing_free();
     if (!active || !sf_backing_hot.pgbase) {
@@ -1020,21 +1043,14 @@ void sf_backing_build(SfSnapNode *active)
     g_ver_active = active;
     sf_backing_hot.versions = g_new(SfVersion, sf_backing_hot.n_pages ? sf_backing_hot.n_pages : 1);
     memset(sf_backing_hot.versions, 0xFF, sf_backing_hot.n_pages * sizeof(*sf_backing_hot.versions));
-
-    if (!QLIST_EMPTY(&root->children)) {
-        cur = g_new(uint32_t, sf_backing_hot.n_pages ? sf_backing_hot.n_pages : 1);
-        for (size_t p = 0; p < sf_backing_hot.n_pages; p++) {
-            cur[p] = (uint32_t)p;
-        }
-        sf_backing_derive(root, cur);
-        g_free(cur);
-    }
 }
 
 void sf_backing_free(void)
 {
     g_free(sf_backing_hot.versions);
     sf_backing_hot.versions = NULL;
+    g_free(g_derive_cur);
+    g_derive_cur = NULL;
     g_ver_active = NULL;
     sf_backing_hot.root_data = NULL;
     sf_anchors_free();

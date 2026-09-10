@@ -196,7 +196,7 @@ static SfCfgItem sf_cfg_table[] = {
       .help = "root RAM shadow: file = <snap.dir>/root.ram, which makes that dir mandatory — a missing one is fatal at the FIRST snapshot, not at startup; anon = anonymous (debug: nothing to cold-start from, and persist then costs a full-RAM write)" },
     { .key = "snap.store_verify", .type = SF_T_BOOL, .def = "1", .runtime = true,
       .dst = &sf_cfg.store_verify,
-      .help = "crc32c a diff store's payload when opening it (0 = magic/version/size only, for latency-sensitive runs). root.ram carries no checksum and is length-checked either way" },
+      .help = "crc32c a diff store's payload when opening it (0 = magic/version/size only, for latency-sensitive runs). A store is opened the first time its node is on a restore path, so this is paid per node actually used, not per node in the tree. root.ram carries no checksum and is length-checked either way" },
     { .key = "snap.root_thp", .type = SF_T_BOOL, .def = "0", .runtime = false,
       .dst = &sf_cfg.root_thp,
       .help = "MADV_HUGEPAGE the root.ram mapping a cold start opens (sf_rootstore_open_file) — the restore SOURCE 55% of the copied pages are read from, not guest RAM and not the slot ranges a save writes into. Only bites if the tmpfs holding the base was mounted huge=advise; without that the advice is inert (the host shmem_enabled sysfs rules the internal shmem mount, not a huge= mount). The folios are page-cache state SHARED by every process mapping the same base, so an on/off pair has to be two batches over the same base, never two arms of one batch. Boot-only" },

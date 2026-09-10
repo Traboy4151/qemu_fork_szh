@@ -1211,10 +1211,13 @@ int sf_snap_delta_restore(uint32_t dst_id, Error **errp)
         error_setg(errp, "sf_snap_delta_restore: no active snapshot");
         return -EINVAL;
     }
-    dst = (dst_id == src->id) ? src : sf_node_find(dst_id);
+    dst = (dst_id == src->id) ? src : sf_snap_find_refresh(dst_id);
     if (!dst) {
         error_setg(errp, "sf_snap_delta_restore: node id %u not found", dst_id);
         return -ENOENT;
+    }
+    if (sf_snap_open_path(dst, errp) < 0) {
+        return -1;
     }
     if (sf_anchor_check_target(dst, errp) < 0) {
         return -EPERM;
@@ -1779,10 +1782,15 @@ int sf_snap_restore(uint32_t dst_id, const SfReplayDebug *debug, Error **errp)
         error_setg(errp, "sf_snap_restore: no snapshot (run sf_snapshot first)");
         return -EINVAL;
     }
-    dst = (dst_id == sf_active->id) ? sf_active : sf_node_find(dst_id);
+    dst = (dst_id == sf_active->id) ? sf_active : sf_snap_find_refresh(dst_id);
     if (!dst) {
         error_setg(errp, "sf_snap_restore: node id %u not found", dst_id);
         return -ENOENT;
+    }
+    /* Its store may still be on disk only (persist.h「按需开 store」): a target and
+     * its ancestors are exactly what "this node is being used" means. */
+    if (sf_snap_open_path(dst, errp) < 0) {
+        return -1;
     }
     if (sf_anchor_check_target(dst, errp) < 0) {
         return -EPERM;
