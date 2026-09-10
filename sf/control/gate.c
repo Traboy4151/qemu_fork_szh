@@ -571,27 +571,28 @@ static void sf_gate_do_delete(const SfCtlCmd *cmd)
     sf_control_reply(SF_ST_OK, 0);
 }
 
-/* `A`: anchor the active node. An explicit id must BE the active node — the
- * verb is "remember where I am", and naming another node is a caller who thinks
- * it is somewhere it is not, which is worth a loud 'e' rather than a silently
- * relocated anchor. */
+/* `A`: make a node an anchor — "we will want to come back here fast". Any node
+ * already in the tree may be one (the layer is built by the application, not by
+ * where the guest happens to be); no id means the active node. 'e' for an id
+ * that names no node, and for one that would split the layer. */
 static void sf_gate_do_anchor(const SfCtlCmd *cmd)
 {
     Error *err = NULL;
+    uint32_t id = cmd->has_id ? cmd->id : (sf_active ? sf_active->id
+                                                     : SF_CTL_NO_ID);
     int rc;
 
-    if (cmd->has_id && (!sf_active || cmd->id != sf_active->id)) {
-        fprintf(stderr, "sf-gate: anchor %u refused: active is %u\n", cmd->id,
-                sf_active ? sf_active->id : SF_CTL_NO_ID);
-        sf_control_reply(SF_ST_ERROR, SF_ERR_ANCHOR_REFUSED);
-        return;
-    }
-    rc = sf_anchor_declare(&err);
+    /* Another QEMU may have minted the node; the anchor layer is how workers
+     * share checkpoints, so look for it the way a restore does. */
+    sf_snap_find_refresh(id);
+    rc = sf_anchor_declare(id, &err);
+
     if (rc < 0) {
-        fprintf(stderr, "sf-gate: anchor failed: %s\n", error_get_pretty(err));
+        fprintf(stderr, "sf-gate: anchor %u failed: %s\n", id,
+                error_get_pretty(err));
         error_free(err);
-        sf_control_reply(SF_ST_ERROR, rc == -EPERM ? SF_ERR_ANCHOR_REFUSED
-                                                   : SF_ERR_NO_SNAPSHOT);
+        sf_control_reply(SF_ST_ERROR, rc == -EINVAL ? SF_ERR_NO_SNAPSHOT
+                                                    : SF_ERR_ANCHOR_REFUSED);
         return;
     }
     sf_control_reply(SF_ST_OK, 0);

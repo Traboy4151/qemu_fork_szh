@@ -1123,27 +1123,29 @@ static void sf_selftest_snap(Monitor *mon, bool *all_ok)
                        "SKIPPED (wp-cold only)\n");
     }
 
-    /* ---- Case H (plan 2026-08-29-03 §7 R3): anchors. Declaring an anchor and
-     * coming back to it must land on exactly the anchor's values, and must do
-     * it off the divergence set (anchor_pages > 0) rather than by enumerating
-     * the chain. Three shapes: one anchor, nested anchors (the anchor_prev
-     * chase crosses an anchor level), and the fail-stop that keeps a degraded
-     * anchor from being used as if it were still live. ---- */
+    /* ---- Case H: the anchor layer. Coming back to an anchor must land on
+     * exactly its values, and must do it off the layer (anchor_pages > 0)
+     * rather than by enumerating the chain. Three shapes, one per thing the
+     * layer added: a plain anchor above the active node; an anchor declared on
+     * a node the guest has already left; and an anchor on ANOTHER branch, which
+     * the old运行期 anchor stack refused outright. ---- */
     {
         uint32_t *exp = g_new(uint32_t, SF_ST_WATCH);
-        SfSnapNode *a1, *a2;
+        uint32_t *exp2 = g_new(uint32_t, SF_ST_WATCH);
+        SfSnapNode *a1, *x, *root;
         size_t used;
         bool ok;
 
-        if (!sf_snap_root(mon, NULL)) { *all_ok = false; g_free(exp); return; }
+        if (!sf_snap_root(mon, NULL)) { *all_ok = false; g_free(exp); g_free(exp2); return; }
+        root = sf_active;
         sf_run_guest_ms(20);
-        a1 = sf_make_layer(mon, all_ok);              /* the shallow anchor */
-        if (!a1 || sf_anchor_declare(&err) < 0) {
+        a1 = sf_make_layer(mon, all_ok);              /* the anchor */
+        if (!a1 || sf_anchor_declare(a1->id, &err) < 0) {
             monitor_printf(mon, "sf: selftest[H]: anchor declare FAILED: %s\n",
                            err ? error_get_pretty(err) : "no node");
             error_free(err); err = NULL;
             *all_ok = false;
-            g_free(exp);
+            g_free(exp); g_free(exp2);
             return;
         }
         for (uint32_t i = 0; i < SF_ST_WATCH; i++) {
@@ -1161,68 +1163,55 @@ static void sf_selftest_snap(Monitor *mon, bool *all_ok)
                  used, sf_count_mismatch(exp, SF_ST_WATCH));
         report(mon, all_ok, "H anchor restore (single)", ok, buf);
 
-        /* Nested: anchor again two layers down, come back to THAT, then all the
-         * way back to a1 — the second hop is the anchor_prev chase across an
-         * anchor level. */
+        /* H2: anchor a node the guest has already left. X is built, two more
+         * layers are stacked on it, and only THEN is it declared — its delta is
+         * merged out of the plain nodes in between rather than grown by the
+         * writes, which is the half of the layer an active-only anchor never
+         * exercised. Coming back to X must land on X's values. */
+        sf_run_guest_ms(20);
+        x = sf_make_layer(mon, all_ok);
+        if (!x) { *all_ok = false; g_free(exp); g_free(exp2); return; }
+        for (uint32_t i = 0; i < SF_ST_WATCH; i++) {
+            exp2[i] = sf_rd32(SF_ST_BASE + (hwaddr)i * SF_ST_PAGE);
+        }
         sf_run_guest_ms(20); sf_make_layer(mon, all_ok);
-        sf_run_guest_ms(20); a2 = sf_make_layer(mon, all_ok);
-        if (!a2 || sf_anchor_declare(&err) < 0) {
+        sf_run_guest_ms(20); sf_make_layer(mon, all_ok);
+        sf_run_guest_ms(20);
+        if (sf_anchor_declare(x->id, &err) < 0) {
+            monitor_printf(mon, "sf: selftest[H2]: anchor on a left node FAILED: %s\n",
+                           err ? error_get_pretty(err) : "?");
             error_free(err); err = NULL;
             *all_ok = false;
-            g_free(exp);
+            g_free(exp); g_free(exp2);
             return;
         }
-        {
-            uint32_t *exp2 = g_new(uint32_t, SF_ST_WATCH);
-            bool ok2;
+        sf_snap_delta_restore(x->id, &err); error_free(err); err = NULL;
+        used = sf_restore_last_cross()->anchor_pages;
+        ok = (sf_count_mismatch(exp2, SF_ST_WATCH) == 0) && used > 0;
+        snprintf(buf, sizeof(buf), "%s: anchor_pages=%zu wrong=%u",
+                 ok ? "anchored a node already left" : "BUG",
+                 used, sf_count_mismatch(exp2, SF_ST_WATCH));
+        report(mon, all_ok, "H2 anchor on a non-active node", ok, buf);
 
-            for (uint32_t i = 0; i < SF_ST_WATCH; i++) {
-                exp2[i] = sf_rd32(SF_ST_BASE + (hwaddr)i * SF_ST_PAGE);
-            }
-            sf_run_guest_ms(20); sf_make_layer(mon, all_ok);
-            sf_run_guest_ms(20);
-            sf_snap_delta_restore(a2->id, &err); error_free(err); err = NULL;
-            ok2 = (sf_count_mismatch(exp2, SF_ST_WATCH) == 0) &&
-                  sf_restore_last_cross()->anchor_pages > 0;
-            snprintf(buf, sizeof(buf), "%s: anchor_pages=%zu wrong=%u anchors=%zu",
-                     ok2 ? "deep anchor" : "BUG", sf_restore_last_cross()->anchor_pages,
-                     sf_count_mismatch(exp2, SF_ST_WATCH), sf_anchor_count());
-            report(mon, all_ok, "H2 anchor restore (nested, deep)", ok2, buf);
-            g_free(exp2);
-        }
-        /* One more layer built while the DEEP anchor is the top of the stack:
-         * its copies' anchor_prev only reaches the deep anchor, so getting from
-         * them to the shallow anchor takes TWO hops. Without it every version in
-         * play was made when the shallow anchor was on top and one hop would do,
-         * i.e. the chase loop would not be under test at all. */
+        /* H3: cross-sibling. Back to the root, grow a second branch, and restore
+         * onto the anchor sitting on the FIRST one. The anchor is neither an
+         * ancestor nor a descendant of the active node — the shape the old
+         * fail-stop refused — and it still has to come off the layer. */
+        sf_snap_delta_restore(root->id, &err); error_free(err); err = NULL;
         sf_run_guest_ms(20); sf_make_layer(mon, all_ok);
-        /* Back to the SHALLOW anchor: every page must chase anchor_prev past the
-         * deep anchor's copies. The deep anchor degrades with the move. */
+        sf_run_guest_ms(20); sf_make_layer(mon, all_ok);
         sf_run_guest_ms(20);
         sf_snap_delta_restore(a1->id, &err); error_free(err); err = NULL;
-        ok = (sf_count_mismatch(exp, SF_ST_WATCH) == 0) &&
-             sf_restore_last_cross()->anchor_pages > 0 && sf_anchor_count() == 1;
-        snprintf(buf, sizeof(buf), "%s: anchor_pages=%zu wrong=%u anchors_left=%zu",
-                 ok ? "shallow anchor, deep one degraded" : "BUG",
-                 sf_restore_last_cross()->anchor_pages,
-                 sf_count_mismatch(exp, SF_ST_WATCH), sf_anchor_count());
-        report(mon, all_ok, "H3 anchor restore (back past a nested anchor)", ok, buf);
-
-        /* Teeth: the degraded deep anchor is inside the live anchor's subtree
-         * but off the active path — restoring there must FAIL LOUD, not quietly
-         * restore with a divergence set that no longer describes anything. */
-        {
-            int rc = sf_snap_delta_restore(a2->id, &err);
-            bool stopped = (rc < 0);
-
-            snprintf(buf, sizeof(buf), "%s (rc=%d %s)",
-                     stopped ? "fail-stop" : "BUG: silently restored",
-                     rc, err ? error_get_pretty(err) : "no error set");
-            error_free(err); err = NULL;
-            report(mon, all_ok, "H-neg off-path restore under a live anchor",
-                   stopped, buf);
-        }
+        used = sf_restore_last_cross()->anchor_pages;
+        ok = (sf_count_mismatch(exp, SF_ST_WATCH) == 0) && used > 0 &&
+             sf_restore_last_cross()->anchor_id == (int)a1->id;
+        snprintf(buf, sizeof(buf), "%s: anchor=%d want=%u anchor_pages=%zu wrong=%u",
+                 ok ? "onto an anchor on the other branch" : "BUG",
+                 sf_restore_last_cross()->anchor_id, a1->id, used,
+                 sf_count_mismatch(exp, SF_ST_WATCH));
+        report(mon, all_ok, "H3 cross-sibling anchor restore", ok, buf);
         g_free(exp);
+        g_free(exp2);
     }
 
     /* ---- Case H4/H5/H6 (plan 2026-08-29-03 §7 R4, skip-list start rule): a
@@ -1248,7 +1237,7 @@ static void sf_selftest_snap(Monitor *mon, bool *all_ok)
         if (!sf_snap_root(mon, NULL)) { *all_ok = false; g_free(exp); return; }
         sf_run_guest_ms(20); sf_make_layer(mon, all_ok);
         sf_run_guest_ms(20);
-        if (!sf_make_layer(mon, all_ok) || sf_anchor_declare(&err) < 0) {
+        if (!sf_make_layer(mon, all_ok) || sf_anchor_declare(sf_active->id, &err) < 0) {
             monitor_printf(mon, "sf: selftest[H4]: anchor declare FAILED: %s\n",
                            err ? error_get_pretty(err) : "no node");
             error_free(err); err = NULL;
@@ -1285,7 +1274,7 @@ static void sf_selftest_snap(Monitor *mon, bool *all_ok)
         if (!sf_snap_root(mon, NULL)) { *all_ok = false; g_free(exp); return; }
         sf_run_guest_ms(20); sf_make_layer(mon, all_ok);
         sf_run_guest_ms(20);
-        if (!sf_make_layer(mon, all_ok) || sf_anchor_declare(&err) < 0) {
+        if (!sf_make_layer(mon, all_ok) || sf_anchor_declare(sf_active->id, &err) < 0) {
             error_free(err); err = NULL; *all_ok = false; g_free(exp); return;
         }
         a1 = sf_active;                        /* anchor ABOVE the target */
@@ -1297,12 +1286,12 @@ static void sf_selftest_snap(Monitor *mon, bool *all_ok)
             exp[i] = sf_rd32(SF_ST_BASE + (hwaddr)i * SF_ST_PAGE);
         }
         want = sf_make_hot_layers(mon, all_ok, 4);   /* the a2->target stretch */
-        if (sf_anchor_declare(&err) < 0) {
+        if (sf_anchor_declare(sf_active->id, &err) < 0) {
             error_free(err); err = NULL; *all_ok = false; g_free(exp); return;
         }
         a2 = sf_active;                        /* closest anchor BELOW target */
         sf_make_hot_layers(mon, all_ok, 3);
-        if (sf_anchor_declare(&err) < 0) {     /* a3: deeper still */
+        if (sf_anchor_declare(sf_active->id, &err) < 0) {     /* a3: deeper still */
             error_free(err); err = NULL; *all_ok = false; g_free(exp); return;
         }
         sf_make_hot_layers(mon, all_ok, 3);
@@ -1335,7 +1324,7 @@ static void sf_selftest_snap(Monitor *mon, bool *all_ok)
             exp[i] = sf_rd32(SF_ST_BASE + (hwaddr)i * SF_ST_PAGE);
         }
         sf_run_guest_ms(20);
-        if (!sf_make_layer(mon, all_ok) || sf_anchor_declare(&err) < 0) {
+        if (!sf_make_layer(mon, all_ok) || sf_anchor_declare(sf_active->id, &err) < 0) {
             error_free(err); err = NULL; *all_ok = false; g_free(exp); return;
         }
         a2 = sf_active;                        /* the anchor, one below target */
@@ -1375,7 +1364,7 @@ static void sf_selftest_snap(Monitor *mon, bool *all_ok)
         if (!sf_snap_root(mon, NULL)) { *all_ok = false; g_free(exp); return; }
         sf_run_guest_ms(20); sf_make_layer(mon, all_ok);
         sf_run_guest_ms(20);
-        if (!sf_make_layer(mon, all_ok) || sf_anchor_declare(&err) < 0) {
+        if (!sf_make_layer(mon, all_ok) || sf_anchor_declare(sf_active->id, &err) < 0) {
             monitor_printf(mon, "sf: selftest[H7]: anchor declare FAILED: %s\n",
                            err ? error_get_pretty(err) : "no node");
             error_free(err); err = NULL; *all_ok = false; g_free(exp); return;
@@ -1432,7 +1421,7 @@ static void sf_selftest_snap(Monitor *mon, bool *all_ok)
         if (!sf_snap_root(mon, NULL)) { *all_ok = false; g_free(exp); return; }
         sf_run_guest_ms(20); sf_make_layer(mon, all_ok);
         sf_run_guest_ms(20);
-        if (!sf_make_layer(mon, all_ok) || sf_anchor_declare(&err) < 0) {
+        if (!sf_make_layer(mon, all_ok) || sf_anchor_declare(sf_active->id, &err) < 0) {
             error_free(err); err = NULL; *all_ok = false; g_free(exp); return;
         }
         a_up = sf_active;
@@ -1442,7 +1431,7 @@ static void sf_selftest_snap(Monitor *mon, bool *all_ok)
             exp[i] = sf_rd32(SF_ST_BASE + (hwaddr)i * SF_ST_PAGE);
         }
         lo_leg = sf_make_hot_layers(mon, all_ok, 2);     /* lower anchor -> target */
-        if (sf_anchor_declare(&err) < 0) {
+        if (sf_anchor_declare(sf_active->id, &err) < 0) {
             error_free(err); err = NULL; *all_ok = false; g_free(exp); return;
         }
         a_lo = sf_active;
@@ -1466,7 +1455,7 @@ static void sf_selftest_snap(Monitor *mon, bool *all_ok)
         if (!sf_snap_root(mon, NULL)) { *all_ok = false; g_free(exp); return; }
         sf_run_guest_ms(20); sf_make_layer(mon, all_ok);
         sf_run_guest_ms(20);
-        if (!sf_make_layer(mon, all_ok) || sf_anchor_declare(&err) < 0) {
+        if (!sf_make_layer(mon, all_ok) || sf_anchor_declare(sf_active->id, &err) < 0) {
             error_free(err); err = NULL; *all_ok = false; g_free(exp); return;
         }
         a_up = sf_active;
@@ -1476,7 +1465,7 @@ static void sf_selftest_snap(Monitor *mon, bool *all_ok)
             exp[i] = sf_rd32(SF_ST_BASE + (hwaddr)i * SF_ST_PAGE);
         }
         lo_leg = sf_make_hot_layers(mon, all_ok, 6);
-        if (sf_anchor_declare(&err) < 0) {
+        if (sf_anchor_declare(sf_active->id, &err) < 0) {
             error_free(err); err = NULL; *all_ok = false; g_free(exp); return;
         }
         a_lo = sf_active;
@@ -1503,7 +1492,7 @@ static void sf_selftest_snap(Monitor *mon, bool *all_ok)
         if (!sf_snap_root(mon, NULL)) { *all_ok = false; g_free(exp); return; }
         sf_run_guest_ms(20); sf_make_layer(mon, all_ok);
         sf_run_guest_ms(20);
-        if (!sf_make_layer(mon, all_ok) || sf_anchor_declare(&err) < 0) {
+        if (!sf_make_layer(mon, all_ok) || sf_anchor_declare(sf_active->id, &err) < 0) {
             error_free(err); err = NULL; *all_ok = false; g_free(exp); return;
         }
         a_up = sf_active;
@@ -1518,7 +1507,7 @@ static void sf_selftest_snap(Monitor *mon, bool *all_ok)
             exp[i] = sf_rd32(SF_ST_BASE + (hwaddr)i * SF_ST_PAGE);
         }
         lo_leg = sf_make_hot_layers(mon, all_ok, 1);   /* one FAT layer below dst */
-        if (sf_anchor_declare(&err) < 0) {
+        if (sf_anchor_declare(sf_active->id, &err) < 0) {
             error_free(err); err = NULL; *all_ok = false; g_free(exp); return;
         }
         a_lo = sf_active;                       /* the nearest anchor by layers */
@@ -1980,11 +1969,15 @@ static void sf_selftest_ramstore_file(Monitor *mon, bool *all_ok)
              n, ok);
     report(mon, all_ok, "F ramstore-file roundtrip", ok, buf);
 
-    /* teeth: flip an index byte on disk (offset = 8-aligned after hdr) → crc rejects. */
+    /* teeth: flip an index byte on disk (offset = 8-aligned after hdr) → crc
+     * rejects. snap.store_verify is off by default (opening a store must stay a
+     * header read + mmap), and this teeth IS the crc, so it turns the switch on
+     * for its own open and puts it back. */
     {
         int fd = open(path, O_RDWR);
         uint8_t bad = 0xFF;
         bool rejected = false;
+        sf_config_set("snap.store_verify", "1", NULL);
         if (fd >= 0 && pwrite(fd, &bad, 1, ROUND_UP(sizeof(SfStoreHdr), 8)) == 1) {
             close(fd);
             SfRamStore bad_r;
@@ -1997,6 +1990,7 @@ static void sf_selftest_ramstore_file(Monitor *mon, bool *all_ok)
         } else if (fd >= 0) {
             close(fd);
         }
+        sf_config_set("snap.store_verify", "0", NULL);
         snprintf(buf, sizeof(buf), "corrupt-byte rejected=%d", rejected);
         report(mon, all_ok, "F-neg ramstore-file crc teeth", rejected, buf);
     }
@@ -2104,6 +2098,13 @@ static void sf_selftest_persist(Monitor *mon, bool *all_ok)
 
     lL1 = QLIST_FIRST(&lroot->children);
     lL2 = lL1 ? QLIST_FIRST(&lL1->children) : NULL;
+    /* A load reads records and nothing else (persist.h「按需开 store」), so the
+     * stores this compares have to be opened first — which is also the only way
+     * a store's bytes get checked against what was written. */
+    if (lL2 && sf_snap_open_path(lL2, &err) < 0) {
+        report(mon, all_ok, "G persist", false, error_get_pretty(err));
+        error_free(err); err = NULL;
+    }
     bool ok = lL1 && lL2 &&
               lroot->id == root->id && lL1->id == L1->id && lL2->id == L2->id &&
               lL1->parent == lroot && lL2->parent == lL1 &&

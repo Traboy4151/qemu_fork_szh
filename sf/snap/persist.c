@@ -219,6 +219,7 @@ typedef struct SfLayer {
     char  *dir;
     gsize  nodes_off;
     gsize  tags_off;
+    gsize  anchors_off;
 } SfLayer;
 
 /* Boxed, not inline in the array: a caller holds the record it got while it reads a
@@ -544,6 +545,179 @@ static int sf_tag_log_load(SfLayer *lay, Error **errp)
         p = nl + 1;
     }
     lay->tags_off += (gsize)(p - buf);
+    return 0;
+}
+
+
+/*
+ * The anchor layer on disk. Same two-file shape as everything else here: an
+ * append-only <dir>/anchors.log naming the anchors, and one immutable
+ * <dir>/anchors/<id>.delta per anchor holding the delta itself.
+ *
+ * Log line = "<id> <parent anchor id> <items> <delta crc08x> <crc08x>\n", the
+ * trailing crc32c over the payload (the four fields up to the last space) — a
+ * node record's shape, so both readers just split on spaces. The delta crc is
+ * checked when the delta itself is read. The delta file goes down FIRST (tmp +
+ * rename, so it is either whole or absent) and the log line after it, which
+ * makes the line the commit point: a reader that sees an anchor finds its
+ * delta. Two workers anchoring the same node compute the same delta, so the
+ * second rename is harmless and the second log line is absorbed at load; two
+ * DIFFERENT parents for one id is not that and stops the load.
+ *
+ * A delta names each copy by (node id, index in that node's store), never by
+ * slot: slots are handed out per process as stores are opened on demand.
+ */
+#define SF_ANCHOR_LOG_NAME "anchors.log"
+
+static int sf_anchor_delta_write(const char *dir, uint32_t id,
+                                 const uint32_t *w, size_t n_items,
+                                 uint32_t *crc_out, Error **errp)
+{
+    g_autofree char *adir = g_build_filename(dir, "anchors", NULL);
+    g_autofree char *name = g_strdup_printf("anchors/%u.delta", id);
+    g_autofree char *path = g_build_filename(dir, name, NULL);
+    g_autofree char *tmp = g_strdup_printf("%s.tmp%d", path, (int)getpid());
+    size_t bytes = n_items * SF_ANCHOR_DISK_U32 * sizeof(uint32_t);
+    int fd, ret = -1;
+
+    if (g_mkdir_with_parents(adir, 0700) < 0) {
+        error_setg_errno(errp, errno, "sf_snap_anchor: mkdir %s", adir);
+        return -1;
+    }
+    fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) {
+        error_setg_errno(errp, errno, "sf_snap_anchor: open %s", tmp);
+        return -1;
+    }
+    if (sf_write_all(fd, w, bytes) < 0) {
+        error_setg_errno(errp, errno, "sf_snap_anchor: write %s", tmp);
+    } else if (fsync(fd) < 0) {
+        error_setg_errno(errp, errno, "sf_snap_anchor: fsync %s", tmp);
+    } else if (rename(tmp, path) < 0) {
+        error_setg_errno(errp, errno, "sf_snap_anchor: rename %s", path);
+    } else {
+        ret = 0;
+    }
+    close(fd);
+    if (ret < 0) {
+        unlink(tmp);
+        return -1;
+    }
+    *crc_out = crc32c(0, (const uint8_t *)w, bytes);
+    return 0;
+}
+
+static int sf_anchor_log_append(const char *dir, uint32_t id, uint32_t parent,
+                                size_t n_items, uint32_t crc, Error **errp)
+{
+    g_autofree char *payload = g_strdup_printf("%u %u %zu %08x", id, parent,
+                                               n_items, crc);
+    g_autofree char *line =
+        g_strdup_printf("%s %08x\n", payload,
+                        crc32c(0, (const uint8_t *)payload, strlen(payload)));
+    g_autofree char *path = g_build_filename(dir, SF_ANCHOR_LOG_NAME, NULL);
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0600);
+    int ret = -1;
+
+    if (fd < 0) {
+        error_setg_errno(errp, errno, "sf_snap_anchor: open %s", path);
+        return -1;
+    }
+    if (sf_write_all(fd, line, strlen(line)) < 0) {
+        error_setg_errno(errp, errno, "sf_snap_anchor: append %s", path);
+    } else if (fsync(fd) < 0) {
+        error_setg_errno(errp, errno, "sf_snap_anchor: fsync %s", path);
+    } else {
+        ret = 0;
+    }
+    close(fd);
+    return ret;
+}
+
+/* Put every anchor this process declared whose node is already on disk into
+ * @dir. An anchor's delta names its own ancestors' copies, and those are
+ * persisted before it is, so a node on disk means its delta can be written. */
+int sf_snap_anchor_flush(const char *dir, Error **errp)
+{
+    size_t n_pending;
+    const uint32_t *pending = sf_anchor_unwritten(&n_pending);
+    g_autofree uint32_t *ids = g_memdup2(pending, n_pending * sizeof(uint32_t));
+
+    for (size_t i = 0; i < n_pending; i++) {
+        SfSnapNode *a = sf_node_find(ids[i]);
+        uint32_t *w = NULL, crc = 0;
+        size_t n_items = 0;
+
+        if (!a || a->state != SF_SNAP_PERSISTED) {
+            continue;               /* waits for the node's own promote */
+        }
+        if (!sf_anchor_delta_ondisk(a, &w, &n_items)) {
+            error_setg(errp, "sf_snap_anchor: anchor %u names a copy whose store "
+                       "is gone", ids[i]);
+            return -1;
+        }
+        if (sf_anchor_delta_write(dir, ids[i], w, n_items, &crc, errp) < 0 ||
+            sf_anchor_log_append(dir, ids[i], sf_anchor_nearest(a->parent)->id,
+                                 n_items, crc, errp) < 0) {
+            g_free(w);
+            return -1;
+        }
+        g_free(w);
+        sf_anchor_mark_written(ids[i]);
+    }
+    return 0;
+}
+
+/* Read what is new in <@lay->dir>/anchors.log. Runs after the node log of the
+ * same layer: an anchor id that names no node is one whose subtree was deleted
+ * (the log is never rewritten), and is dropped. */
+static int sf_anchor_log_load(SfLayer *lay, Error **errp)
+{
+    g_autofree gchar *buf = NULL;
+    gsize blen = 0;
+    const char *p;
+
+    if (!sf_log_tail(lay->dir, SF_ANCHOR_LOG_NAME, lay->anchors_off, &buf,
+                     &blen, errp)) {
+        return -1;
+    }
+    if (!blen) {
+        return 0;
+    }
+    for (p = buf; p < buf + blen; ) {
+        const char *nl = memchr(p, '\n', (size_t)(buf + blen - p));
+        g_autofree char *copy = NULL;
+        g_auto(GStrv) tok = NULL;
+        uint64_t id, parent, items, dcrc;
+        size_t plen;
+        char *end;
+
+        if (!nl) {
+            break;   /* no newline yet: a crash tail, or an append in flight */
+        }
+        copy = g_strndup(p, (size_t)(nl - p));
+        tok = g_strsplit(copy, " ", 5);
+        plen = g_strv_length(tok) == 5 ?
+               strlen(tok[0]) + strlen(tok[1]) + strlen(tok[2]) +
+               strlen(tok[3]) + 3 : 0;
+        if (!plen ||
+            crc32c(0, (const uint8_t *)copy, plen) !=
+            (uint32_t)g_ascii_strtoull(tok[4], &end, 16) || *end) {
+            error_setg(errp, "sf_snap_load: %s/" SF_ANCHOR_LOG_NAME
+                       ": malformed record", lay->dir);
+            return -1;
+        }
+        id = g_ascii_strtoull(tok[0], NULL, 10);
+        parent = g_ascii_strtoull(tok[1], NULL, 10);
+        items = g_ascii_strtoull(tok[2], NULL, 10);
+        dcrc = g_ascii_strtoull(tok[3], NULL, 16);
+        if (sf_anchor_load_rec((uint32_t)id, (uint32_t)parent, lay->dir,
+                               (size_t)items, (uint32_t)dcrc, errp) < 0) {
+            return -1;
+        }
+        p = nl + 1;
+    }
+    lay->anchors_off += (gsize)(p - buf);
     return 0;
 }
 
@@ -879,7 +1053,10 @@ int sf_snap_persist(SfSnapNode *root, const char *dir,
     if (sf_snap_persist_prepare(dir, ro_chain, errp) < 0) {
         return -1;
     }
-    return sf_persist_promote_subtree(root, dir, ro_chain, errp);
+    if (sf_persist_promote_subtree(root, dir, ro_chain, errp) < 0) {
+        return -1;
+    }
+    return sf_snap_anchor_flush(dir, errp);
 }
 
 /* ---- promote side (connected prefix, in-place backing switch) ---- */
@@ -962,8 +1139,8 @@ static int sf_promote_node_ram(SfSnapNode *n, const char *dir, Error **errp)
     sealed_in_place = n->ram.backing == SF_BACKING_FILE && n->ram.path &&
                       !strcmp(n->ram.path, path);
     /* Materialize in place: the store keeps its slot range, because every
-     * versions[] entry and every anchor_prev naming one of these copies names
-     * it by slot number (plan 2026-08-29-03 §7). */
+     * versions[] entry and every anchor delta naming one of these copies names
+     * it by slot number. */
     ret = sf_ramstore_to_file(&n->ram, path, errp);
     if (ret == 0) {
         if (!sealed_in_place) {
@@ -1075,6 +1252,11 @@ int sf_snap_promote(SfSnapNode *node, const char *dir, const char *ro_chain,
      * append-only too, so a reader that reaches a binding always finds the node it
      * names. Untagged nodes append nothing. */
     if (sf_tag_log_flush(dir, node->id, errp) < 0) {
+        return -1;
+    }
+    /* Same ordering rule for the anchor layer: a node's anchor record reaches
+     * disk after the node's own, so a reader that sees the anchor finds it. */
+    if (sf_snap_anchor_flush(dir, errp) < 0) {
         return -1;
     }
     return 0;
@@ -1342,24 +1524,15 @@ int sf_snap_open_path(SfSnapNode *dst, Error **errp)
     for (n = dst; n; n = n->parent) {
         g_ptr_array_add(path, n);       /* dst first, root last */
     }
-    /* Root first: a copy's anchor_prev names the copy it displaced, so the
-     * derivation has to meet a node's ancestors before the node itself. */
-    guint entered = 0;
+    /* Root first: a node is open only when its ancestors are, which is what
+     * makes the "already walked this branch" case one pointer chase. */
     for (guint k = path->len; k-- > 0; ) {
         SfSnapNode *node = g_ptr_array_index(path, k);
-        bool fresh = node->lazy.dir != NULL;
 
-        if (fresh && sf_snap_node_open(node, errp) < 0) {
+        if (node->lazy.dir && sf_snap_node_open(node, errp) < 0) {
             ret = -1;
             break;
         }
-        sf_backing_path_enter(node, fresh);
-        entered++;
-    }
-    /* Put the scratch back — including on the failure leg: what was entered is
-     * exactly what has to be left, deepest first. */
-    for (guint k = path->len - entered; k < path->len; k++) {
-        sf_backing_path_leave(g_ptr_array_index(path, k));
     }
     if (ret == 0) {
         fprintf(stderr, "sf-store: path id=%u depth=%u opened=%" PRIu64
@@ -1797,7 +1970,8 @@ int sf_snap_load(const char *dir, SfSnapNode **root_out, Error **errp)
     lay = sf_layer_get(dir);
     byid = g_hash_table_new(g_direct_hash, g_direct_equal);
     if (sf_node_log_load(lay, byid, &root, true, errp) < 0 ||
-        sf_tag_log_load(lay, errp) < 0) {
+        sf_tag_log_load(lay, errp) < 0 ||
+        sf_anchor_log_load(lay, errp) < 0) {
         goto out;
     }
     *root_out = root;
@@ -1827,7 +2001,7 @@ static void sf_index_tree(SfSnapNode *n, GHashTable *byid)
 /* Cold-start overlay: load this process' write domain from @dir and graft it onto
  * the already-loaded layer below, @base_root. The write domain's nodes resolve their
  * parent ids against that layer (or against an earlier node of their own), so the
- * layer below MUST be loaded first. Only nodes.log + tags.log are read here — the
+ * layer below MUST be loaded first. Only the three append-only logs are read here — the
  * stores behind those records are opened on demand (sf_snap_open_path), and the write
  * domain's manifest is not needed (its blocks match live and its 'ro_dirs' chain was
  * already consumed to pick @base_root). */
@@ -1846,6 +2020,9 @@ int sf_snap_load_overlay(const char *dir, SfSnapNode *base_root, Error **errp)
     ret = sf_node_log_load(lay, byid, NULL, false, errp);
     if (ret == 0) {
         ret = sf_tag_log_load(lay, errp);
+    }
+    if (ret == 0) {
+        ret = sf_anchor_log_load(lay, errp);
     }
     g_hash_table_destroy(byid);
     return ret;
@@ -1874,7 +2051,8 @@ SfSnapNode *sf_snap_find_refresh(uint32_t id)
         SfLayer *lay = g_ptr_array_index(sf_layers, i);
 
         if (sf_node_log_load(lay, byid, NULL, false, &err) < 0 ||
-            sf_tag_log_load(lay, &err) < 0) {
+            sf_tag_log_load(lay, &err) < 0 ||
+            sf_anchor_log_load(lay, &err) < 0) {
             /* A refresh is a lookup, not an operation of its own: say what went wrong
              * with the log and let the caller's own "no such node" reach the host. */
             error_report_err(err);

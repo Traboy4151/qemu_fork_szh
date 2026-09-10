@@ -224,7 +224,7 @@ int   sf_ramstore_create_file(SfRamStore *s, SfSnapNode *owner, uint32_t n_pages
                               const char *path, Error **errp);
 int   sf_ramstore_seal(SfRamStore *s, Error **errp);
 /* promote: write this store into @path and remap it there, keeping its slot
- * range (slot numbers are what versions/anchor_prev name). Sealing in place
+ * range (slot numbers are what versions/the anchor layer name). Sealing in place
  * when the store already IS that file. */
 int   sf_ramstore_to_file(SfRamStore *s, const char *path, Error **errp);
 int   sf_ramstore_open_file(SfRamStore *s, SfSnapNode *owner, const char *path,
@@ -306,8 +306,8 @@ typedef struct {
     /* save_ns split three ways (they sum to it): getting the destination memory
      * (slot alloc + mmap + MADV_HUGEPAGE + MADV_POPULATE_WRITE, i.e. the kernel
      * faulting and zeroing a range we are about to overwrite end to end), the
-     * page copies themselves, and the bookkeeping (page_of, Bloom, anchor_prev
-     * + every anchor's divergence set). */
+     * page copies themselves, and the bookkeeping (page_of, Bloom, and the
+     * record under construction against the anchor above). */
     uint64_t save_map_ns;
     uint64_t save_copy_ns;
     uint64_t save_acct_ns;
@@ -338,10 +338,10 @@ SfSnapNode *sf_snap_build_diff(SfSnapNode *parent, bool activate,
                                 * activate=re-baseline tracker to the new node */
 int   sf_snap_delta_restore(uint32_t dst_id, Error **errp);  /* RAM delta-restore (no device/clock) */
 /* Read-out of the last cross restore. Always kept, not just under timing: it is
- * how the selftest tells the R3 divergence-set pass from R4 leg enumeration and
+ * how the selftest tells the anchor-view pass from leg enumeration and
  * checks WHERE the walk started. @anchor_id is the anchor it actually started
  * from (-1 = none), @enum_slots the slot entries the two legs read out (before
- * dedup) — the cost the anchor is there to skip. */
+ * dedup) — the cost the anchor layer is there to skip. */
 typedef struct SfCrossReadout {
     int    anchor_id;
     size_t t_pages;

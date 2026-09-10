@@ -1,6 +1,6 @@
 /*
- * sf/snap/backing — global slot space, per-page versions, anchors
- * (plan 2026-08-29-03 §7). Design: tools/sf/doc/design/snapshot-tree.md.
+ * sf/snap/backing — global slot space, per-page versions, the anchor layer.
+ * Design: tools/sf/doc/design/snapshot-tree.md.
  *
  * A **slot** is one page copy. Slots are global and named by a u32; every
  * reference in the snapshot tree is a slot number, so nothing has to be
@@ -11,9 +11,6 @@
  *                   (slot s IS dense page s); the rest live in one PROT_NONE VA
  *                   reservation that each node's store maps its own range into.
  *   page_of[s]      which dense page this copy is of. On disk with the node.
- *   anchor_prev[s]  the copy of the same page that was current when this one was
- *                   made, skipped forward past everything the deepest anchor of
- *                   the moment cannot see. Derived, never on disk.
  *
  * A **version** of page p is one such copy; versions[p] is the one the ACTIVE
  * baseline sees, i.e. what a restore to active copies from. It is a lazily
@@ -21,11 +18,18 @@
  * from active (one blocked-Bloom test per node, then a bsearch in the node that
  * says maybe) and writes the answer back.
  *
- * An **anchor** is an ancestor of active declared (control channel `A`) as "we
- * will want to come back here fast". The live anchors form a stack along the
- * active root-path. Each carries its **divergence set**: the pages first written
- * since it became an anchor. Coming back to it copies exactly those pages plus
- * this round's dirty set — no enumeration of the chain in between.
+ * The **anchor layer** is a second tree over the same node ids and the same
+ * slots: any node may be declared an anchor (control channel `A`), and an
+ * anchor stores, against its parent anchor, the merged delta "page -> copy" of
+ * everything the stretch between them wrote. The tree root is the anchor layer's
+ * own root and carries no record. Coming back to an anchor costs that delta
+ * instead of an enumeration of the nodes in between, and the layer is on disk
+ * (anchors.log + anchors/<id>.delta), so it survives a cold start.
+ *
+ * The active node carries an **under-construction record** — the same shape
+ * against the deepest anchor at or above it, with the own side left empty —
+ * grown one page at a time by the saves that follow. Declaring the active node
+ * an anchor fills that side in and the record becomes the anchor's.
  *
  * Include qemu/osdep.h and sf/snap/node.h before this header.
  */
@@ -37,13 +41,11 @@
 
 #define SF_SLOT_NONE 0xFFFFFFFFu
 
-/* versions[p]. 16 B: R1 needs slot+depth+anchor_prev off ONE cache line, and a
- * 16 B record never straddles two. */
+/* versions[p]. 8 B: slot + the depth of the node holding it, off one cache line
+ * and never straddling two. */
 typedef struct SfVersion {
     uint32_t slot;
-    uint32_t anchor_prev;
     uint32_t depth;
-    uint32_t pad;
 } SfVersion;
 
 /* ---- slot space: lives with the block registry, i.e. with the tree ---- */
@@ -79,8 +81,11 @@ uint8_t *sf_slots_map_file(uint32_t s0, uint32_t n, int fd, uint64_t off,
 uint8_t *sf_slot_page(uint32_t s);      /* data[s]; NULL if unmapped/no root */
 uint32_t sf_slot_page_of(uint32_t s);
 void     sf_slot_set_page_of(uint32_t s, uint32_t p);
-uint32_t sf_slot_ap(uint32_t s);        /* anchor_prev[s] */
 uint32_t sf_slot_depth(uint32_t s);     /* depth of the node holding s (root: 0) */
+/* The node whose store holds @s and @s's index inside it — how a slot is named
+ * on disk, where the process-local slot number means nothing. NULL = no owner
+ * (the root's own copies answer by identity: *idx = s). */
+SfSnapNode *sf_slot_owner(uint32_t s, uint32_t *idx);
 
 /* Blocked Bloom over a node's own pages (one cache line per test), rebuilt from
  * the node's page_of range. Called once per node, after its store is filled. */
@@ -94,17 +99,6 @@ int sf_store_lookup(const SfSnapNode *n, uint32_t p);
 /* ---- versions + anchors: live with the tracker session ---- */
 void sf_backing_build(SfSnapNode *active);   /* arm: versions=unknown */
 void sf_backing_free(void);
-
-/* anchor_prev of the copies a node brought in from disk, derived one node at a
- * time as persist.c opens a root path's stores (sf_snap_open_path drives the
- * pair). enter() claims @n's copies for the path — writing their anchor_prev when
- * @derive, which is what a store that has just been opened still needs — and
- * leave() puts back what it claimed, so the scratch is identity between paths.
- * A copy's anchor_prev is the copy it displaced and only its own ancestors decide
- * that, so a path derived in isolation carries the same numbers as one derived
- * with the whole tree present. */
-void sf_backing_path_enter(SfSnapNode *n, bool derive);
-void sf_backing_path_leave(SfSnapNode *n);
 
 /* versions[p], filling it in from the active chain on first ask. */
 SfVersion sf_version_of(uint32_t p);
@@ -231,42 +225,95 @@ static inline uint8_t *sf_snap_page_src(const SfSnapHot *h, void *host)
 /* The node versions[] is baselined to. Moves with the active node. */
 void sf_backing_set_active(SfSnapNode *n);
 
-/* R1: @n has just claimed the pages in its store. Records page_of/anchor_prev,
- * grows every anchor's divergence set, and (when @activate) makes @n's copies
- * the versions. No-op when the table is not armed. */
+/* R1: @n has just claimed the pages in its store. Records page_of, grows the
+ * under-construction record with every page this node is the first to write
+ * since the anchor above, and (when @activate) makes @n's copies the versions.
+ * No-op when the table is not armed. */
 void sf_backing_note_diff(SfSnapNode *n, bool activate);
 
 /* A node is going away: drop the versions naming its slots (they refill from
  * the tree) and hand its slot range back. Called from the node destructor. */
 void sf_backing_forget(SfSnapNode *n);
 
-/* ---- anchors ---- */
-/* Declare the active node an anchor (control `A`). Only the active node can be
- * one: an anchor's divergence set is built by the writes that come after it. */
-int  sf_anchor_declare(Error **errp);
+/* ---- the anchor layer --------------------------------------------------- */
+/*
+ * One entry of a delta. @own is the copy the record's own anchor sees — the
+ * last copy of @page on the stretch (parent anchor, this anchor], used going
+ * DOWN the layer; @par is the copy the parent anchor sees, used going UP. @par
+ * is derivable by walking the layer and is kept as a deliberate cache: it makes
+ * the up direction a read instead of a search. The under-construction record
+ * (the active node's, which is not an anchor yet) has @own == SF_SLOT_NONE.
+ */
+typedef struct SfAnchorItem {
+    uint32_t page, own, par;
+} SfAnchorItem;
+
+/* u32 per item in anchors/<id>.delta: page, then each side as (node id, index
+ * inside that node's store) — a slot number is process local, so it is never
+ * what goes on disk. */
+#define SF_ANCHOR_DISK_U32 5
+
+/* Make the node @node_id an anchor (control `A`). Any node already in the tree
+ * may be one; its parent anchor is the deepest anchor above it. Already an
+ * anchor, or the tree root (which is the layer's root): 0 and nothing done.
+ * -EPERM when it would SPLIT the layer, i.e. when an existing anchor below it
+ * would have to be re-parented — the layer only ever grows downward today. */
+int    sf_anchor_declare(uint32_t node_id, Error **errp);
+size_t sf_anchor_count(void);
+bool   sf_anchor_is(const SfSnapNode *n);
+/* The deepest anchor at or above @n — the tree root when there is none. */
+SfSnapNode *sf_anchor_nearest(SfSnapNode *n);
+/* @a's delta, read off disk on first ask. NULL when @a is not an anchor (the
+ * root included). */
+const SfAnchorItem *sf_anchor_delta(SfSnapNode *a, size_t *n_out);
+/* Item count without touching the delta itself (what a cost estimate needs). */
+size_t sf_anchor_delta_len(SfSnapNode *a);
+
 /* The start point a restore to @dst (from @src, their LCA @L) should use: the
- * cheapest of walking straight from @L and hopping onto any live anchor's
- * divergence set — skip-list semantics, so take the cheapest route, whichever
- * side of @dst the anchor is on. Cost is counted in slot entries: the
- * divergence set copied whole, plus the leg still left to enumerate (anchor ->
- * @dst for an anchor below, @dst -> anchor for one above). @cost gets the
- * winner's, @lca_cost the plain walk's. NULL = walk from @L. */
+ * cheapest of walking straight from @L and of landing on some anchor first.
+ * Cost is counted in slot entries — reaching the anchor (the under-construction
+ * record plus one delta per hop of the layer) plus the two legs still left
+ * between it and @dst. @cost gets the winner's, @lca_cost the plain walk's.
+ * NULL = walk from @L. */
 SfSnapNode *sf_anchor_pick(SfSnapNode *dst, SfSnapNode *src, SfSnapNode *L,
                            size_t *cost, size_t *lca_cost);
-/* Refuse a restore that would strand an anchor (plan §7 fail-stop): moving onto
- * a branch that is not @dst's own path while an anchor at or above the LCA is
- * still live would leave that anchor's divergence set naming a branch nobody is
- * on. -EPERM + errp; 0 = go ahead. */
-int  sf_anchor_check_target(SfSnapNode *dst, Error **errp);
-/* @a's divergence set: the pages to copy back when returning to it. */
-const uint32_t *sf_anchor_diverged(const SfSnapNode *a, size_t *n_out);
-/* The version of @p visible at depth @depth, following anchor_prev (one hop per
- * anchor level in between). Writes the answer back into versions[p]. */
-SfVersion sf_version_at_or_above(uint32_t p, uint32_t depth, size_t *steps);
-/* Done restoring to @dst: drop anchors below it and re-filter the surviving
- * divergence sets. */
-void sf_anchor_after_restore(SfSnapNode *dst);
-size_t sf_anchor_count(void);
+
+/* ---- the view: "what anchor X sees", built for one cross restore ---------
+ * Start at the active node and walk the layer to @to: the under-construction
+ * record takes active up to its own anchor, then one delta per hop. What comes
+ * out is @to's copy of every page active and @to disagree on; a page the view
+ * never names is one they agree on. */
+size_t sf_anchor_view_to(SfSnapNode *to);
+/* Carry a standing view from @from onto @to (no-op when they are the same). */
+size_t sf_anchor_view_extend(SfSnapNode *from, SfSnapNode *to);
+const uint32_t *sf_anchor_view_pages(size_t *n_out);
+uint32_t sf_anchor_view_slot(uint32_t p);
+/* The T leg's own answer for a page the view never named: active and the view's
+ * anchor agree on it, so @slot (what active saw) is the anchor's copy too.
+ * Ignored when the view already names @p. */
+void sf_anchor_view_note(uint32_t p, uint32_t slot);
+
+/* Restore done, @dst is the new active node: rebuild the under-construction
+ * record against @dst's own deepest anchor. @from_view reads the parent-side
+ * copies out of the standing view (which must have been extended onto that
+ * anchor); without one they come from a walk up from the anchor. */
+void sf_anchor_rebuild(SfSnapNode *dst, bool from_view);
+
+/* ---- the anchor layer on disk (sf/snap/persist.c drives these) ---------- */
+/* Register the anchor @id (parent anchor @parent_id) read out of a layer's
+ * anchors.log; @dir is where its anchors/<id>.delta lives, and @crc what that
+ * file must hash to. @n_items is what it holds, so a cost estimate needs no
+ * read. Same id twice is idempotent; two different parents for it stops the
+ * load. */
+int  sf_anchor_load_rec(uint32_t id, uint32_t parent_id, const char *dir,
+                        size_t n_items, uint32_t crc, Error **errp);
+/* @a's delta as it goes on disk: one (page, own, par) triple per item with each
+ * slot named by (node id, index in that node's store). False when a slot has no
+ * such name (its owner is gone). */
+bool sf_anchor_delta_ondisk(SfSnapNode *a, uint32_t **out, size_t *n_out);
+/* The anchors this process declared whose delta is not on disk yet. */
+const uint32_t *sf_anchor_unwritten(size_t *n_out);
+void sf_anchor_mark_written(uint32_t id);
 
 /* selftest only: forget every cached version, so the next ask re-walks the tree
  * (what a cold start starts from). Production never calls it. */

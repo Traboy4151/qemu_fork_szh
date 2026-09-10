@@ -727,7 +727,7 @@ int sf_ramstore_seal(SfRamStore *s, Error **errp)
 
 /*
  * Materialize @s into @path, KEEPING its slot range: every versions[] entry and
- * every anchor_prev naming one of these copies names it by slot number, so the
+ * every anchor delta naming one of these copies names it by slot number, so the
  * copies must stay where they are. Writes [hdr][page_of][data], seals, then
  * remaps the range onto the file — the range's addresses do not move, so the
  * store's data pointer is still valid afterwards. A store already file-backed

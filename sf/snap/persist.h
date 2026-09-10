@@ -24,6 +24,18 @@
  *                           newline left for the next read). A tag line is appended
  *                           only after its node's record, so a reader that sees the
  *                           binding finds the node.
+ *   <dir>/anchors.log       append-only anchor-layer log, one anchor per line:
+ *                           "<id> <parent anchor id> <items> <delta crc08x> <crc08x>".
+ *                           Same discipline as the other two logs. A line is appended
+ *                           only after that anchor's delta file is renamed into place,
+ *                           and after its node's own record, so a reader that sees an
+ *                           anchor finds both. An id naming no node is a deleted
+ *                           subtree's record and is dropped at load — the log, like
+ *                           the others, is never rewritten.
+ *   <dir>/anchors/<id>.delta  that anchor's delta against its parent anchor: 5 u32 per
+ *                           item — page, then each side as (node id, index in that
+ *                           node's store). Written once, tmp+rename. Slot numbers are
+ *                           process local, so they are never what goes on disk.
  *   <dir>/root.ram          root full-RAM shadow, raw block-order平铺(no hdr)
  *   <dir>/root.dev          root device stream (stock vmstate; 方案 B), if kept
  *   <dir>/nodes/<id>.ram    each non-root diff store (SfRamStore FILE format)
@@ -98,9 +110,14 @@ int  sf_snap_load(const char *dir, SfSnapNode **root_out, Error **errp);
 int  sf_snap_node_open(SfSnapNode *n, Error **errp);
 
 /* @dst is about to be used: open every store on its root path that is not open yet,
- * parents first, and derive the anchor_prev of the copies that brings in. O(1) when
- * the path is already open, which every restore inside a branch already walked is. */
+ * parents first. O(1) when the path is already open, which every restore inside a
+ * branch already walked is. */
 int  sf_snap_open_path(SfSnapNode *dst, Error **errp);
+
+/* Put every anchor this process declared whose node is already on disk into @dir
+ * (delta file first, then the anchors.log line). Driven by promote and persist; an
+ * anchor whose node is still memory-only waits for that node's promote. */
+int  sf_snap_anchor_flush(const char *dir, Error **errp);
 
 /* The node @id names. Not in memory ⇒ read what is new in the append-only logs of
  * every layer this process loaded, continuing from where each was last read, and look

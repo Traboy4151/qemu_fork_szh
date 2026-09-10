@@ -854,10 +854,10 @@ SfSnapNode *sf_snap_build_diff(SfSnapNode *parent, bool activate,
     if (timing) { t_copy1 = sf_now_ns(); }
     g_free(pidx);
     sf_bloom_build(node);
-    /* R1 (plan 2026-08-29-03 §7): record each copy's anchor_prev, grow every
-     * anchor's divergence set, and — when this node becomes the baseline — make
-     * its copies the versions. Pages the memcmp above dropped are absent from
-     * the diff, and their versions rightly do not move. */
+    /* Grow the record under construction with every page this node is the first
+     * to write since the anchor above, and — when this node becomes the
+     * baseline — make its copies the versions. Pages the memcmp above dropped
+     * are absent from the diff, and their versions rightly do not move. */
     sf_backing_note_diff(node, activate);
     if (timing) { t_save1 = sf_now_ns(); }
 
@@ -954,20 +954,20 @@ static void sf_src_stat_pages(SfSnapNode *dst, const SfPlanPage *pages, size_t n
  * differs, i.e. when it is live-dirty or when some node strictly below L owns
  * it. Four passes, in this order:
  *
- *   T leg  dst -> the dst-side stop: the first node from dst upward that owns p
- *          is what dst sees. The stop is L (empty leg whenever dst is on the
- *          active path), or an anchor ABOVE dst.
- *   A leg  START -> L: what dst sees sits at or above L, found by walking up
- *          from L — one Bloom test per level, a bsearch only where the filter
- *          says maybe. START is src, unless an anchor below dst shortens it.
- *   anchor 回锚 — an anchor is a skip-list hop: its divergence set already names
- *          every page written since, so the src -> anchor stretch costs
- *          |diverged| copies instead of being enumerated, each page's copy one
- *          anchor_prev hop away (one more per anchor level in between). What is
- *          left is the leg between the anchor and dst — the A leg for an anchor
- *          below dst (empty when dst IS the anchor: the pure R3 case), the T leg
- *          for one above it. sf_anchor_pick takes whichever candidate costs
- *          least, that one included, so an anchor only ever shortens the work.
+ * The walk starts either at src or, when that is cheaper, at some ANCHOR — the
+ * anchor layer answers "what does anchor X see" for every page X and the active
+ * node disagree on (the record under construction, then one delta per hop),
+ * with no enumeration of the nodes in between. Call the start point BASE and
+ * L2 = LCA(BASE, dst). Four passes, in this order:
+ *
+ *   T leg  dst -> L2: the first node from dst upward that owns p is what dst
+ *          sees, so this leg carries its own sources.
+ *   A leg  BASE -> L2: what dst sees sits at or above L2, found by walking up
+ *          from L2 — one Bloom test per level, a bsearch only where the filter
+ *          says maybe.
+ *   view   the anchor's copies for whatever the legs did not claim: a page
+ *          outside both legs is one BASE and dst agree on, so the view's answer
+ *          IS dst's. Nothing at all when BASE is src.
  *   dirty  live-dirty pages nothing else covered: both sides agree on the
  *          version, only RAM is wrong.
  *
@@ -981,11 +981,10 @@ static void sf_src_stat_pages(SfSnapNode *dst, const SfPlanPage *pages, size_t n
 typedef struct {
     size_t t_pages;       /* pages the dst-side leg claimed */
     size_t a_pages;       /* pages the src-side leg claimed */
-    size_t anchor_pages;  /* pages the anchor's divergence set claimed (R3) */
+    size_t anchor_pages;  /* pages the anchor view claimed */
     size_t dirty_pages;   /* live-dirty pages nothing else had already claimed */
     size_t enum_slots;    /* slot entries the two legs read out, before dedup */
     size_t up_steps;      /* R4: nodes the up-from-L walk tested */
-    size_t ap_steps;      /* R3: anchor_prev hops */
     SfPlanPage *scratch;  /* the applied page set, kept for the A2 source split */
     size_t n;
 } SfCrossStat;
@@ -1030,9 +1029,8 @@ static bool sf_cross_page(uint32_t p, uint8_t **host_out)
 static size_t sf_restore_apply_ram(SfSnapNode *dst, SfSnapNode *src,
                                    const SfRestorePlan *plan, SfCrossStat *st)
 {
-    SfSnapNode *L, *anchor, *t_stop, *a_start;
-    const uint32_t *diverged = NULL;
-    size_t n_diverged = 0, cost = 0, lca_cost = 0;
+    SfSnapNode *L, *L2, *anchor, *base, *a_near;
+    size_t cost = 0, lca_cost = 0, n_view = 0;
     SfPlanPage *scratch;
     size_t cap, ns = 0, nbits;
     SfCrossStat acc = {0};
@@ -1044,23 +1042,32 @@ static size_t sf_restore_apply_ram(SfSnapNode *dst, SfSnapNode *src,
     }
 
     L = sf_node_lca(src, dst);
-    /* Skip-list start point: the cheapest candidate (sf_anchor_pick). An anchor
-     * is always on the active root path, so having one means dst is too, i.e.
-     * L == dst. Below dst, its divergence set replaces src -> anchor and the A
-     * leg is anchor -> L (nothing at all when dst IS the anchor); above dst, the
-     * set replaces src -> anchor from the other side and the T leg dst -> anchor
-     * is what is left. No anchor: both legs, straight off the LCA. */
+    /* Start point: the cheapest candidate (sf_anchor_pick) — src itself, or an
+     * anchor on either side of dst, or on another branch entirely. */
     anchor = sf_anchor_pick(dst, src, L, &cost, &lca_cost);
-    t_stop = (anchor && anchor->depth < dst->depth) ? anchor : L;
-    a_start = anchor ? (t_stop == L ? anchor : L) : src;
-
-    cap = plan->n;
-    for (SfSnapNode *n = dst; n != t_stop; n = n->parent) { cap += n->ram.n_pages; }
-    for (SfSnapNode *n = a_start; n != L; n = n->parent) { cap += n->ram.n_pages; }
+    base = anchor ? anchor : src;
+    L2 = anchor ? sf_node_lca(anchor, dst) : L;
+    a_near = sf_anchor_nearest(dst);
     if (anchor) {
-        diverged = sf_anchor_diverged(anchor, &n_diverged);
-        cap += n_diverged;
+        /* Its store and its ancestors' may still be on disk only: the pick just
+         * made this node part of the restore. A tree that cannot open them is
+         * broken, and a quiet fall back to the plain walk would hide that. */
+        Error *err = NULL;
+
+        if (sf_snap_open_path(anchor, &err) < 0) {
+            error_report("sf: restore start point %u: %s", anchor->id,
+                         error_get_pretty(err));
+            abort();
+        }
     }
+    /* The view is built either way: with an anchor it sources the pages the
+     * legs do not claim, and without one it is still what the record under
+     * construction is rebuilt from at the end. */
+    n_view = sf_anchor_view_to(base == src ? a_near : anchor);
+
+    cap = plan->n + n_view;
+    for (SfSnapNode *n = dst; n != L2; n = n->parent) { cap += n->ram.n_pages; }
+    for (SfSnapNode *n = base; n != L2; n = n->parent) { cap += n->ram.n_pages; }
     scratch = g_new(SfPlanPage, cap ? cap : 1);
 
     /* ponytail: one bitmap_zero of the whole page space per cross restore
@@ -1073,10 +1080,10 @@ static size_t sf_restore_apply_ram(SfSnapNode *dst, SfSnapNode *src,
     }
     bitmap_zero(g_cross_seen, nbits);
 
-    /* dst side: dst -> the stop. First owner from dst upward IS what dst sees,
-     * so this leg carries its own sources. Empty unless dst is off the active
-     * path (no anchor then) or the start point is an anchor above dst. */
-    for (SfSnapNode *n = dst; n != t_stop; n = n->parent) {
+    /* dst side: dst -> L2. First owner from dst upward IS what dst sees, so
+     * this leg carries its own sources. Empty whenever dst is at or above the
+     * start point on one path. */
+    for (SfSnapNode *n = dst; n != L2; n = n->parent) {
         if (sf_node_inject_skipped(n)) {
             continue;   /* injection: this layer owns nothing, so it claims nothing */
         }
@@ -1093,17 +1100,20 @@ static size_t sf_restore_apply_ram(SfSnapNode *dst, SfSnapNode *src,
             scratch[ns].src = sf_slot_page(slot);
             ns++;
             acc.t_pages++;
+            /* Same pass, one more use: a page the view never named is one the
+             * old active node and the view's anchor agreed on, so the copy
+             * being displaced here is that anchor's — which is exactly what
+             * the record under construction wants for it. */
+            sf_anchor_view_note(p, sf_version_of(p).slot);
             sf_version_set(p, slot);
         }
     }
 
-    /* src side leg: the start -> L. Without an anchor that is the whole src -> L;
-     * with one below dst it is only anchor -> L, the rest being the divergence
-     * set; with one above dst it is empty. What dst sees is at or above L, so
-     * walk up from L. Both legs run BEFORE the divergence set: a page written in
-     * a stretch a leg walks is also in the set, and only the leg knows which
-     * copy dst sees — the set's anchor_prev chase stops at the anchor's. */
-    for (SfSnapNode *n = a_start; n != L; n = n->parent) {
+    /* src side leg: the start point -> L2. What dst sees is at or above L2, so
+     * walk up from L2. Both legs run BEFORE the view: a page written in a
+     * stretch a leg walks is also in the view, and only the leg knows which
+     * copy dst sees for it. */
+    for (SfSnapNode *n = base; n != L2; n = n->parent) {
         for (uint32_t i = 0; i < n->ram.n_pages; i++) {
             uint32_t p = sf_slot_page_of(n->ram.s0 + i);
             uint8_t *host;
@@ -1113,7 +1123,7 @@ static size_t sf_restore_apply_ram(SfSnapNode *dst, SfSnapNode *src,
             if (!sf_cross_page(p, &host) || !sf_cross_claim(p)) {
                 continue;
             }
-            v = sf_version_walk(L, p, &acc.up_steps);
+            v = sf_version_walk(L2, p, &acc.up_steps);
             sf_version_set(p, v.slot);
             scratch[ns].dst = host;
             scratch[ns].src = sf_slot_page(v.slot);
@@ -1123,21 +1133,23 @@ static size_t sf_restore_apply_ram(SfSnapNode *dst, SfSnapNode *src,
     }
 
     if (anchor) {
-        /* R3: the divergence set is exactly the pages written since the anchor;
-         * whatever the leg above did not claim, the anchor and dst agree on. */
-        for (size_t i = 0; i < n_diverged; i++) {
-            uint32_t p = diverged[i];
+        /* The view is exactly the pages the anchor and the old active node
+         * disagree on; whatever the legs did not claim, the anchor and dst
+         * agree on. */
+        const uint32_t *vp = sf_anchor_view_pages(&n_view);
+
+        for (size_t i = 0; i < n_view; i++) {
+            uint32_t p = vp[i], slot = sf_anchor_view_slot(p);
             uint8_t *host;
-            SfVersion v;
 
             if (!sf_cross_page(p, &host) || !sf_cross_claim(p)) {
                 continue;
             }
-            v = sf_version_at_or_above(p, anchor->depth, &acc.ap_steps);
             scratch[ns].dst = host;
-            scratch[ns].src = sf_slot_page(v.slot);
+            scratch[ns].src = sf_slot_page(slot);
             ns++;
             acc.anchor_pages++;
+            sf_version_set(p, slot);
         }
     }
 
@@ -1166,9 +1178,11 @@ static size_t sf_restore_apply_ram(SfSnapNode *dst, SfSnapNode *src,
         .anchor_pages = acc.anchor_pages, .enum_slots = acc.enum_slots,
         .cost = cost, .lca_cost = lca_cost,
     };
-    /* Anchors below dst (or off its path) are gone; the deepest surviving one
-     * keeps only the pages still diverged from it. */
-    sf_anchor_after_restore(dst);
+    /* versions[] is dst's baseline now, so carrying the view the rest of the
+     * way onto dst's own anchor turns it into the new record under
+     * construction: the pages dst still differs from that anchor on. */
+    sf_anchor_view_extend(base == src ? a_near : anchor, a_near);
+    sf_anchor_rebuild(dst, true);
     if (st) {
         acc.scratch = scratch;
         acc.n = ns;
@@ -1219,10 +1233,6 @@ int sf_snap_delta_restore(uint32_t dst_id, Error **errp)
     if (sf_snap_open_path(dst, errp) < 0) {
         return -1;
     }
-    if (sf_anchor_check_target(dst, errp) < 0) {
-        return -EPERM;
-    }
-
     sf_track_drain(dst == src ? SF_DRAIN_EVENT_NONE : SF_DRAIN_EVENT_JUMP,
                    src->id, dst->id);
     /* Resolve the live-dirty plan against the CURRENT baseline: that is the one
@@ -1700,16 +1710,13 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
                 hw_guest.aperf, hw_guest.mperf,
                 hw_rst.dram_fill, hw_rst.l3_fill, hw_rst.ccx_fill, mem_fields);
         if (src != dst) {
-            /* Cross-node accounting (plan 2026-08-29-03 §7). Its own line so
-             * the restore line above keeps the field set the read-out scripts
-             * parse. t/a = the two LCA legs (R4), anchor_pages = the divergence
-             * set (R3), dirty_only = live-dirty pages nothing else had, copied
+            /* Cross-node accounting. Its own line so the restore line above
+             * keeps the field set the read-out scripts parse. t/a = the two
+             * legs, anchor_pages = the anchor view, dirty_only = live-dirty pages nothing else had, copied
              * = after dedup, enum_slots = slot entries both legs read out
-             * before dedup, up_steps = nodes the up-from-L walk tested,
-             * ap_steps = anchor_prev hops. anchor = the anchor the walk
-             * actually started from (-1 = none, i.e. both legs enumerated);
-             * read from the read-out, since the restore has already degraded
-             * every anchor below dst. cand_cost = what that start point was
+             * before dedup, up_steps = nodes the up-from-L walk tested.
+             * anchor = the anchor the walk actually started from (-1 = none,
+             * i.e. both legs enumerated). cand_cost = what that start point was
              * estimated to cost in slot entries, lca_cost = what the plain LCA
              * walk would have cost — the two together say the pick was the
              * cheapest candidate and how much the anchor bought. */
@@ -1717,12 +1724,12 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
                     "sf-time: cross dst=%u src=%u lca_depth=%u anchor=%d "
                     "t_pages=%zu a_pages=%zu anchor_pages=%zu live_dirty=%zu "
                     "dirty_only=%zu copied=%zu enum_slots=%zu up_steps=%zu "
-                    "ap_steps=%zu cand_cost=%zu lca_cost=%zu\n",
+                    "cand_cost=%zu lca_cost=%zu\n",
                     dst->id, src->id, sf_node_lca(src, dst)->depth,
                     sf_restore_last_cross()->anchor_id,
                     cross.t_pages, cross.a_pages, cross.anchor_pages, plan->n,
                     cross.dirty_pages, cross.n, cross.enum_slots,
-                    cross.up_steps, cross.ap_steps,
+                    cross.up_steps,
                     sf_restore_last_cross()->cost,
                     sf_restore_last_cross()->lca_cost);
         }
@@ -1792,10 +1799,6 @@ int sf_snap_restore(uint32_t dst_id, const SfReplayDebug *debug, Error **errp)
     if (sf_snap_open_path(dst, errp) < 0) {
         return -1;
     }
-    if (sf_anchor_check_target(dst, errp) < 0) {
-        return -EPERM;
-    }
-
     sf_snap_restore_core(dst, (SfReplayDebug *)debug);
     sf_apply_clock_tail(dst);
     sf_snap_set_active_node(dst);
