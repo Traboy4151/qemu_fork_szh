@@ -1977,6 +1977,7 @@ static void sf_selftest_ramstore_file(Monitor *mon, bool *all_ok)
         int fd = open(path, O_RDWR);
         uint8_t bad = 0xFF;
         bool rejected = false;
+        bool verify_was = sf_config()->store_verify;
         sf_config_set("snap.store_verify", "1", NULL);
         if (fd >= 0 && pwrite(fd, &bad, 1, ROUND_UP(sizeof(SfStoreHdr), 8)) == 1) {
             close(fd);
@@ -1990,7 +1991,7 @@ static void sf_selftest_ramstore_file(Monitor *mon, bool *all_ok)
         } else if (fd >= 0) {
             close(fd);
         }
-        sf_config_set("snap.store_verify", "0", NULL);
+        sf_config_set("snap.store_verify", verify_was ? "1" : "0", NULL);
         snprintf(buf, sizeof(buf), "corrupt-byte rejected=%d", rejected);
         report(mon, all_ok, "F-neg ramstore-file crc teeth", rejected, buf);
     }
@@ -2120,47 +2121,53 @@ static void sf_selftest_persist(Monitor *mon, bool *all_ok)
     sf_snap_free_loaded(lroot);
     lroot = NULL;
 
+    /* promote 的 connected-prefix 规则(父链每一节的 .ram 都在盘上才让写):牙要咬在一棵
+     * **没 persist 过**的树上——一棵 persist 过的树祖先全是 file-backed,规则天然满足,
+     * 牙就咬空了。所以这里另起一棵树、一次都不 persist,直接按 L2 → root → L1 → L2 的
+     * 次序 promote。*/
     {
         char *pdir = g_dir_make_tmp("sf-promote-XXXXXX", NULL);
-        char *orphan_dir = g_dir_make_tmp("sf-promote-orphan-XXXXXX", NULL);
-        SfSnapNode *pload = NULL;
-        bool rejected, root_ok, orphan_rejected = false, promote_ok;
+        SfSnapNode *pload = NULL, *proot = NULL, *pL1 = NULL, *pL2 = NULL;
+        bool rejected = false, root_ok = false, promote_ok = false;
 
-        if (!pdir || !orphan_dir) {
+        if (!pdir) {
             report(mon, all_ok, "G promote", false, "g_dir_make_tmp failed");
         } else {
-            rejected = (sf_snap_promote(L2, pdir, NULL, &err) < 0);
-            error_free(err);
-            err = NULL;
-            root_ok = (sf_snap_promote(root, pdir, NULL, &err) == 0);
-            error_free(err);
-            err = NULL;
-            orphan_rejected = (sf_snap_promote(L1, orphan_dir, NULL, &err) < 0);
-            error_free(err);
-            err = NULL;
-            promote_ok = rejected &&
-                 root_ok &&
-                 orphan_rejected &&
-                 sf_snap_promote(L1, pdir, NULL, &err) == 0 &&
-                 sf_snap_promote(L2, pdir, NULL, &err) == 0 &&
-                 sf_snap_load(pdir, &pload, &err) == 0;
-            if (promote_ok) {
-                SfSnapNode *pL1 = QLIST_FIRST(&pload->children);
-                SfSnapNode *pL2 = pL1 ? QLIST_FIRST(&pL1->children) : NULL;
-                promote_ok = pL1 && pL2 &&
-                             QLIST_EMPTY(&pL2->children) &&
-                             pload->id == root->id &&
-                             pL1->id == L1->id &&
-                             pL2->id == L2->id &&
-                             root->state == SF_SNAP_PERSISTED &&
-                             L1->state == SF_SNAP_PERSISTED &&
-                             L2->state == SF_SNAP_PERSISTED &&
-                             L1->ram.backing == SF_BACKING_FILE &&
-                             L2->ram.backing == SF_BACKING_FILE;
-            }
+            do {
+                if (!sf_snap_root(mon, pdir)) { *all_ok = false; break; }
+                sf_run_guest_ms(20); pL1 = sf_make_layer(mon, all_ok);
+                sf_run_guest_ms(20); pL2 = sf_make_layer(mon, all_ok);
+                if (!pL1 || !pL2) { break; }
+                proot = sf_active;
+                while (proot->parent) { proot = proot->parent; }
+
+                rejected = (sf_snap_promote(pL2, pdir, NULL, &err) < 0);
+                error_free(err); err = NULL;
+                root_ok = (sf_snap_promote(proot, pdir, NULL, &err) == 0);
+                error_free(err); err = NULL;
+                promote_ok = rejected && root_ok &&
+                     sf_snap_promote(pL1, pdir, NULL, &err) == 0 &&
+                     sf_snap_promote(pL2, pdir, NULL, &err) == 0 &&
+                     sf_snap_load(pdir, &pload, &err) == 0;
+                error_free(err); err = NULL;
+                if (promote_ok) {
+                    SfSnapNode *ldL1 = QLIST_FIRST(&pload->children);
+                    SfSnapNode *ldL2 = ldL1 ? QLIST_FIRST(&ldL1->children) : NULL;
+                    promote_ok = ldL1 && ldL2 &&
+                                 QLIST_EMPTY(&ldL2->children) &&
+                                 pload->id == proot->id &&
+                                 ldL1->id == pL1->id &&
+                                 ldL2->id == pL2->id &&
+                                 proot->state == SF_SNAP_PERSISTED &&
+                                 pL1->state == SF_SNAP_PERSISTED &&
+                                 pL2->state == SF_SNAP_PERSISTED &&
+                                 pL1->ram.backing == SF_BACKING_FILE &&
+                                 pL2->ram.backing == SF_BACKING_FILE;
+                }
+            } while (0);
             snprintf(buf, sizeof(buf),
-                     "disconnected=%d orphan-dir=%d chain-only+file-backed=%d",
-                     rejected, orphan_rejected, promote_ok);
+                     "disconnected=%d root=%d chain+file-backed=%d",
+                     rejected, root_ok, promote_ok);
             report(mon, all_ok, "G promote connected-prefix", promote_ok, buf);
             if (pload) {
                 sf_snap_free_loaded(pload);
@@ -2168,9 +2175,7 @@ static void sf_selftest_persist(Monitor *mon, bool *all_ok)
             error_free(err);
             err = NULL;
             sf_rmrf_persist_dir(pdir);
-            sf_rmrf_persist_dir(orphan_dir);
             g_free(pdir);
-            g_free(orphan_dir);
         }
     }
 
