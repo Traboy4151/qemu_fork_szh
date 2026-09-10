@@ -139,10 +139,10 @@ out:
 
 static void sf_shm_save_exit(Notifier *n, void *unused)
 {
-    const char *dir = sf_config()->private_dir;
+    const char *dir = sf_config()->snap_dir;
 
     if (!dir[0]) {
-        error_report("sf-shm: shm.save is set but there is no snap.private_dir — "
+        error_report("sf-shm: shm.save is set but there is no snap.dir — "
                      "the temporary experiment zone was NOT saved");
         return;
     }

@@ -467,7 +467,7 @@ static void sf_gate_set_mask(uint32_t mask)
     sf_control_reply(SF_ST_OK, sf_config()->gate_mask);
 }
 
-/* ---- persist / promote to the configured private_dir (host-side disk ops;
+/* ---- persist / promote to the configured snap_dir (host-side disk ops;
  * guest stays parked). Shared by boundary + stopped dispatch. ---- */
 
 /* The read-only layers @dir sits on top of, or NULL when it IS the whole stack
@@ -489,7 +489,7 @@ static const char *sf_gate_ro_chain(const char *dir, Error **errp)
 static void sf_gate_do_persist(void)
 {
     const SfConfig *c = sf_config();
-    const char *dir = c->private_dir;
+    const char *dir = c->snap_dir;
     /* Layered when this run stands on read-only layers other than its own write dir:
      * persist only what this run minted, recording the chain under it (plan 04 §2.4,
      * generalized to a stack). */
@@ -527,7 +527,7 @@ static void sf_gate_do_persist(void)
 static void sf_gate_do_promote(const SfCtlCmd *cmd)
 {
     const SfConfig *c = sf_config();
-    const char *dir = c->private_dir;
+    const char *dir = c->snap_dir;
     Error *err = NULL;
     const char *ro_chain = sf_gate_ro_chain(dir, &err);
     SfSnapNode *node = cmd->has_id ? sf_node_find(cmd->id) : sf_active;
@@ -654,12 +654,12 @@ static bool sf_gate_boundary_cmd(const SfCtlCmd *cmd)
     }
 
     case SF_CTL_SNAPSHOT_PERSIST: {
-        /* Durable snapshot: build the node straight into private_dir + promote in
+        /* Durable snapshot: build the node straight into snap_dir + promote in
          * one pass (skips promote's 2nd copy). Works on the ROOT too: that path
          * promotes the already-file-backed RAM (zero-copy seal) plus its manifest
          * header / root.dev / nodes.log record (sf_snap_save_root). */
         const SfConfig *c = sf_config();
-        const char *dir = c->private_dir;
+        const char *dir = c->snap_dir;
         Error *err = NULL;
         const char *ro_chain = sf_gate_ro_chain(dir, &err);
         if (err) {
@@ -963,7 +963,7 @@ static void sf_gate_cold_start_cmd(const SfCtlCmd *cmd)
      * read callback may or may not hold the BQL depending on the dispatch path. */
     if (take_bql) { bql_lock(); }
     vm_stop(RUN_STATE_RESTORE_VM);
-    if (sf_cold_start(c->ro_dirs, c->private_dir, id, true, &err) < 0) {
+    if (sf_cold_start(c->ro_dirs, c->snap_dir, id, true, &err) < 0) {
         /* A worker exists to run this tree; there is no degraded mode to fall back
          * to. Answer first so the host reads a diagnosis instead of a closed pipe. */
         error_report("sf-cold: cold-start(node=%u) failed: %s", id,

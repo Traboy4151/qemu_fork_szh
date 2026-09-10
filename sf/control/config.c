@@ -181,10 +181,10 @@ static SfCfgItem sf_cfg_table[] = {
     /* ---- snap.*: snapshot / restore / cold-start. ---- */
     { .key = "snap.ro_dirs", .type = SF_T_STR, .def = "", .runtime = true,
       .dst = sf_cfg.ro_dirs, .cap = sizeof(sf_cfg.ro_dirs),
-      .help = "the read-only snapshot layers this run stands on, ':'-separated and BOTTOM FIRST (so a directory path may not contain ':'). The bottom one holds root.ram; each further one is an overlay grafted on the ones below it, e.g. an earlier run's private dir. All of them are read zero times over: everything this run mints goes to snap.private_dir. snap.private_dir may not be listed here — the write dir is not a read-only layer, and a run that names it in both is refused before the machine starts; single-dir mode (the tree that built itself) = give snap.private_dir only. Empty = none given here, and a cold-start then follows the chain snap.private_dir's own manifest records" },
-    { .key = "snap.private_dir", .type = SF_T_STR, .def = "", .runtime = true,
-      .dst = sf_cfg.private_dir, .cap = sizeof(sf_cfg.private_dir),
-      .help = "this worker's writable dir: persist/promote target, root.ram backing, shm.save output — everything that writes needs it" },
+      .help = "the ARCHIVED snapshot trees this run stands on, ':'-separated and BOTTOM FIRST (so a directory path may not contain ':'). The bottom one holds root.ram; each further one is an overlay grafted on the ones below it, e.g. a finished experiment's tree. All of them are read zero times over — a tree listed here is done being written, and everything this run mints goes to snap.dir. snap.dir may not be listed here: the write dir is not an archived tree, and a run that names it in both is refused before the machine starts; single-dir mode (the tree that built itself) = give snap.dir only. Empty = none given here, and a cold-start then follows the chain snap.dir's own manifest records" },
+    { .key = "snap.dir", .type = SF_T_STR, .def = "", .runtime = true,
+      .dst = sf_cfg.snap_dir, .cap = sizeof(sf_cfg.snap_dir),
+      .help = "THE tree of this experiment: persist/promote target, root.ram backing, shm.save output — everything that writes needs it. Writable, and every QEMU of this experiment writes this same one directory (nodes.log / tags.log are append-only, so concurrent promotes do not contend); those QEMUs must carry different vm.worker_id, which is what keeps their node ids apart" },
     { .key = "snap.cold_start_on_boot", .type = SF_T_BOOL, .def = "0", .runtime = false,
       .dst = &sf_cfg.cold_start_on_boot,
       .help = "1 = restore snap.initial_node instead of booting fresh, from a one-shot BH just after the machine starts (a few -kernel instructions run first and are then thrown away with the RAM). It also suppresses the fresh sf-shm setup: a worker's region comes back out of the store instead" },
@@ -193,7 +193,7 @@ static SfCfgItem sf_cfg_table[] = {
       .help = "node id the boot cold-start restores, and the fallback target of a host-driven `C` that carries no id (0 = the root a single-dir tree starts from)" },
     { .key = "snap.root_backing", .type = SF_T_ENUM, .def = "file", .runtime = false,
       .dst = &sf_cfg.root_backing, .vals = "file|anon",
-      .help = "root RAM shadow: file = <snap.private_dir>/root.ram, which makes that dir mandatory — a missing one is fatal at the FIRST snapshot, not at startup; anon = anonymous (debug: nothing to cold-start from, and persist then costs a full-RAM write)" },
+      .help = "root RAM shadow: file = <snap.dir>/root.ram, which makes that dir mandatory — a missing one is fatal at the FIRST snapshot, not at startup; anon = anonymous (debug: nothing to cold-start from, and persist then costs a full-RAM write)" },
     { .key = "snap.store_verify", .type = SF_T_BOOL, .def = "1", .runtime = true,
       .dst = &sf_cfg.store_verify,
       .help = "crc32c a diff store's payload when opening it (0 = magic/version/size only, for latency-sensitive runs). root.ram carries no checksum and is length-checked either way" },
@@ -276,7 +276,7 @@ static SfCfgItem sf_cfg_table[] = {
       .help = "tooth: seed BOTH memfds but skip the MAP_FIXED remap on both segments, so host writes cannot reach either guest page" },
     { .key = "shm.save", .type = SF_T_BOOL, .def = "0", .runtime = false,
       .dst = &sf_cfg.shm_save,
-      .help = "on the way out, write the temporary experiment zone (only that — the layout descriptor, the run parameters and the traffic zone must not cross time; the persistent segment rides the tree instead) back to <snap.private_dir>/shm.buf. With no private dir it merely reports that it did not: an exit hook must not abort" },
+      .help = "on the way out, write the temporary experiment zone (only that — the layout descriptor, the run parameters and the traffic zone must not cross time; the persistent segment rides the tree instead) back to <snap.dir>/shm.buf. With no snap.dir it merely reports that it did not: an exit hook must not abort" },
 
     /* ---- offer.*: the OFFER sink — bulk output handed from guest to host. ---- */
     { .key = "offer.dir", .type = SF_T_STR, .def = "", .runtime = true,

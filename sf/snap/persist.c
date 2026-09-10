@@ -7,7 +7,6 @@
 #include "qemu/crc32c.h"
 #include "qobject/qdict.h"
 #include "qobject/qlist.h"
-#include "qobject/qnum.h"
 #include "qobject/qstring.h"
 #include "qemu/error-report.h"
 #include "sf/snap/node.h"
@@ -47,7 +46,7 @@ uint64_t sf_promote_copy_bytes;
 
 /* Write a device stream (方案 B) to <dir>/<name> and fsync it. The fsync is the
  * commit-point ordering guarantee for promote: the .dev must be durable BEFORE
- * its nodes.log line is appended (snapshot-tree.md «promote:私有子树的渐进落盘»), otherwise a crash after
+ * its nodes.log line is appended (snapshot-tree.md「落盘布局」), otherwise a crash after
  * the (fsync'd) log append but before the .dev pages hit disk would leave the log
  * referencing a lost/short .dev → hard load failure. No-op when the node has no
  * stream (a diff whose capture was dropped, or capture failed): no file is written, the record's dev_len stays
@@ -134,8 +133,8 @@ static void sf_manifest_put_blocks(QDict *man)
  * mtime. Identity only: a content hash is a Tracer-side derivative computed from
  * the path when it wants one, not something the engine carries.
  *
- * "tags" — an opaque (tag → node id) table. The engine records what was claimed
- * and hands it back; it interprets no value.
+ * The (tag → node) table is NOT here: it lives in its own append-only tags.log, so
+ * several QEMUs writing one snap.dir never contend over this file.
  */
 
 /* Live save-state sections, in registration order, as "<idstr>/<instance>". This is
@@ -200,10 +199,17 @@ static QDict *sf_manifest_image(void)
     return img;
 }
 
-/* ---- the opaque tag table ---- */
+/* ---- the opaque (tag -> node) table ---- */
 
-/* node id -> tag, for every node this process minted while a tag stood claimed. */
-static GHashTable *sf_tags;      /* uint id -> char* (owned) */
+/* tag -> node id: this process's bindings plus everything tags.log brought in at load.
+ * Keyed by the tag because that is the unique side (git-tag semantics: a tag names
+ * exactly one node, a node may carry several names) — the uniqueness guard and the
+ * load-time duplicate check are then one lookup each.
+ * @sf_tags_unwritten holds the bindings whose tags.log line is not on disk yet: their
+ * node has not been promoted, and a tag line may never precede its node record. Both
+ * tables own their key strings. */
+static GHashTable *sf_tags;
+static GHashTable *sf_tags_unwritten;
 static char *sf_tag_pending;
 
 void sf_snap_tag_claim(const char *tag)
@@ -217,13 +223,32 @@ const char *sf_snap_tag_claimed(void)
     return sf_tag_pending;
 }
 
-/* Record @tag (ownership taken) against @id. The one write point of the table. */
-static void sf_snap_tag_put(uint32_t id, char *tag)
+bool sf_snap_tag_node(const char *tag, uint32_t *out)
+{
+    gpointer v;
+
+    if (!sf_tags || !g_hash_table_lookup_extended(sf_tags, tag, NULL, &v)) {
+        return false;
+    }
+    *out = GPOINTER_TO_UINT(v);
+    return true;
+}
+
+/* Record @tag against @id. @on_disk = its tags.log line is already there (the load
+ * side, or a caller that just appended it); otherwise the line waits for @id's
+ * promote. The one write point of the table. */
+static void sf_snap_tag_put(const char *tag, uint32_t id, bool on_disk)
 {
     if (!sf_tags) {
-        sf_tags = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
+        sf_tags = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+        sf_tags_unwritten = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                  g_free, NULL);
     }
-    g_hash_table_insert(sf_tags, GUINT_TO_POINTER(id), tag);
+    g_hash_table_insert(sf_tags, g_strdup(tag), GUINT_TO_POINTER(id));
+    if (!on_disk) {
+        g_hash_table_insert(sf_tags_unwritten, g_strdup(tag),
+                            GUINT_TO_POINTER(id));
+    }
 }
 
 void sf_snap_tag_bind(uint32_t id)
@@ -231,13 +256,189 @@ void sf_snap_tag_bind(uint32_t id)
     if (!sf_tag_pending) {
         return;
     }
-    sf_snap_tag_put(id, sf_tag_pending);
+    sf_snap_tag_put(sf_tag_pending, id, false);
+    g_free(sf_tag_pending);
     sf_tag_pending = NULL;   /* the claim was for the NEXT snapshot; it is spent */
 }
 
-const char *sf_snap_tag_of(uint32_t id)
+/*
+ * Tag bindings live in their own append-only log (<dir>/tags.log), one per line, so
+ * that a second QEMU promoting into the same snap.dir never rewrites a file another
+ * one is also writing — manifest.json holds no tag table.
+ *
+ * Line = "<id> <tag> <crc08x>\n" where <crc> = crc32c over the payload (the two
+ * fields up to the last space). A tag is an opaque byte string and may hold spaces or
+ * even a newline, so it is escaped into ONE whitespace-free token first: '\' -> "\\"
+ * and every byte outside printable ASCII -> "\xHH". The record then has the same shape
+ * as a node record — fixed token count, trailing crc — and both readers (here and
+ * Rust-side snaptree) just split it on spaces. Same durability discipline as
+ * nodes.log: one write + fsync, never rewritten, a truncated tail line dropped.
+ */
+#define SF_TAG_LOG_NAME "tags.log"
+
+static char *sf_tag_escape(const char *tag)
 {
-    return sf_tags ? g_hash_table_lookup(sf_tags, GUINT_TO_POINTER(id)) : NULL;
+    GString *s = g_string_new(NULL);
+    const unsigned char *p;
+
+    for (p = (const unsigned char *)tag; *p; p++) {
+        if (*p == '\\') {
+            g_string_append(s, "\\\\");
+        } else if (*p > 0x20 && *p < 0x7f) {
+            g_string_append_c(s, (char)*p);
+        } else {
+            g_string_append_printf(s, "\\x%02x", *p);
+        }
+    }
+    return g_string_free(s, FALSE);
+}
+
+/* Inverse of sf_tag_escape; NULL on a malformed escape. */
+static char *sf_tag_unescape(const char *tok)
+{
+    GString *s = g_string_new(NULL);
+    const char *p = tok;
+
+    while (*p) {
+        if (*p != '\\') {
+            g_string_append_c(s, *p++);
+        } else if (p[1] == '\\') {
+            g_string_append_c(s, '\\');
+            p += 2;
+        } else if (p[1] == 'x' && g_ascii_isxdigit(p[2]) && g_ascii_isxdigit(p[3])) {
+            g_string_append_c(s, (char)(g_ascii_xdigit_value(p[2]) * 16 +
+                                        g_ascii_xdigit_value(p[3])));
+            p += 4;
+        } else {
+            g_string_free(s, TRUE);
+            return NULL;
+        }
+    }
+    return g_string_free(s, FALSE);
+}
+
+/* Append one binding to <dir>/tags.log (O_APPEND + fsync = the commit point). */
+static int sf_tag_log_append(const char *dir, uint32_t id, const char *tag,
+                             Error **errp)
+{
+    g_autofree char *esc = sf_tag_escape(tag);
+    g_autofree char *payload = g_strdup_printf("%u %s", id, esc);
+    g_autofree char *line =
+        g_strdup_printf("%s %08x\n", payload,
+                        crc32c(0, (const uint8_t *)payload, strlen(payload)));
+    g_autofree char *path = g_build_filename(dir, SF_TAG_LOG_NAME, NULL);
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0600);
+    int ret = -1;
+
+    if (fd < 0) {
+        error_setg_errno(errp, errno, "sf_persist: open %s", path);
+        return -1;
+    }
+    if (sf_write_all(fd, line, strlen(line)) < 0) {
+        error_setg_errno(errp, errno, "sf_persist: append %s", path);
+    } else if (fsync(fd) < 0) {
+        error_setg_errno(errp, errno, "sf_persist: fsync %s", path);
+    } else {
+        ret = 0;
+    }
+    close(fd);
+    return ret;
+}
+
+/* Append the lines of every binding that was waiting on @id's promote. Called AFTER
+ * @id's node record is on disk, so a reader that sees a binding always finds its
+ * node. */
+static int sf_tag_log_flush(const char *dir, uint32_t id, Error **errp)
+{
+    GHashTableIter it;
+    gpointer k, v;
+
+    if (!sf_tags_unwritten) {
+        return 0;
+    }
+    g_hash_table_iter_init(&it, sf_tags_unwritten);
+    while (g_hash_table_iter_next(&it, &k, &v)) {
+        if (GPOINTER_TO_UINT(v) != id) {
+            continue;
+        }
+        if (sf_tag_log_append(dir, id, k, errp) < 0) {
+            return -1;
+        }
+        g_hash_table_iter_remove(&it);
+    }
+    return 0;
+}
+
+/* Parse one tags.log line (@len bytes, no '\n'): "<id> <esc_tag> <crc08x>". Returns
+ * the unescaped tag (caller frees) with *id set, or NULL when the line is malformed
+ * or fails its crc. The escaped tag holds no space, so the split is exact. */
+static char *sf_tag_record_parse(const char *line, size_t len, uint32_t *id)
+{
+    g_autofree char *copy = g_strndup(line, len);
+    g_auto(GStrv) tok = g_strsplit(copy, " ", 3);
+    size_t plen;
+    char *end;
+    uint64_t v;
+
+    if (g_strv_length(tok) != 3) {
+        return NULL;
+    }
+    plen = strlen(tok[0]) + 1 + strlen(tok[1]);
+    if (crc32c(0, (const uint8_t *)copy, plen) !=
+        (uint32_t)g_ascii_strtoull(tok[2], &end, 16) || *end) {
+        return NULL;
+    }
+    v = g_ascii_strtoull(tok[0], &end, 10);
+    if (*end || v > UINT32_MAX) {
+        return NULL;
+    }
+    *id = (uint32_t)v;
+    return sf_tag_unescape(tok[1]);
+}
+
+/* Read <dir>/tags.log into the process table. No file = this dir binds no tags (a
+ * tree that never used one, or a write domain on its first boot).
+ *
+ * The one invariant the table has is that a tag names exactly one node, so a tag
+ * found on two DIFFERENT ids stops the load naming the tag and both ids — a consumer
+ * that resolves it would otherwise silently get whichever line came last. The same
+ * binding twice is the idempotent case (a re-registration) and is absorbed. */
+static int sf_tag_log_load(const char *dir, Error **errp)
+{
+    g_autofree char *path = g_build_filename(dir, SF_TAG_LOG_NAME, NULL);
+    g_autofree gchar *buf = NULL;
+    gsize blen = 0;
+    const char *p;
+
+    if (!g_file_get_contents(path, &buf, &blen, NULL)) {
+        return 0;
+    }
+    for (p = buf; p < buf + blen; ) {
+        const char *nl = memchr(p, '\n', (size_t)(buf + blen - p));
+        size_t len = nl ? (size_t)(nl - p) : (size_t)(buf + blen - p);
+        uint32_t id = 0, bound;
+        g_autofree char *tag = sf_tag_record_parse(p, len, &id);
+
+        if (!tag) {
+            if (!nl) {
+                break;   /* a crash truncated the tail line — drop it */
+            }
+            error_setg(errp, "sf_snap_load: %s: malformed record", path);
+            return -1;
+        }
+        if (sf_snap_tag_node(tag, &bound) && bound != id) {
+            error_setg(errp, "sf_snap_load: %s: tag '%s' names node %u and node %u — "
+                       "a tag is a unique name for exactly one node", path, tag,
+                       bound, id);
+            return -1;
+        }
+        sf_snap_tag_put(tag, id, true);
+        if (!nl) {
+            break;
+        }
+        p = nl + 1;
+    }
+    return 0;
 }
 
 /* `sf_tag [<value> [node=<id>]]` — the registration seat, shared by HMP and
@@ -246,10 +447,11 @@ const char *sf_snap_tag_of(uint32_t id)
  *   <value>               claim it for the next node this process mints
  *   <value> node=<id>     register it onto a node that ALREADY exists
  * The last one is what an old tree needs: its nodes were minted by a run that is long
- * gone, so there is no "next" one to claim for — the entry goes into the table now and
- * reaches disk with the next manifest write (`sf_manifest update`). The id is checked
- * against the loaded tree rather than trusted: the table IS the answer to "which
- * snapshot", so an id naming no node would key the answer onto nothing.
+ * gone, so there is no "next" one to claim for. The id is checked against the loaded
+ * tree rather than trusted: the table IS the answer to "which snapshot", so an id
+ * naming no node would key the answer onto nothing. A node that is already on disk
+ * gets its tags.log line appended right here (into snap.dir, the one directory this
+ * run writes); one still only in memory waits for its promote.
  *
  * A tag is an opaque byte string and may contain spaces, so only the LAST word is
  * looked at for `node=` and everything before it is the tag — splitting on every
@@ -258,10 +460,8 @@ const char *sf_snap_tag_of(uint32_t id)
  * Git-tag semantics (人类拍板): a tag is a unique name for exactly one node; a node
  * may carry several names, a name never points at two nodes. Repointing a standing
  * name would silently rekey every consumer that resolves it, so registering a name
- * that already names a DIFFERENT node — in this process's table or in the loaded
- * tree's manifest — is refused; re-registering the same binding is idempotent. */
-static bool sf_snap_tag_bound(const char *tag, uint32_t *out);
-
+ * that already names a DIFFERENT node is refused; re-registering the same binding is
+ * idempotent and writes nothing. */
 bool sf_snap_tag_cmd(const char *args)
 {
     g_autofree char *dup = g_strdup(args ? args : "");
@@ -303,102 +503,37 @@ bool sf_snap_tag_cmd(const char *args)
     }
     {
         uint32_t bound;
-        if (sf_snap_tag_bound(v, &bound) && bound != (uint32_t)id) {
-            error_report("sf_tag: '%s' already names node %u — a tag is a unique "
-                         "name, repointing it would silently rekey every consumer; "
-                         "pick another tag", v, bound);
+        if (sf_snap_tag_node(v, &bound)) {
+            if (bound != (uint32_t)id) {
+                error_report("sf_tag: '%s' already names node %u — a tag is a unique "
+                             "name, repointing it would silently rekey every consumer; "
+                             "pick another tag", v, bound);
+                return false;
+            }
+            fprintf(stderr, "sf-tag: '%s' already names node %u\n", v, bound);
+            return true;
+        }
+    }
+    {
+        const SfSnapNode *n = sf_node_find((uint32_t)id);
+        bool on_disk = n->state == SF_SNAP_PERSISTED;
+        const char *dir = sf_config()->snap_dir;
+        Error *err = NULL;
+
+        if (on_disk && !dir[0]) {
+            error_report("sf_tag: node %u is already on disk, so the binding's home is "
+                         "<snap.dir>/" SF_TAG_LOG_NAME " — and snap.dir is not set",
+                         (uint32_t)id);
             return false;
         }
+        if (on_disk && sf_tag_log_append(dir, (uint32_t)id, v, &err) < 0) {
+            error_report_err(err);
+            return false;
+        }
+        sf_snap_tag_put(v, (uint32_t)id, on_disk);
     }
-    sf_snap_tag_put((uint32_t)id, g_strdup(v));
     fprintf(stderr, "sf-tag: '%s' registered onto node %u\n", v, (uint32_t)id);
     return true;
-}
-
-/* Read <dir>/manifest.json, or NULL if there is none / it is not an object.
- * Never errors: every peek below treats an unreadable manifest as "records nothing".
- * *hold receives the owning QObject; the caller unrefs it. */
-static QDict *sf_manifest_peek(const char *dir, QObject **hold)
-{
-    char *mpath = g_build_filename(dir, "manifest.json", NULL);
-    gchar *jstr = NULL;
-    gsize jlen = 0;
-    QObject *o = NULL;
-
-    if (g_file_get_contents(mpath, &jstr, &jlen, NULL)) {
-        o = qobject_from_json(jstr, NULL);
-        g_free(jstr);
-    }
-    g_free(mpath);
-    *hold = o;
-    return o ? qobject_to(QDict, o) : NULL;
-}
-
-/* The node @tag currently names: this process's table first, then the manifest of
- * the cold-loaded tree (a builder process has no cold-loaded tree — its dir is only
- * known at promote — so the disk half of the guard applies to workers, which is
- * where `node=` registration happens). True and *out set when a binding exists. */
-static bool sf_snap_tag_bound(const char *tag, uint32_t *out)
-{
-    if (sf_tags) {
-        GHashTableIter it;
-        gpointer k, val;
-
-        g_hash_table_iter_init(&it, sf_tags);
-        while (g_hash_table_iter_next(&it, &k, &val)) {
-            if (!g_strcmp0(val, tag)) {
-                *out = GPOINTER_TO_UINT(k);
-                return true;
-            }
-        }
-    }
-    if (sf_cold_loaded_tree()) {
-        QObject *hold = NULL;
-        QDict *man = sf_manifest_peek(sf_cold_loaded_tree(), &hold);
-        QDict *tags = man ? qobject_to(QDict, qdict_get(man, "tags")) : NULL;
-        QNum *n = tags ? qobject_to(QNum, qdict_get(tags, tag)) : NULL;
-        int64_t id;
-        bool found = n && qnum_get_try_int(n, &id);
-
-        if (found) {
-            *out = (uint32_t)id;
-        }
-        qobject_unref(hold);
-        return found;
-    }
-    return false;
-}
-
-/* The tag table to write into @dir: what is already recorded there, with this
- * process's bindings on top. The merge is what keeps a worker that promotes into a
- * dir it did not build from erasing that dir's tags when it rewrites the header. */
-static QDict *sf_manifest_tags(const char *dir)
-{
-    QDict *tags = qdict_new();
-    QObject *hold = NULL;
-    QDict *man = sf_manifest_peek(dir, &hold);
-    QDict *prev = man ? qobject_to(QDict, qdict_get(man, "tags")) : NULL;
-    GHashTableIter it;
-    gpointer k, v;
-
-    if (prev) {
-        const QDictEntry *e;
-        for (e = qdict_first(prev); e; e = qdict_next(prev, e)) {
-            QNum *n = qobject_to(QNum, qdict_entry_value(e));
-            int64_t id;
-            if (n && qnum_get_try_int(n, &id)) {
-                qdict_put_int(tags, qdict_entry_key(e), id);
-            }
-        }
-    }
-    qobject_unref(hold);
-    if (sf_tags) {
-        g_hash_table_iter_init(&it, sf_tags);
-        while (g_hash_table_iter_next(&it, &k, &v)) {
-            qdict_put_int(tags, (const char *)v, (int64_t)GPOINTER_TO_UINT(k));
-        }
-    }
-    return tags;
 }
 
 /*
@@ -517,7 +652,6 @@ static int sf_manifest_write_header(const char *dir, uint64_t root_ram_len,
      * which is exactly what the load side is told by their absence. */
     qdict_put(man, "machine", sf_manifest_machine());
     qdict_put(man, "image", sf_manifest_image());
-    qdict_put(man, "tags", sf_manifest_tags(dir));
     if (ro_chain) {
         g_auto(GStrv) layers = g_strsplit(ro_chain, ":", -1);
         QList *l = qlist_new();
@@ -557,8 +691,9 @@ static int sf_manifest_write_header(const char *dir, uint64_t root_ram_len,
  * Target = the dir the tree's self-description lives in (sf_cold_loaded_tree: the
  * bottom of the layer stack this process loaded) — never a layer stacked on top,
  * whose manifest only records the layers under it. Snapshot data is untouched: this
- * rewrites manifest.json and nothing else, atomically, merging the tag table already
- * on disk (sf_manifest_tags). The "image" group names the kernel/initrd of THIS run.
+ * rewrites manifest.json and nothing else, atomically. Tags are untouched — they live
+ * in tags.log and are registered with `sf_tag`. The "image" group names the
+ * kernel/initrd of THIS run.
  */
 bool sf_manifest_cmd(const char *args)
 {
@@ -582,7 +717,7 @@ bool sf_manifest_cmd(const char *args)
         return false;
     }
     fprintf(stderr, "sf-manifest: %s/manifest.json updated — machine + image of this "
-            "run, tags merged from disk\n", tree);
+            "run\n", tree);
     return true;
 }
 
@@ -826,12 +961,10 @@ int sf_snap_promote(SfSnapNode *node, const char *dir, const char *ro_chain,
     if (sf_node_log_append(dir, node, errp) < 0) {
         return -1;
     }
-    /* A tagged node has to reach the tag table, and the table lives in the header —
-     * which the root promote wrote before this node existed. Rewrite it (atomic
-     * tmp+rename, merging whatever the dir already records). Only tagged nodes pay:
-     * the header is otherwise stable and identical to what is already there. */
-    if (node->parent && sf_snap_tag_of(node->id) &&
-        sf_manifest_write_header(dir, sf_blocks_root_len(), ro_chain, errp) < 0) {
+    /* Its tag bindings go on disk after that record, never before: tags.log is
+     * append-only too, so a reader that reaches a binding always finds the node it
+     * names. Untagged nodes append nothing. */
+    if (sf_tag_log_flush(dir, node->id, errp) < 0) {
         return -1;
     }
     return 0;
@@ -900,10 +1033,37 @@ out:
     return ret;
 }
 
-static SfSnapNode *sf_load_node_rec(const SfNodeRec *rec, GHashTable *byid,
-                                    Error **errp)
+/* Which dir each loaded node's record came from, for the duplicate-id report. One
+ * cold start loads the whole stack — sf_snap_load takes the bottom layer and resets
+ * this, then each sf_snap_load_overlay adds its own layer on top. */
+static GHashTable *sf_node_origin;   /* uint id -> char* dir (owned) */
+
+static const char *sf_node_origin_of(uint32_t id)
 {
-    SfSnapNode *n = g_new0(SfSnapNode, 1);
+    const char *d = sf_node_origin ?
+        g_hash_table_lookup(sf_node_origin, GUINT_TO_POINTER(id)) : NULL;
+
+    return d ? d : "(a tree already in memory)";
+}
+
+static SfSnapNode *sf_load_node_rec(const SfNodeRec *rec, GHashTable *byid,
+                                    const char *dir, Error **errp)
+{
+    SfSnapNode *n;
+
+    /* Two records for one id would silently make the second shadow the first in the
+     * tree index, and every restore of that id would then land on whichever won.
+     * Under one shared snap.dir this is what a worker_id collision looks like: the
+     * id's high byte is vm.worker_id, so two QEMUs configured alike mint the same
+     * composite ids (node.h «Composite node id»). */
+    if (g_hash_table_contains(byid, GUINT_TO_POINTER(rec->id))) {
+        error_setg(errp, "sf_snap_load: node id %u appears twice — already loaded from "
+                   "%s, again in %s/" SF_NODE_LOG_NAME "; QEMUs sharing one snap.dir "
+                   "need different vm.worker_id (the id's high byte)",
+                   rec->id, sf_node_origin_of(rec->id), dir);
+        return NULL;
+    }
+    n = g_new0(SfSnapNode, 1);
 
     n->id = rec->id;
     sf_node_observe_id(n->id);
@@ -927,6 +1087,8 @@ static SfSnapNode *sf_load_node_rec(const SfNodeRec *rec, GHashTable *byid,
         QLIST_INSERT_HEAD(&parent->children, n, sibling);
     }
     g_hash_table_insert(byid, GUINT_TO_POINTER(n->id), n);
+    g_hash_table_insert(sf_node_origin, GUINT_TO_POINTER(n->id),
+                        g_strdup_printf("%s/" SF_NODE_LOG_NAME, dir));
     return n;
 }
 
@@ -1215,7 +1377,7 @@ static int sf_node_log_load(const char *dir, GHashTable *byid,
                        "record, not a crash tail)");
             goto out;
         }
-        n = sf_load_node_rec(&rec, byid, errp);
+        n = sf_load_node_rec(&rec, byid, dir, errp);
         if (!n) {
             goto out;
         }
@@ -1238,7 +1400,7 @@ static int sf_node_log_load(const char *dir, GHashTable *byid,
         bool crc_ok;
         if (sf_node_record_parse(p, (size_t)(buf + blen - p), &rec, &crc_ok) == 0
             && crc_ok) {
-            SfSnapNode *n = sf_load_node_rec(&rec, byid, errp);
+            SfSnapNode *n = sf_load_node_rec(&rec, byid, dir, errp);
             if (!n) {
                 goto out;
             }
@@ -1316,9 +1478,15 @@ int sf_snap_load(const char *dir, SfSnapNode **root_out, Error **errp)
         goto out;
     }
 
-    /* Nodes live in nodes.log now (append-only), not in manifest.json. */
+    /* Nodes live in nodes.log and tag bindings in tags.log (both append-only), not in
+     * manifest.json. This is the bottom of the stack, so the origin index starts here. */
+    if (sf_node_origin) {
+        g_hash_table_destroy(sf_node_origin);
+    }
+    sf_node_origin = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
     byid = g_hash_table_new(g_direct_hash, g_direct_equal);
-    if (sf_node_log_load(dir, byid, &root, true, errp) < 0) {
+    if (sf_node_log_load(dir, byid, &root, true, errp) < 0 ||
+        sf_tag_log_load(dir, errp) < 0) {
         goto out;
     }
     *root_out = root;
@@ -1348,9 +1516,9 @@ static void sf_index_tree(SfSnapNode *n, GHashTable *byid)
 /* Cold-start overlay: load this process' write domain from @dir and graft it onto
  * the already-loaded layer below, @base_root. The write domain's nodes resolve their
  * parent ids against that layer (or against an earlier node of their own), so the
- * layer below MUST be loaded first. Only nodes.log + nodes/<id>.{ram,dev} are read
- * here — the write domain's manifest is not needed (its blocks match live and its
- * 'ro_dirs' chain was already consumed to pick @base_root). */
+ * layer below MUST be loaded first. Only nodes.log + tags.log + nodes/<id>.{ram,dev}
+ * are read here — the write domain's manifest is not needed (its blocks match live and
+ * its 'ro_dirs' chain was already consumed to pick @base_root). */
 int sf_snap_load_overlay(const char *dir, SfSnapNode *base_root, Error **errp)
 {
     char *lpath = sf_node_log_path(dir);
@@ -1359,36 +1527,40 @@ int sf_snap_load_overlay(const char *dir, SfSnapNode *base_root, Error **errp)
     int ret;
 
     g_free(lpath);
-    /* An empty private_dir (no nodes.log) is the valid first-boot state: it is
-     * the worker's write target, not yet an overlay. No overlay to graft. */
+    /* An empty snap.dir (no nodes.log) is the valid first-boot state: it is
+     * the write target, not yet an overlay. No overlay to graft, but a tags.log can
+     * still be there (a binding registered onto a node in a layer below). */
     if (!has_log) {
-        return 0;
+        return sf_tag_log_load(dir, errp);
     }
     byid = g_hash_table_new(g_direct_hash, g_direct_equal);
     sf_index_tree(base_root, byid);
     ret = sf_node_log_load(dir, byid, NULL, false, errp);
+    if (ret == 0) {
+        ret = sf_tag_log_load(dir, errp);
+    }
     g_hash_table_destroy(byid);
     return ret;
 }
 
 /* The write dir may not also be one of the read-only layers: a run either stands on
- * layers below it, or is a single-dir tree (snap.private_dir only). Listing the write
+ * layers below it, or is a single-dir tree (snap.dir only). Listing the write
  * dir among the layers claims both at once. -EINVAL naming both keys when they
  * collide; 0 otherwise (either side empty = nothing to collide). */
-int sf_snap_check_layers(const char *ro_dirs, const char *private_dir, Error **errp)
+int sf_snap_check_layers(const char *ro_dirs, const char *snap_dir, Error **errp)
 {
     g_auto(GStrv) split = NULL;
 
-    if (!ro_dirs || !*ro_dirs || !private_dir || !*private_dir) {
+    if (!ro_dirs || !*ro_dirs || !snap_dir || !*snap_dir) {
         return 0;
     }
     split = g_strsplit(ro_dirs, ":", -1);
     for (char **p = split; *p; p++) {
-        if (**p && !strcmp(*p, private_dir)) {
-            error_setg(errp, "snap.private_dir %s is also listed in snap.ro_dirs %s — "
+        if (**p && !strcmp(*p, snap_dir)) {
+            error_setg(errp, "snap.dir %s is also listed in snap.ro_dirs %s — "
                        "the write dir is not a read-only layer. Single-dir mode = give "
-                       "snap.private_dir only, with no snap.ro_dirs",
-                       private_dir, ro_dirs);
+                       "snap.dir only, with no snap.ro_dirs",
+                       snap_dir, ro_dirs);
             return -EINVAL;
         }
     }

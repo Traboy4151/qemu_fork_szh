@@ -39,8 +39,8 @@ typedef enum {
     /* v2.1 letter swap: promote is the hot single-node op → lowercase; persist is
      * the low-frequency batch op → uppercase. Enum value IS the wire byte, so the
      * dispatch (by enum name) follows automatically. */
-    SF_CTL_PROMOTE  = 'p',   /* promote [arg=id/active] to private_dir; stay parked */
-    SF_CTL_PERSIST  = 'P',   /* persist tree to configured private_dir; stay parked */
+    SF_CTL_PROMOTE  = 'p',   /* promote [arg=id/active] to snap_dir; stay parked */
+    SF_CTL_PERSIST  = 'P',   /* persist tree to configured snap_dir; stay parked */
     /* Drop node [arg=id] and its whole subtree (sf_snap_delete: root, the active
      * node and its ancestors are refused). An experiment line releases the previous
      * example's branch with it so the tree does not grow with the example count

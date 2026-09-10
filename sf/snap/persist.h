@@ -2,15 +2,23 @@
  * sf/snap/persist — snapshot-tree persistence (T6, plan 07 §1/§2, 方案 B).
  * Serialize a tree to a directory and load it back:
  *   <dir>/manifest.json     version/page_size/blocks/root_ram_len + the tree's
- *                           self-description (machine shape / kernel+rootfs identity /
- *                           the opaque tag table; see persist.c). Header only —
- *                           NO nodes here. The NO_RESTORE region is NOT recorded:
- *                           its GPA is a compile-time constant and its size falls
- *                           from the store's shm.buf (sf_cold_rebuild_shm).
+ *                           self-description (machine shape / kernel+rootfs identity;
+ *                           see persist.c). Header only — NO nodes, NO tags here, and
+ *                           written only when the root lands in this dir. The
+ *                           NO_RESTORE region is NOT recorded: its GPA is a
+ *                           compile-time constant and its size falls from the store's
+ *                           shm.buf (sf_cold_rebuild_shm).
  *   <dir>/nodes.log         append-only node log, one record per line:
  *                           id(parent composite)/parent/kind/depth/kvm_tsc/
  *                           dev_len/dev_crc + trailing crc32c; load drops a
  *                           truncated tail line (snapshot-tree.md «root file-backed + seal»).
+ *   <dir>/tags.log          append-only (tag -> node) log, one binding per line:
+ *                           "<id> <tag> <crc08x>", the tag escaped into one
+ *                           whitespace-free token ('\' -> "\\", every byte outside
+ *                           printable ASCII -> "\xHH"). Same discipline as nodes.log
+ *                           (one write + fsync, never rewritten, truncated tail line
+ *                           dropped). A tag line is appended only after its node's
+ *                           record, so a reader that sees the binding finds the node.
  *   <dir>/root.ram          root full-RAM shadow, raw block-order平铺(no hdr)
  *   <dir>/root.dev          root device stream (stock vmstate; 方案 B), if kept
  *   <dir>/nodes/<id>.ram    each non-root diff store (SfRamStore FILE format)
@@ -68,10 +76,10 @@ int  sf_snap_promote(SfSnapNode *node, const char *dir, const char *ro_chain,
  * cold-start core maps root.ram as the root backing. */
 int  sf_snap_load(const char *dir, SfSnapNode **root_out, Error **errp);
 
-/* Cold-start overlay: load this process' write domain (snap.private_dir) from
+/* Cold-start overlay: load this process' write domain (snap.dir) from
  * @dir and graft it onto the already-loaded layer below, @base_root (its parent
- * ids resolve into that layer). Reads only nodes.log + nodes/<id>.{ram,dev};
- * the layer below must be loaded first. */
+ * ids resolve into that layer). Reads only nodes.log + tags.log +
+ * nodes/<id>.{ram,dev}; the layer below must be loaded first. */
 int  sf_snap_load_overlay(const char *dir, SfSnapNode *base_root, Error **errp);
 
 /* ---- the opaque (tag -> node) table (plan 2026-08-24-02 §2「不透明 (tag → 节点) 表」) ----
@@ -89,8 +97,10 @@ const char *sf_snap_tag_claimed(void);
  * stands. The binding reaches disk when that node is promoted. */
 void sf_snap_tag_bind(uint32_t id);
 
-/* The tag bound to @id by THIS process, or NULL. */
-const char *sf_snap_tag_of(uint32_t id);
+/* The node @tag names — this process's bindings and everything tags.log brought in at
+ * load. True and *out set when the tag is bound. The lookup goes this way round
+ * because a tag names exactly one node while a node may carry several names. */
+bool sf_snap_tag_node(const char *tag, uint32_t *out);
 
 /* `sf_tag [<value> [node=<id>]]`: the registration seat behind the HMP command and the
  * init.script line of the same name. No value reports the standing claim; a value
@@ -101,20 +111,20 @@ bool sf_snap_tag_cmd(const char *args);
 
 /* `sf_manifest update`: the seat behind the HMP command and the init.script line of
  * the same name. Rewrites the loaded tree's self-description (machine shape + image
- * identity, tag table merged from disk) to describe the machine now running it; false
- * when no tree is loaded (having reported why). See the definition for the argument. */
+ * identity) to describe the machine now running it; false when no tree is loaded
+ * (having reported why). See the definition for the argument. */
 bool sf_manifest_cmd(const char *args);
 
 /* The write dir may not also be one of the read-only layers: a run either stands on
- * layers below it and mints into its own dir, or is a single-dir tree (only
- * snap.private_dir given, no snap.ro_dirs). Listing the write dir among the read-only
+ * layers below it and mints into snap.dir, or snap.dir is a single-dir tree (only
+ * snap.dir given, no snap.ro_dirs). Listing the write dir among the read-only
  * layers claims both at once — "all of them are read zero times over" and "everything
  * this run mints goes here" cannot both hold of one directory. -EINVAL naming both
  * when they collide; 0 otherwise (either side empty = nothing to collide).
  *
  * @ro_dirs is the ':'-separated list as configured (snap.ro_dirs). Everything that
  * loads or writes a tree asks this, so the answer is one per run. */
-int sf_snap_check_layers(const char *ro_dirs, const char *private_dir, Error **errp);
+int sf_snap_check_layers(const char *ro_dirs, const char *snap_dir, Error **errp);
 
 /* Peek the read-only layer chain @dir's manifest records ('ro_dirs', bottom first),
  * or NULL if it records none (a self-contained single-dir tree). Newly-allocated

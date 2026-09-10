@@ -18,12 +18,12 @@
 #include "sf/control/gate.h"       /* sf_gate_resume_boundary / sf_restore_fail */
 #include "sf/perf/stacks.h"        /* sf_stacks_dump_window / sf_stacks_ident_flush */
 #include "sf/control/config.h"     /* sf_config: the tree dirs the artifact keys into */
-#include "sf/snap/persist.h"       /* sf_snap_tag_of: the auto-dump tag match */
+#include "sf/snap/persist.h"       /* sf_snap_tag_node: the auto-dump tag match */
 
 /* Enabled by one command (`sf_dump maps [tag=<value>]`, see dump.h): every artifact is
  * keyed to the snapshot it was taken at — <tree>/derived/<node>/maps, computed per dump
  * from the node the detour restores back to. g_tree is this process's own write domain
- * (snap.private_dir, see sf_dump_enable_tree below); g_auto_tag,
+ * (snap.dir, see sf_dump_enable_tree below); g_auto_tag,
  * when set, is the byte string a freshly minted node must carry for the dump to fire on
  * its own. */
 static char *g_tree;            /* this process's write domain: derived artifacts hang off it */
@@ -84,18 +84,20 @@ void sf_dump_request(uint32_t node_id)
 
 void sf_dump_tag_hint(uint32_t node_id)
 {
-    const char *tag;
+    uint32_t tagged;
 
     if (!g_auto_tag) {
         return;   /* no auto-dump asked for (fingerprint shape, or no `tag=`) */
     }
     /* Byte equality against the value the caller gave, and nothing else: the engine
-     * reads no meaning out of a tag and reserves no range (plan 2026-08-24-02 §1). */
-    tag = sf_snap_tag_of(node_id);
-    if (!tag || strcmp(tag, g_auto_tag)) {
+     * reads no meaning out of a tag and reserves no range (plan 2026-08-24-02 §1).
+     * Asked tag-first because that is the unique side — a node may carry several
+     * names, and only one of them has to be the one armed here. */
+    if (!sf_snap_tag_node(g_auto_tag, &tagged) || tagged != node_id) {
         return;
     }
-    fprintf(stderr, "sf-dump: node=%u carries tag '%s' — auto-dump\n", node_id, tag);
+    fprintf(stderr, "sf-dump: node=%u carries tag '%s' — auto-dump\n", node_id,
+            g_auto_tag);
     sf_dump_request(node_id);
 }
 
@@ -302,15 +304,15 @@ static Notifier sf_dump_exit_notifier = { .notify = sf_dump_exit_check };
 
 /* Tree-keyed enable (`sf_dump maps [tag=<value>]`): the artifact keys onto the node
  * the dump is taken at, so the only thing to settle now is WHICH tree — this process's
- * OWN write domain, snap.private_dir. A run carrying only snap.ro_dirs stands on those
+ * OWN write domain, snap.dir. A run carrying only snap.ro_dirs stands on those
  * layers read-only and writes nothing into them, so its dump is refused instead of
- * landing in somebody else's tree; single-dir (private_dir naming the same directory
+ * landing in somebody else's tree; single-dir (snap_dir naming the same directory
  * as the one read-only layer — the process that built the tree) writes there as usual.
  * @tag NULL = no auto-dump, the host asks with `D`. */
 static bool sf_dump_enable_tree(const char *tag)
 {
     const SfConfig *c = sf_config();
-    const char *tree = c->private_dir;
+    const char *tree = c->snap_dir;
 
     if (g_enabled) {
         error_report("sf-dump: the maps detour is already enabled");
@@ -321,10 +323,10 @@ static bool sf_dump_enable_tree(const char *tag)
                      ? "sf-dump: this run only has snap.ro_dirs — it stands on those layers "
                        "read-only and writes nothing into them, so a maps dump has nowhere "
                        "of its own to land <tree>/derived/<node>/maps. Give this process "
-                       "its own snap.private_dir"
+                       "its own snap.dir"
                      : "sf-dump: a tree-keyed maps dump needs a snapshot tree — the "
                        "artifact lands at <tree>/derived/<node>/maps, and "
-                       "snap.private_dir is not set");
+                       "snap.dir is not set");
         return false;
     }
     if (tag && !tag[0]) {

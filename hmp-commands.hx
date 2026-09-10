@@ -414,7 +414,7 @@ ERST
         .name       = "sf_tag",
         .args_type  = "args:S?",
         .params     = "[<value> [node=<id>]]",
-        .help       = "sf (tracer): claim an opaque tag for the next snapshot this process takes, or with node=<id> register it onto a snapshot that already exists; it lands in the tree manifest's (tag -> node) table. No value = show the standing claim",
+        .help       = "sf (tracer): claim an opaque tag for the next snapshot this process takes, or with node=<id> register it onto a snapshot that already exists; it lands in the tree's tags.log, one line per binding. No value = show the standing claim",
         .cmd        = hmp_sf_tag,
     },
 
@@ -422,7 +422,7 @@ ERST
         .name       = "sf_manifest",
         .args_type  = "args:S?",
         .params     = "update",
-        .help       = "sf (tracer): rewrite the loaded tree's self-description (machine shape + image identity, tags merged from disk) to describe the machine now running it; only at a stop inside a cold-started tree",
+        .help       = "sf (tracer): rewrite the loaded tree's self-description (machine shape + image identity) to describe the machine now running it; only at a stop inside a cold-started tree",
         .cmd        = hmp_sf_manifest,
     },
 

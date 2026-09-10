@@ -109,10 +109,10 @@ void sf_shm_publish_next_id(void);
  * error_report'ing (both callers — the exit hook and selftest 8 — want loud). */
 int sf_shm_save(const char *dir);
 
-/* Register the exit hook that runs sf_shm_save(sf_config()->private_dir) on the
+/* Register the exit hook that runs sf_shm_save(sf_config()->snap_dir) on the
  * way out (T3b hook ②). Opt-in via shm.save, default OFF, because
  * cold-start prefers a worker's own private copy over the base's: a worker that
- * saved on exit would hand the next run of the same private dir its own stale
+ * saved on exit would hand the next run of the same snap.dir its own stale
  * experiment zone, silently. Exactly the builder-class instances turn it on. */
 void sf_shm_save_on_exit(void);
 

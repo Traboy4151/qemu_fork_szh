@@ -46,7 +46,7 @@
 #include "sf/perf/stacks.h"   /* sf_stacks_ident_flush: identity cache is per-timeline */
 #include "sf/shm.h"
 #include "sf/snap/persist.h"   /* sf_snap_promote (op `S` durable snapshot) */
-#include "sf/control/config.h" /* sf_config: private_dir = the root backing dir */
+#include "sf/control/config.h" /* sf_config: snap_dir = the root backing dir */
 #include "sf/snap/tripwire.h"
 #include "sf/perf/hwcounters.h"   /* per-round guest/host hw counters (perf.restore_time) */
 #include "sf/sf.h"          /* sf_skip_tsc (defined here); sf_vcpu_stats */
@@ -451,15 +451,15 @@ int sf_snap_tracker_arm(SfSnapNode *active, Error **errp)
 /*
  * Where production puts the root's RAM. snap.root_backing picks the *kind* of
  * backing; the path is not separately configurable — it is always
- * <private_dir>/root.ram, since a root that outlives the process is only useful
+ * <snap_dir>/root.ram, since a root that outlives the process is only useful
  * where cold-start and the N-worker share look for it (snapshot-tree.md
  * «root file-backed + seal»).
  *
- *   file (default)  root RAM pwrite'd into <private_dir>/root.ram from creation
+ *   file (default)  root RAM pwrite'd into <snap_dir>/root.ram from creation
  *   anon            anonymous root backing; persist then costs one O(RAM) write
  *
  * anon is reachable, just slow — it is the debug path, not a fallback: with
- * `file` selected and no private_dir there is nothing to fall back *to*, so this
+ * `file` selected and no snap_dir there is nothing to fall back *to*, so this
  * stops rather than quietly producing a snapshot no worker can cold-start from.
  * Called from sf_snap_ram_root(), i.e. the first time a root is built — that is
  * the sole call site, so the stop lands at the first snapshot, not at startup.
@@ -469,15 +469,15 @@ const char *sf_root_backing_dir(void)
     if (sf_config()->root_backing == SF_ROOT_BACKING_ANON) {
         return NULL;
     }
-    if (!sf_config()->private_dir[0]) {
-        error_report("sf: snap.root_backing=file (the default) needs snap.private_dir — "
-                     "the root RAM lands in <private_dir>/root.ram.");
-        error_report("sf:   set -sf snap.private_dir=<dir>, or ask for "
+    if (!sf_config()->snap_dir[0]) {
+        error_report("sf: snap.root_backing=file (the default) needs snap.dir — "
+                     "the root RAM lands in <snap_dir>/root.ram.");
+        error_report("sf:   set -sf snap.dir=<dir>, or ask for "
                      "-sf snap.root_backing=anon explicitly (debug only: persist "
                      "then costs a full-RAM write).");
         exit(1);
     }
-    return sf_config()->private_dir;
+    return sf_config()->snap_dir;
 }
 
 /*
@@ -489,7 +489,7 @@ const char *sf_root_backing_dir(void)
  * @root_dir NULL ⇒ anonymous root backing; otherwise the root RAM is file-backed
  * at <root_dir>/root.ram from creation. Passed in rather than read from the
  * environment so the caller's policy is visible at the call site: production
- * resolves it from snap.root_backing + the configured private_dir (sf_snap_root),
+ * resolves it from snap.root_backing + the configured snap_dir (sf_snap_root),
  * the selftest passes a temp dir or NULL per case.
  */
 SfSnapNode *sf_snap_ram_root(const char *root_dir, Error **errp)

@@ -22,7 +22,7 @@
  * ENABLING is the `sf_dump maps [tag=<value>]` command (never issued = disabled).
  * maps is a property of the snapshot it was taken at, so the artifact is keyed there:
  * <tree>/derived/<node>/maps, where <tree> is this process's OWN write domain
- * (snap.private_dir — a run that only stands on somebody else's snap.ro_dirs writes
+ * (snap.dir — a run that only stands on somebody else's snap.ro_dirs writes
  * nothing into it and has its dump refused; a reader looks in the write domain first,
  * then down the read-only layers)
  * and <node> is the node the detour restores back to. `tag=`

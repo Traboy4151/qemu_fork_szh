@@ -275,15 +275,15 @@ static void sf_boot_cold_start_bh(void *opaque)
     Error *err = NULL;
     bool was_running = runstate_is_running();
 
-    if (c->ro_dirs[0] == '\0' && c->private_dir[0] == '\0') {
+    if (c->ro_dirs[0] == '\0' && c->snap_dir[0] == '\0') {
         error_report("sf-config: snap.cold_start_on_boot set but no "
-                     "snap.ro_dirs/snap.private_dir");
+                     "snap.ro_dirs/snap.dir");
         exit(1);
     }
     if (was_running) {
         vm_stop(RUN_STATE_RESTORE_VM);
     }
-    if (sf_cold_start(c->ro_dirs, c->private_dir, c->initial_node,
+    if (sf_cold_start(c->ro_dirs, c->snap_dir, c->initial_node,
                       true, &err) < 0) {
         error_report("sf-config: boot cold-start failed: %s",
                      error_get_pretty(err));
@@ -293,9 +293,9 @@ static void sf_boot_cold_start_bh(void *opaque)
      * re-established the region with a HEADER stamped from the config as loaded;
      * stamp the worker's own scale over it so real_sleep reads it. */
     sf_shm_stamp();
-    fprintf(stderr, "sf-config: boot cold-start ok ro=%s private=%s node=%u\n",
+    fprintf(stderr, "sf-config: boot cold-start ok ro=%s dir=%s node=%u\n",
             c->ro_dirs[0] ? c->ro_dirs : "(none)",
-            c->private_dir[0] ? c->private_dir : "(none)", c->initial_node);
+            c->snap_dir[0] ? c->snap_dir : "(none)", c->initial_node);
     if (was_running) {
         vm_start();
     }
@@ -381,7 +381,7 @@ static void sf_cp_machine_done(Notifier *n, void *unused)
     /* The write dir may not also be a read-only layer — refuse to run at all rather
      * than let one dir be both (the cold-start path and every persist/`S` read the
      * same pair). Here because it is true of the whole run, not of one command. */
-    if (sf_snap_check_layers(c->ro_dirs, c->private_dir, &err) < 0) {
+    if (sf_snap_check_layers(c->ro_dirs, c->snap_dir, &err) < 0) {
         error_report("sf-config: %s", error_get_pretty(err));
         exit(1);
     }

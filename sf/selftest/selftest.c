@@ -43,7 +43,7 @@
 #include "sf/vmstate_replay/replay.h"
 #include "sf/snap/node.h"
 #include "sf/snap/backing.h"   /* slots / versions / anchors */
-#include "sf/control/config.h"   /* sf_config_set: point snap.private_dir at a temp dir */
+#include "sf/control/config.h"   /* sf_config_set: point snap.dir at a temp dir */
 #include "sf/shm.h"
 #include "sf/snap/tripwire.h"
 #include "sf/snap/persist.h"
@@ -2264,7 +2264,7 @@ static void sf_selftest_persist(Monitor *mon, bool *all_ok)
     }
 
     /* G 崩溃尾行丢弃: 往 nodes.log 追加半行(无换行)模拟 crash mid-append,load
-     * 必须丢弃残缺尾行、其余节点完好(snapshot-tree.md «promote:私有子树的渐进落盘»)。 */
+     * 必须丢弃残缺尾行、其余节点完好(snapshot-tree.md「落盘布局」)。 */
     {
         char *cdir = g_dir_make_tmp("sf-crash-XXXXXX", NULL);
         if (!cdir) {
@@ -2480,7 +2480,7 @@ out:
  * non-zero worker, branch a PRIVATE layer P1 off C1 and persist it as a layer on top
  * (ro_chain = that dir). A cold-start given BOTH must graft P1 onto the loaded base
  * tree and restore P1's exact RAM.
- * Teeth: (a) the private dir must NOT hold the layer below it (no root.ram, no C1.ram)
+ * Teeth: (a) the write dir must NOT hold the layer below it (no root.ram, no C1.ram)
  * — proves the skip; (b) a private id that was never persisted is rejected.
  */
 static void sf_selftest_cold_start_layered(Monitor *mon, bool *all_ok)
@@ -2552,7 +2552,7 @@ static void sf_selftest_cold_start_layered(Monitor *mon, bool *all_ok)
         goto out;
     }
 
-    /* Teeth (a): the layer below must not have been copied into private_dir. */
+    /* Teeth (a): the layer below must not have been copied into snap_dir. */
     {
         char cname[32];
         p_root = g_build_filename(pdir, "root.ram", NULL);
@@ -2685,20 +2685,20 @@ static void sf_selftest_durable_snapshot(Monitor *mon, bool *all_ok)
      * the two promotes below fail with "parent 0 is not persisted", and the
      * PERSISTED assertion right here fails first. */
     /* This one goes through the production path, which takes its root backing
-     * dir from the live config (snap.root_backing=file ⇒ <private_dir>/root.ram),
-     * so point private_dir at the temp dir for the duration. */
-    if (sf_config_set("snap.private_dir", dir, &err) < 0) {
+     * dir from the live config (snap.root_backing=file ⇒ <snap_dir>/root.ram),
+     * so point snap_dir at the temp dir for the duration. */
+    if (sf_config_set("snap.dir", dir, &err) < 0) {
         report(mon, all_ok, "S durable-snapshot root-via-S", false,
                error_get_pretty(err));
         error_free(err); goto out;
     }
     if (sf_snap_save_root(dir, NULL, &err) < 0) {
-        sf_config_set("snap.private_dir", "", NULL);
+        sf_config_set("snap.dir", "", NULL);
         report(mon, all_ok, "S durable-snapshot root-via-S", false,
                error_get_pretty(err));
         error_free(err); goto out;
     }
-    sf_config_set("snap.private_dir", "", NULL);
+    sf_config_set("snap.dir", "", NULL);
     root = sf_active;
     if (!root || root->state != SF_SNAP_PERSISTED) {
         report(mon, all_ok, "S durable-snapshot root-via-S", false,

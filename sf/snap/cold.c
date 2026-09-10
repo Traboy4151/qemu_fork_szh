@@ -235,7 +235,7 @@ const char *sf_cold_loaded_tree(void)
     return sf_cold_tree;
 }
 
-int sf_cold_start(const char *ro_dirs, const char *private_dir,
+int sf_cold_start(const char *ro_dirs, const char *snap_dir,
                   uint32_t dst_id, bool skip_checkpoint_outl, Error **errp)
 {
     SfSnapNode *loaded = NULL;
@@ -251,12 +251,12 @@ int sf_cold_start(const char *ro_dirs, const char *private_dir,
 
     /*
      * Build the layer stack, bottom first. @ro_dirs names it outright; with only a
-     * private_dir the stack is whatever chain its manifest records (empty = the dir
+     * snap_dir the stack is whatever chain its manifest records (empty = the dir
      * is a self-contained single-dir tree and is its own bottom layer). The write dir
      * goes on top; listing it among the layers is refused outright below, so
      * single-dir mode means giving the write dir alone.
      */
-    if (sf_snap_check_layers(ro_dirs, private_dir, errp) < 0) {
+    if (sf_snap_check_layers(ro_dirs, snap_dir, errp) < 0) {
         return -EINVAL;
     }
     dirs = g_ptr_array_new();
@@ -267,13 +267,13 @@ int sf_cold_start(const char *ro_dirs, const char *private_dir,
                 g_ptr_array_add(dirs, *p);
             }
         }
-    } else if (private_dir && *private_dir) {
-        chain = sf_snap_read_ro_chain(private_dir);
+    } else if (snap_dir && *snap_dir) {
+        chain = sf_snap_read_ro_chain(snap_dir);
         for (char **p = chain ? chain : NULL; p && *p; p++) {
             g_ptr_array_add(dirs, *p);
         }
         if (dirs->len == 0) {
-            g_ptr_array_add(dirs, (gpointer)private_dir);
+            g_ptr_array_add(dirs, (gpointer)snap_dir);
         }
     }
     if (dirs->len == 0) {
@@ -281,13 +281,13 @@ int sf_cold_start(const char *ro_dirs, const char *private_dir,
         return -EINVAL;
     }
     n_ro = dirs->len;
-    if (private_dir && *private_dir) {
+    if (snap_dir && *snap_dir) {
         bool is_layer = false;
         for (size_t i = 0; i < n_ro; i++) {
-            is_layer |= !strcmp(g_ptr_array_index(dirs, i), private_dir);
+            is_layer |= !strcmp(g_ptr_array_index(dirs, i), snap_dir);
         }
         if (!is_layer) {
-            g_ptr_array_add(dirs, (gpointer)private_dir);
+            g_ptr_array_add(dirs, (gpointer)snap_dir);
         }
     }
     layers = (const char *const *)dirs->pdata;
@@ -325,7 +325,7 @@ int sf_cold_start(const char *ro_dirs, const char *private_dir,
     /* Graft the layers above the bottom one, bottom-up: each node's parent id must
      * already be in the tree when its own record is read, and a layer only ever
      * branches off the layers below it. The write dir is the last of them — a re-used
-     * private dir brings its own nodes back the same way. Restore targets may sit in
+     * snap.dir brings its own nodes back the same way. Restore targets may sit in
      * any layer, so all of them are in before the lookup below. */
     for (size_t i = 1; i < dirs->len; i++) {
         if (sf_snap_load_overlay(layers[i], loaded, errp) < 0) {
