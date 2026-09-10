@@ -36,6 +36,24 @@ typedef enum {
     SF_CTL_SNAPSHOT_PERSIST = 'S', /* save here straight to disk (durable, non-root);
                                     * skips promote's 2nd copy. stay parked; reply s <id> */
     SF_CTL_RESTORE  = 'r',   /* restore [arg=id, 0xFFFFFFFF=active] + resume */
+    /* **Pure restore**: restore [arg=id, 0xFFFFFFFF=active] and STAY at that node —
+     * the vcpu parks on the boundary that node's snapshot was taken at, having
+     * executed nothing since, and the reply is a bare 'c'. So `R` lands where `s`/`S`
+     * and cold-start land (SF_CS_PARKED_SNAPSHOT), and `X`/`D`/`s`/`S`/`p` are legal
+     * right after it.
+     *
+     * The difference from `r` is only the close: `r` restores and RESUMES, so its 'c'
+     * is the NEXT boundary and the guest has run one stretch by the time the host
+     * hears back (that is what a restore hot loop wants). `R` hands the node back
+     * untouched, which is what a host that wants to inspect or branch there wants —
+     * an orchestrator putting a worker back on a parent node before it runs the next
+     * child does not want to spend a guest stretch getting there
+     * (`sf_controller::tree`, plan 2026-09-10-01「回到节点的停位统一为 P+0」).
+     *
+     * Only at a parked boundary. A mid-flight timeout stop is refused
+     * (invalid-state): there is no parked vcpu to hand the node to, and resuming from
+     * there needs the outl-skip dance that only makes sense for `r`. */
+    SF_CTL_RESTORE_PARK = 'R',
     /* v2.1 letter swap: promote is the hot single-node op → lowercase; persist is
      * the low-frequency batch op → uppercase. Enum value IS the wire byte, so the
      * dispatch (by enum name) follows automatically. */

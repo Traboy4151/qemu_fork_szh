@@ -73,6 +73,7 @@ static void sf_ctl_decode(const uint8_t *frame, SfCtlCmd *c)
     case SF_CTL_SNAPSHOT:
     case SF_CTL_SNAPSHOT_PERSIST:
     case SF_CTL_RESTORE:
+    case SF_CTL_RESTORE_PARK:
     case SF_CTL_PERSIST:
     case SF_CTL_PROMOTE:
     case SF_CTL_DELETE:

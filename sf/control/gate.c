@@ -740,6 +740,45 @@ static bool sf_gate_boundary_cmd(const SfCtlCmd *cmd)
         return true;
     }
 
+    case SF_CTL_RESTORE_PARK: {
+        /* Pure restore (sf/control/channel.h): same engine call as `r`, the other
+         * close — park ON the node instead of resuming off it. Everything that makes
+         * this legal is already proven by the two existing restore-then-park sites:
+         * the exec detour's close (sf_exec_park_back) and cold-start
+         * (sf_gate_cold_park). Both park the vcpu on the restored node's outl and
+         * send that park's frame BY HAND, because a restore is not a boundary
+         * crossing and nothing else would announce the stop. This does the same.
+         *
+         * Why the pending PIO survives: the vcpu is parked INSIDE the checkpoint
+         * outl's PIO exit, and the restore pushed the node's CPU state (so the RIP is
+         * that node's outl, same instruction). A later `c` resumes and KVM's
+         * complete_fast_pio_out retires it — exactly the path `r` and every exec
+         * detour close already take. (The mid-flight timeout stop has no pending PIO,
+         * which is why THAT state needs sf_kvm_skip_checkpoint_outl and why `R` is
+         * refused there — see sf_gate_stopped_cmd.) */
+        uint32_t id = cmd->has_id ? cmd->id : (sf_active ? sf_active->id : 0);
+        if (!sf_snap_have_snapshot()) {
+            return sf_restore_fail(id, "no snapshot");
+        }
+        Error *err = NULL;
+        bql_lock();
+        int r = sf_snap_restore(id, NULL, &err);
+        bql_unlock();
+        if (r < 0) {
+            fprintf(stderr, "sf-gate: pure restore %u failed: %s\n",
+                    id, error_get_pretty(err));
+            error_free(err);
+            return sf_restore_fail(id, "restore engine error");
+        }
+        /* Intent NOP: no guest asked for this stop (same as cold-start's park), so a
+         * later bare `c` is free. The site is the one the restore landed on — the
+         * vcpu now sits on that node's outl and %ecx still carries its site id. */
+        sf_gate_guest_intent = SF_CP_NOP;
+        sf_gate_park_boundary(SF_CS_PARKED_SNAPSHOT, SF_ST_CHECKPOINT,
+                              sf_gate_cp_payload(SF_CP_NOP, sf_cp_guest_site()));
+        return false;
+    }
+
     case SF_CTL_DUMP: {
         /* The dump detour, host-driven (sf/dump.h). Accepted ONLY at
          * PARKED_SNAPSHOT: everywhere else there is no node to come back to, so the
@@ -1073,9 +1112,15 @@ void sf_gate_stopped_cmd(const SfCtlCmd *cmd)
         sf_control_reply(SF_ST_ERROR, SF_ERR_INVALID_STATE);
         break;
 
+    case SF_CTL_RESTORE_PARK:
     case SF_CTL_DUMP:
     case SF_CTL_EXEC:
-        /* Same reason, one step further: a mid-flight timeout stop is not at a node,
+        /* `R` joins these two for the same reason plus one of its own: a timeout stop
+         * has no parked vcpu to hand the restored node to, and it is the one state
+         * where a resume needs the outl skip (see sf_gate_stopped_resume) — which is
+         * `r`'s business, not a stop-at-the-node's. Use `r` from here.
+         *
+         * Same reason, one step further: a mid-flight timeout stop is not at a node,
          * so there is nothing to restore the guest back to after the dump. `S` joins
          * the case above for the same reason it always should have: it is a known verb
          * in the wrong state, and answering 'bad-command' points the reader at the
