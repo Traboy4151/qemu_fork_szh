@@ -204,11 +204,15 @@ static QDict *sf_manifest_image(void)
 /* ---- what has been read out of each layer ------------------------------- */
 
 /*
- * Every directory this process has loaded a tree out of, bottom layer first, with
- * how far each of its two append-only logs has been consumed. Both logs are shared
- * with whatever other QEMU writes the same snap.dir, so what is new is exactly the
- * bytes past these offsets — which is what sf_snap_find_refresh continues from, and
- * what makes a refresh cost O(new records) instead of O(tree).
+ * Every directory this process reads or writes a tree in, bottom layer first, with
+ * how far each of its append-only logs has been consumed. Loading a stack registers
+ * it bottom-up (sf_snap_load / sf_snap_load_overlay); a process that minted its own
+ * tree instead of loading one registers its snap.dir on its first committed record
+ * (sf_layer_note_writer), so creator and cold-starter reach equally far into a
+ * co-written tree. The logs are shared with whatever other QEMU writes the same
+ * snap.dir, so what is new is exactly the bytes past these offsets — which is what
+ * sf_snap_find_refresh continues from, and what makes a refresh cost O(new records)
+ * instead of O(tree).
  *
  * A record counts as consumed only once its terminating newline is there: a writer
  * appends the whole line in one write, so an unterminated tail is either a crash
@@ -226,7 +230,14 @@ typedef struct SfLayer {
  * whole log, and adding the next layer must not move it. */
 static GPtrArray *sf_layers;
 
-/* The record for @dir, created (offsets 0) the first time this process reads it. */
+/* Which dir each loaded node's record came from, for the duplicate-id report. One
+ * cold start loads the whole stack — sf_snap_load takes the bottom layer and resets
+ * this, then each sf_snap_load_overlay adds its own layer on top; a process that
+ * minted its tree gets the table from sf_layer_note_writer instead. */
+static GHashTable *sf_node_origin;   /* uint id -> char* dir (owned) */
+
+/* The record for @dir, created (offsets 0) the first time this process reads or
+ * writes it. */
 static SfLayer *sf_layer_get(const char *dir)
 {
     SfLayer *l;
@@ -244,6 +255,30 @@ static SfLayer *sf_layer_get(const char *dir)
     l->dir = g_strdup(dir);
     g_ptr_array_add(sf_layers, l);
     return l;
+}
+
+/*
+ * This process has just committed a record into @dir, so from now on it is one of the
+ * writers of that shared log — register the layer (offsets 0) so a later refresh reads
+ * what the OTHER writers append to it.
+ *
+ * Without this, a process that MINTED the tree instead of loading it (root promote into
+ * a fresh snap.dir; it never runs sf_snap_load / sf_snap_load_overlay) has no layer at
+ * all, and sf_snap_find_refresh answers "no such node" for every node another QEMU
+ * mints — the creator and the cold-starters would not have the same reach into one
+ * co-written tree.
+ *
+ * Offsets start at 0 on purpose: the refresh then re-reads this process' OWN lines too,
+ * and each of those takes the known-id-without-origin path in sf_load_node_rec (a tag or
+ * anchor line of its own is likewise absorbed as the idempotent case). No second rule.
+ */
+static void sf_layer_note_writer(const char *dir)
+{
+    if (!sf_node_origin) {
+        sf_node_origin = g_hash_table_new_full(g_direct_hash, g_direct_equal,
+                                               NULL, g_free);
+    }
+    sf_layer_get(dir);
 }
 
 /* A cold start loads a whole stack from the bottom up, so sf_snap_load resets the
@@ -901,6 +936,7 @@ static int sf_node_log_append(const char *dir, const SfSnapNode *n, Error **errp
         error_setg_errno(errp, errno, "sf_persist: fsync %s", path);
         goto out;
     }
+    sf_layer_note_writer(dir);
     ret = 0;
 out:
     if (fd >= 0) {
@@ -1324,11 +1360,6 @@ out:
     g_free(copy);
     return ret;
 }
-
-/* Which dir each loaded node's record came from, for the duplicate-id report. One
- * cold start loads the whole stack — sf_snap_load takes the bottom layer and resets
- * this, then each sf_snap_load_overlay adds its own layer on top. */
-static GHashTable *sf_node_origin;   /* uint id -> char* dir (owned) */
 
 static const char *sf_node_origin_of(uint32_t id)
 {
