@@ -259,8 +259,6 @@ typedef struct SfAnchorItem {
  * -EPERM when it would SPLIT the layer, i.e. when an existing anchor below it
  * would have to be re-parented — the layer only ever grows downward today. */
 int    sf_anchor_declare(uint32_t node_id, Error **errp);
-size_t sf_anchor_count(void);
-bool   sf_anchor_is(const SfSnapNode *n);
 /* The deepest anchor at or above @n — the tree root when there is none. */
 SfSnapNode *sf_anchor_nearest(SfSnapNode *n);
 /* @a's delta, read off disk on first ask. NULL when @a is not an anchor (the

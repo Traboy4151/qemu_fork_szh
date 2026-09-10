@@ -775,16 +775,6 @@ static SfAnchorRec *sf_anchor_rec(uint32_t id)
                      : NULL;
 }
 
-bool sf_anchor_is(const SfSnapNode *n)
-{
-    return n && n->parent && sf_anchor_rec(n->id) != NULL;
-}
-
-size_t sf_anchor_count(void)
-{
-    return g_anchors ? g_hash_table_size(g_anchors) : 0;
-}
-
 SfSnapNode *sf_anchor_nearest(SfSnapNode *n)
 {
     for (; n && n->parent; n = n->parent) {
