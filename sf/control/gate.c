@@ -35,7 +35,7 @@
 #include "sf/control/channel.h"   /* sf_control_reply */
 #include "sf/control/config.h"    /* sf_config: default gate/timeout */
 #include "sf/control/gate.h"
-#include "sf/dump.h"              /* sf_dump_enabled / sf_dump_request / sf_dump_tag_hint */
+#include "sf/dump.h"              /* sf_dump_enabled / sf_dump_request / sf_dump_site_hint */
 #include "sf/offer.h"              /* sf_offer_boundary: SF_CP_OFFER (the 5th intent) */
 #include "sf/exec.h"               /* sf_exec_in_flight / sf_exec_park_back: the exec detour */
 #include "sf/perf/stacks.h"        /* trigger enable mask: the verb `m` */
@@ -645,10 +645,10 @@ static bool sf_gate_boundary_cmd(const SfCtlCmd *cmd)
         bql_lock();
         sf_checkpoint_snapshot();
         bql_unlock();
-        /* Tree-keyed auto-dump if this node carries the asked-for tag (dump.h).
+        /* Auto-dump if this boundary's landing site is the one `site=` armed (dump.h).
          * The window opens here and the guest answers it on the next resume, so the
          * host reads the same frames it always did. */
-        sf_dump_tag_hint(sf_active ? sf_active->id : 0);
+        sf_dump_site_hint(sf_active ? sf_active->id : 0);
         sf_gate_park_boundary(SF_CS_PARKED_SNAPSHOT, SF_ST_SNAPSHOT,
                               sf_active ? sf_active->id : 0);
         return false;
@@ -700,7 +700,7 @@ static bool sf_gate_boundary_cmd(const SfCtlCmd *cmd)
             sf_control_reply(SF_ST_ERROR, SF_ERR_PERSIST_FAILED);
             return false;
         }
-        sf_dump_tag_hint(sf_active ? sf_active->id : 0);   /* same as `s` above */
+        sf_dump_site_hint(sf_active ? sf_active->id : 0);   /* same as `s` above */
         sf_gate_park_boundary(SF_CS_PARKED_SNAPSHOT, SF_ST_SNAPSHOT,
                               sf_active ? sf_active->id : 0);
         return false;

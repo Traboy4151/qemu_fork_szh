@@ -46,8 +46,8 @@
 #include "sf/shm.h"            /* sf_shm_setup / sf_shm_stamp / sf_shm_publish_next_id */
 #include "sf/track/tracker.h"  /* sf_track_validate + arena presetup at startup */
 #include "sf/perf/stacks.h"    /* sf_stacks_triggers_apply / perf marks */
-#include "sf/dump.h"           /* sf_dump_tag_hint */
 #include "sf/exec.h"           /* sf_exec_init: the exec detour's exit check */
+#include "sf/dump.h"           /* sf_dump_site_hint / OFFER routing into the detour */
 
 /* sf_cp reply readback for the standalone (TCG) path: snapshot/restore/cold-start
  * all return the node id now (baked into %rax before capture), so g_sf_cp_reply
@@ -141,11 +141,11 @@ bool sf_cp_execute_and_reply(uint32_t val)
          * also baked into %rax before the capture). The driver learns the id it
          * must later restore to. */
         g_sf_cp_reply = sf_active ? sf_active->id : 0;
-        /* Auto-dump: the node just minted may carry the tag this run asked for
-         * (`sf_dump maps tag=<value>`). No-op otherwise. WHICH snapshot gets a maps is
-         * the caller's call, spelled as that tag — the guest has no say in it and
-         * this command's ebx is not read (dump.h). */
-        sf_dump_tag_hint(g_sf_cp_reply);
+        /* Auto-dump: this node was minted at this boundary, whose landing site may be
+         * the one this run armed (`sf_dump maps site=<id>`). No-op otherwise. WHICH
+         * snapshot gets a maps is the caller's call, spelled as that site — the guest
+         * has no say in it and this command's ebx is not read (dump.h). */
+        sf_dump_site_hint(g_sf_cp_reply);
         break;
     case SF_CP_RESTORE: {
         /* Restore rolls the vcpu (incl. RIP) back to the snapshot outl site. The

@@ -349,17 +349,17 @@ static bool sf_log_tail(const char *dir, const char *name, gsize off,
  * tables own their key strings. */
 static GHashTable *sf_tags;
 static GHashTable *sf_tags_unwritten;
-static char *sf_tag_pending;
 
-void sf_snap_tag_claim(const char *tag)
-{
-    g_free(sf_tag_pending);
-    sf_tag_pending = (tag && *tag) ? g_strdup(tag) : NULL;
-}
+/* The last node this process minted, and whether it has minted one at all — what
+ * `sf_tag <value>` (no `node=`) binds onto. Zero is a real id (the shared root), so
+ * the flag carries "none yet" rather than a sentinel id. */
+static uint32_t sf_last_minted;
+static bool sf_have_minted;
 
-const char *sf_snap_tag_claimed(void)
+void sf_snap_tag_minted(uint32_t id)
 {
-    return sf_tag_pending;
+    sf_last_minted = id;
+    sf_have_minted = true;
 }
 
 bool sf_snap_tag_node(const char *tag, uint32_t *out)
@@ -388,16 +388,6 @@ static void sf_snap_tag_put(const char *tag, uint32_t id, bool on_disk)
         g_hash_table_insert(sf_tags_unwritten, g_strdup(tag),
                             GUINT_TO_POINTER(id));
     }
-}
-
-void sf_snap_tag_bind(uint32_t id)
-{
-    if (!sf_tag_pending) {
-        return;
-    }
-    sf_snap_tag_put(sf_tag_pending, id, false);
-    g_free(sf_tag_pending);
-    sf_tag_pending = NULL;   /* the claim was for the NEXT snapshot; it is spent */
 }
 
 /*
@@ -756,27 +746,68 @@ static int sf_anchor_log_load(SfLayer *lay, Error **errp)
     return 0;
 }
 
-/* `sf_tag [<value> [node=<id>]]` — the registration seat, shared by HMP and
- * init.script. Three forms:
- *   (none)                report the standing claim
- *   <value>               claim it for the next node this process mints
- *   <value> node=<id>     register it onto a node that ALREADY exists
- * The last one is what an old tree needs: its nodes were minted by a run that is long
- * gone, so there is no "next" one to claim for. The id is checked against the loaded
- * tree rather than trusted: the table IS the answer to "which snapshot", so an id
- * naming no node would key the answer onto nothing. A node that is already on disk
- * gets its tags.log line appended right here (into snap.dir, the one directory this
- * run writes); one still only in memory waits for its promote.
- *
- * A tag is an opaque byte string and may contain spaces, so only the LAST word is
- * looked at for `node=` and everything before it is the tag — splitting on every
- * space would silently truncate the tags the other two forms accept today.
+/* Register @tag onto node @id (which the caller has checked exists). A node already on
+ * disk gets its tags.log line appended right here (into snap.dir, the one directory
+ * this run writes); one still only in memory waits for its promote.
  *
  * Git-tag semantics (人类拍板): a tag is a unique name for exactly one node; a node
  * may carry several names, a name never points at two nodes. Repointing a standing
  * name would silently rekey every consumer that resolves it, so registering a name
  * that already names a DIFFERENT node is refused; re-registering the same binding is
  * idempotent and writes nothing. */
+static bool sf_snap_tag_register(const char *tag, uint32_t id)
+{
+    const SfSnapNode *n = sf_node_find(id);
+    bool on_disk;
+    const char *dir;
+    uint32_t bound;
+    Error *err = NULL;
+
+    if (!n) {
+        /* The last-minted node can be gone again (a temp node discarded), and then
+         * there is nothing to name. */
+        error_report("sf_tag: node %u is not in the loaded tree", id);
+        return false;
+    }
+    if (sf_snap_tag_node(tag, &bound)) {
+        if (bound != id) {
+            error_report("sf_tag: '%s' already names node %u — a tag is a unique "
+                         "name, repointing it would silently rekey every consumer; "
+                         "pick another tag", tag, bound);
+            return false;
+        }
+        fprintf(stderr, "sf-tag: '%s' already names node %u\n", tag, bound);
+        return true;
+    }
+    on_disk = n->state == SF_SNAP_PERSISTED;
+    dir = sf_config()->snap_dir;
+    if (on_disk && !dir[0]) {
+        error_report("sf_tag: node %u is already on disk, so the binding's home is "
+                     "<snap.dir>/" SF_TAG_LOG_NAME " — and snap.dir is not set", id);
+        return false;
+    }
+    if (on_disk && sf_tag_log_append(dir, id, tag, &err) < 0) {
+        error_report_err(err);
+        return false;
+    }
+    sf_snap_tag_put(tag, id, on_disk);
+    fprintf(stderr, "sf-tag: '%s' registered onto node %u\n", tag, id);
+    return true;
+}
+
+/* `sf_tag <value> [node=<id>]` — the registration seat, shared by HMP and init.script.
+ * Two forms:
+ *   <value>               register it onto the node this process minted LAST
+ *   <value> node=<id>     register it onto the node @id names
+ * The first is the everyday one: take the snapshot, then name it — `S` comes back and
+ * the tag goes straight on, no id to thread through the caller. The second is what an
+ * old tree needs: its nodes were minted by a run that is long gone. Either way the id
+ * is checked against the loaded tree rather than trusted: the table IS the answer to
+ * "which snapshot", so an id naming no node would key the answer onto nothing.
+ *
+ * A tag is an opaque byte string and may contain spaces, so only the LAST word is
+ * looked at for `node=` and everything before it is the tag — splitting on every
+ * space would silently truncate the tags the first form accepts. */
 bool sf_snap_tag_cmd(const char *args)
 {
     g_autofree char *dup = g_strdup(args ? args : "");
@@ -787,17 +818,20 @@ bool sf_snap_tag_cmd(const char *args)
     uint64_t id;
 
     if (!*v) {
-        fprintf(stderr, "sf-tag: standing claim = %s\n",
-                sf_tag_pending ? sf_tag_pending : "(none)");
-        return true;
+        error_report("sf_tag: `sf_tag <value> [node=<id>]` — no value to register");
+        return false;
     }
     while (last > v && !g_ascii_isspace(last[-1])) {
         last--;
     }
     if (!g_str_has_prefix(last, "node=")) {
-        sf_snap_tag_claim(v);
-        fprintf(stderr, "sf-tag: '%s' claimed for the next snapshot\n", v);
-        return true;
+        if (!sf_have_minted) {
+            error_report("sf_tag: '%s' — this process has not minted a snapshot yet, "
+                         "so there is no node to name. Take the snapshot first, or "
+                         "say which one: `sf_tag %s node=<id>`", v, v);
+            return false;
+        }
+        return sf_snap_tag_register(v, sf_last_minted);
     }
     idstr = last + 5;
     id = g_ascii_strtoull(idstr, &end, 0);
@@ -816,39 +850,7 @@ bool sf_snap_tag_cmd(const char *args)
                      "registers onto a snapshot that exists", idstr);
         return false;
     }
-    {
-        uint32_t bound;
-        if (sf_snap_tag_node(v, &bound)) {
-            if (bound != (uint32_t)id) {
-                error_report("sf_tag: '%s' already names node %u — a tag is a unique "
-                             "name, repointing it would silently rekey every consumer; "
-                             "pick another tag", v, bound);
-                return false;
-            }
-            fprintf(stderr, "sf-tag: '%s' already names node %u\n", v, bound);
-            return true;
-        }
-    }
-    {
-        const SfSnapNode *n = sf_node_find((uint32_t)id);
-        bool on_disk = n->state == SF_SNAP_PERSISTED;
-        const char *dir = sf_config()->snap_dir;
-        Error *err = NULL;
-
-        if (on_disk && !dir[0]) {
-            error_report("sf_tag: node %u is already on disk, so the binding's home is "
-                         "<snap.dir>/" SF_TAG_LOG_NAME " — and snap.dir is not set",
-                         (uint32_t)id);
-            return false;
-        }
-        if (on_disk && sf_tag_log_append(dir, (uint32_t)id, v, &err) < 0) {
-            error_report_err(err);
-            return false;
-        }
-        sf_snap_tag_put(v, (uint32_t)id, on_disk);
-    }
-    fprintf(stderr, "sf-tag: '%s' registered onto node %u\n", v, (uint32_t)id);
-    return true;
+    return sf_snap_tag_register(v, (uint32_t)id);
 }
 
 /*

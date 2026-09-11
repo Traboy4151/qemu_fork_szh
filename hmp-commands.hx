@@ -405,16 +405,16 @@ ERST
     {
         .name       = "sf_dump",
         .args_type  = "args:S?",
-        .params     = "maps [tag=<value>]",
-        .help       = "sf (tracer): enable the guest /proc/<pid>/maps detour; the artifact lands at <tree>/derived/<node>/maps, and tag=<value> auto-dumps on a snapshot carrying that tag",
+        .params     = "maps [site=<id>]",
+        .help       = "sf (tracer): enable the guest /proc/<pid>/maps detour; the artifact lands at <tree>/derived/<node>/maps, one per dump the host asks for with `D`, and site=<id> arms one auto-dump at the first snapshot minted at that landing site",
         .cmd        = hmp_sf_dump,
     },
 
     {
         .name       = "sf_tag",
         .args_type  = "args:S?",
-        .params     = "[<value> [node=<id>]]",
-        .help       = "sf (tracer): claim an opaque tag for the next snapshot this process takes, or with node=<id> register it onto a snapshot that already exists; it lands in the tree's tags.log, one line per binding. No value = show the standing claim",
+        .params     = "<value> [node=<id>]",
+        .help       = "sf (tracer): register an opaque tag onto the snapshot this process took last, or with node=<id> onto the one that id names; it lands in the tree's tags.log, one line per binding",
         .cmd        = hmp_sf_tag,
     },
 

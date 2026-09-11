@@ -18,16 +18,18 @@
 #include "sf/control/gate.h"       /* sf_gate_resume_boundary / sf_restore_fail */
 #include "sf/perf/stacks.h"        /* sf_stacks_dump_window / sf_stacks_ident_flush */
 #include "sf/control/config.h"     /* sf_config: the tree dirs the artifact keys into */
-#include "sf/snap/persist.h"       /* sf_snap_tag_node: the auto-dump tag match */
+#include "sf/checkpoint.h"         /* sf_cp_guest_site: the boundary's semantic id */
 
-/* Enabled by one command (`sf_dump maps [tag=<value>]`, see dump.h): every artifact is
+/* Enabled by one command (`sf_dump maps [site=<id>]`, see dump.h): every artifact is
  * keyed to the snapshot it was taken at — <tree>/derived/<node>/maps, computed per dump
  * from the node the detour restores back to. g_tree is this process's own write domain
- * (snap.dir, see sf_dump_enable_tree below); g_auto_tag,
- * when set, is the byte string a freshly minted node must carry for the dump to fire on
- * its own. */
+ * (snap.dir, see sf_dump_enable_tree below). `site=` additionally arms ONE auto-dump at
+ * a landing site: the first snapshot minted at the boundary carrying that semantic id
+ * dumps where it stands, and the arming is spent. Without it the host drives every dump
+ * with `D`. */
 static char *g_tree;            /* this process's write domain: derived artifacts hang off it */
-static char *g_auto_tag;        /* auto-dump on this tag (NULL = none) */
+static uint32_t g_auto_site;    /* auto-dump at this landing site (valid while g_auto_armed) */
+static bool g_auto_armed;       /* the site arming is still standing (spent on first hit) */
 static bool g_enabled;          /* the detour is armed */
 
 /* The dump-window: set when the task goes out, cleared when the guest's answering
@@ -82,22 +84,24 @@ void sf_dump_request(uint32_t node_id)
             node_id);
 }
 
-void sf_dump_tag_hint(uint32_t node_id)
+void sf_dump_site_hint(uint32_t node_id)
 {
-    uint32_t tagged;
+    uint32_t site;
 
-    if (!g_auto_tag) {
-        return;   /* no auto-dump asked for (fingerprint shape, or no `tag=`) */
+    if (!g_auto_armed) {
+        return;   /* no `site=` asked for, or its one dump already went out */
     }
-    /* Byte equality against the value the caller gave, and nothing else: the engine
-     * reads no meaning out of a tag and reserves no range (plan 2026-08-24-02 §1).
-     * Asked tag-first because that is the unique side — a node may carry several
-     * names, and only one of them has to be the one armed here. */
-    if (!sf_snap_tag_node(g_auto_tag, &tagged) || tagged != node_id) {
+    /* The landing site of the boundary this snapshot was taken at: the vcpu sits on
+     * that outl and %ecx still carries the id (sf/checkpoint.h). Equality against the
+     * number the caller gave, and nothing else — a semantic id is an experiment-layer
+     * name the engine only carries. */
+    site = sf_cp_guest_site();
+    if (site != g_auto_site) {
         return;
     }
-    fprintf(stderr, "sf-dump: node=%u carries tag '%s' — auto-dump\n", node_id,
-            g_auto_tag);
+    g_auto_armed = false;   /* one dump per arming: the FIRST snapshot at that site */
+    fprintf(stderr, "sf-dump: node=%u was minted at site %u — auto-dump (arming spent)\n",
+            node_id, site);
     sf_dump_request(node_id);
 }
 
@@ -302,14 +306,14 @@ static void sf_dump_exit_check(Notifier *n, void *unused)
 
 static Notifier sf_dump_exit_notifier = { .notify = sf_dump_exit_check };
 
-/* Tree-keyed enable (`sf_dump maps [tag=<value>]`): the artifact keys onto the node
- * the dump is taken at, so the only thing to settle now is WHICH tree — this process's
- * OWN write domain, snap.dir. A run carrying only snap.ro_dirs stands on those
+/* Tree-keyed enable (`sf_dump maps [site=<id>]`): the artifact keys onto the node the
+ * dump is taken at, so the only thing to settle now is WHICH tree — this process's OWN
+ * write domain, snap.dir. A run carrying only snap.ro_dirs stands on those
  * layers read-only and writes nothing into them, so its dump is refused instead of
  * landing in somebody else's tree; single-dir (snap_dir naming the same directory
  * as the one read-only layer — the process that built the tree) writes there as usual.
- * @tag NULL = no auto-dump, the host asks with `D`. */
-static bool sf_dump_enable_tree(const char *tag)
+ * @site < 0 = no auto-dump, the host asks with `D`. */
+static bool sf_dump_enable_tree(int64_t site)
 {
     const SfConfig *c = sf_config();
     const char *tree = c->snap_dir;
@@ -329,21 +333,22 @@ static bool sf_dump_enable_tree(const char *tag)
                        "snap.dir is not set");
         return false;
     }
-    if (tag && !tag[0]) {
-        error_report("sf-dump: `tag=` with no value — a tag is an opaque byte string "
-                     "compared for equality, and the empty one matches no snapshot");
-        return false;
-    }
     g_tree = g_strdup(tree);
-    g_auto_tag = g_strdup(tag);
+    g_auto_armed = site >= 0;
+    g_auto_site = g_auto_armed ? (uint32_t)site : 0;
     g_enabled = true;
-    fprintf(stderr, "sf-dump: enabled -> %s/derived/<node>/maps (auto-dump on tag %s)\n",
-            g_tree, g_auto_tag ? g_auto_tag : "(none, host drives with `D`)");
+    if (g_auto_armed) {
+        fprintf(stderr, "sf-dump: enabled -> %s/derived/<node>/maps (auto-dump at the "
+                "first snapshot minted at site %u)\n", g_tree, g_auto_site);
+    } else {
+        fprintf(stderr, "sf-dump: enabled -> %s/derived/<node>/maps (the host drives "
+                "every dump with `D`)\n", g_tree);
+    }
     qemu_add_exit_notifier(&sf_dump_exit_notifier);
     return true;
 }
 
-/* `sf_dump maps [tag=<value>]` — THE way to enable the detour (an init script line,
+/* `sf_dump maps [site=<id>]` — THE way to enable the detour (an init script line,
  * i.e. before the guest's first instruction, or a human at the monitor). See dump.h. */
 bool sf_dump_cmd(const char *args)
 {
@@ -358,22 +363,41 @@ bool sf_dump_cmd(const char *args)
         }
     }
     if (w->len < 1 || w->len > 2 || strcmp(g_ptr_array_index(w, 0), "maps")) {
-        error_report("sf_dump: maps [tag=<value>]");
+        error_report("sf_dump: maps [site=<id>]");
         return false;
     }
     if (w->len == 1) {
-        return sf_dump_enable_tree(NULL);
+        return sf_dump_enable_tree(-1);
     }
-    /* The only second word is `tag=<value>`. Anything else — an opaque cache
-     * fingerprint, say — is rejected loudly rather than read as a tag: an artifact
-     * keyed to the wrong thing looks fine and routes user frames to the wrong
-     * binary. */
+    /* The only second word is `site=<id>`. A tag names ONE node and is registered
+     * after the mint, so it can never arm anything at mint time; anything else — an
+     * opaque cache fingerprint, say — would key the artifact onto the wrong thing,
+     * which looks fine and routes user frames to the wrong binary. Both are refused
+     * loudly rather than guessed at. */
     arg = g_ptr_array_index(w, 1);
-    if (!g_str_has_prefix(arg, "tag=")) {
-        error_report("sf_dump: \"%s\" is not `tag=<value>` — a maps dump keys onto the "
-                     "snapshot it is taken at (<tree>/derived/<node>/maps), and the only "
-                     "argument is the tag that arms an auto-dump", arg);
+    if (g_str_has_prefix(arg, "tag=")) {
+        error_report("sf_dump: auto-dump keys onto the LANDING SITE, not a tag — a tag "
+                     "is registered after the node is minted, so it names nothing yet "
+                     "at that moment. Use `sf_dump maps site=<id>`");
         return false;
     }
-    return sf_dump_enable_tree(arg + 4);
+    if (!g_str_has_prefix(arg, "site=")) {
+        error_report("sf_dump: \"%s\" is not `site=<id>` — a maps dump keys onto the "
+                     "snapshot it is taken at (<tree>/derived/<node>/maps), and the only "
+                     "argument is the landing site that arms an auto-dump", arg);
+        return false;
+    }
+    {
+        const char *idstr = arg + 5;
+        char *end;
+        uint64_t site = g_ascii_strtoull(idstr, &end, 0);
+
+        if (!*idstr || *end || site >= SF_CP_SITE_MAX) {
+            error_report("sf_dump: site=%s is not a semantic id in 0..%u — that is the "
+                         "id space the guest's boundaries carry (sf/sf-cp.h)",
+                         idstr, SF_CP_SITE_MAX - 1);
+            return false;
+        }
+        return sf_dump_enable_tree((int64_t)site);
+    }
 }

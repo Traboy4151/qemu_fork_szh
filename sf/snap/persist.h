@@ -136,27 +136,20 @@ int  sf_snap_load_overlay(const char *dir, SfSnapNode *base_root, Error **errp);
  * A tag is a byte string the engine records and hands back; it interprets no value and
  * reserves no range.
  *
- * Claim a tag for the NEXT node this process mints (HMP `sf_tag`, or an init.script
- * line). NULL/"" clears a standing claim. The claim is spent by the node that takes it. */
-void sf_snap_tag_claim(const char *tag);
-
-/* The claim currently standing, or NULL. */
-const char *sf_snap_tag_claimed(void);
-
-/* Bind the standing claim to a freshly minted node (sf_node_new); no-op when none
- * stands. The binding reaches disk when that node is promoted. */
-void sf_snap_tag_bind(uint32_t id);
+ * Tell the table which node this process just minted (sf_node_new) — it is what
+ * `sf_tag <value>` with no `node=` names. */
+void sf_snap_tag_minted(uint32_t id);
 
 /* The node @tag names — this process's bindings and everything tags.log brought in at
  * load. True and *out set when the tag is bound. The lookup goes this way round
  * because a tag names exactly one node while a node may carry several names. */
 bool sf_snap_tag_node(const char *tag, uint32_t *out);
 
-/* `sf_tag [<value> [node=<id>]]`: the registration seat behind the HMP command and the
- * init.script line of the same name. No value reports the standing claim; a value
- * claims it for the next node minted; `node=<id>` registers it onto a node that
- * already exists (what an old tree needs — its nodes were minted by a run long gone).
- * False only when `node=<id>` names no node in the loaded tree. */
+/* `sf_tag <value> [node=<id>]`: the registration seat behind the HMP command and the
+ * init.script line of the same name. Without `node=` the value names the node this
+ * process minted last; with it, the node @id names (what an old tree needs — its nodes
+ * were minted by a run long gone). False when there is no such node, when the value
+ * already names a different one, or when the binding cannot reach tags.log. */
 bool sf_snap_tag_cmd(const char *args);
 
 /* `sf_manifest update`: the seat behind the HMP command and the init.script line of
