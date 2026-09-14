@@ -35,6 +35,10 @@
  * a workload ever keeps tens of thousands of nodes alive at once. */
 #define SF_SLOT_VA_TRY0 (1ULL << 40)   /* 1 TiB; shrink if the process cannot */
 
+/* The size of one hugetlb page: the slot pool's page size, and the alignment
+ * the reservation, the anon segment and the pool all start on. */
+#define SF_SLOT_HUGE (2ULL << 20)
+
 /* An anonymous slot mapping that is not carved out of a free interval is made
  * this big at least, and the tail put on the free list: the mmap + MADV_HUGEPAGE
  * + MADV_POPULATE_WRITE bill is per call, so a workload past its slot pool pays
@@ -78,6 +82,9 @@ typedef struct {
     SfSnapNode  *owner;         /* NULL for a store with no node (selftest) */
     uint8_t      map;           /* SF_SLOT_MAP_* */
     bool         freed;         /* free interval, not a live store */
+    bool         hugetlb;       /* ANON pages from the hugetlb pool (else THP /
+                                 * 4 KiB): never MADV_FREE'd, never merged with
+                                 * a range of the other kind */
 } SfSlotSeg;
 static SfSlotSeg *g_segs;
 static uint32_t   g_n_segs, g_segs_cap;
@@ -177,12 +184,20 @@ void sf_slots_init(void)
     /* Reserve VA for the whole slot space up front so a slot number is a plain
      * offset. Nothing is committed here; a store's mmap over its own range is
      * what asks for memory. Shrink rather than fail if the process cannot hold
-     * a terabyte of address space (ulimit -v). */
+     * a terabyte of address space (ulimit -v). One huge page more than asked,
+     * then trimmed at both ends: the base has to sit on a 2 MiB boundary, since
+     * a MAP_HUGETLB | MAP_FIXED over the pool is EINVAL anywhere else. */
     for (uint64_t want = SF_SLOT_VA_TRY0; want >= (16ULL << 30); want >>= 2) {
-        void *p = mmap(NULL, want, PROT_NONE,
-                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        uint8_t *p = mmap(NULL, want + SF_SLOT_HUGE, PROT_NONE,
+                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         if (p != MAP_FAILED) {
-            sf_backing_hot.slot_va = p;
+            uint8_t *base = (uint8_t *)ROUND_UP((uintptr_t)p, SF_SLOT_HUGE);
+
+            if (base > p) {
+                munmap(p, base - p);
+            }
+            munmap(base + want, p + want + SF_SLOT_HUGE - (base + want));
+            sf_backing_hot.slot_va = base;
             g_slot_va_len = want;
             g_slot_cap = (uint32_t)MIN(want / psize, (uint64_t)SF_SLOT_NONE);
             break;
@@ -258,7 +273,8 @@ static uint32_t sf_seg_lower(uint32_t s)
 }
 
 static void sf_seg_insert(uint32_t at, uint32_t s0, uint32_t n,
-                          SfSnapNode *owner, uint8_t map, bool freed)
+                          SfSnapNode *owner, uint8_t map, bool freed,
+                          bool hugetlb)
 {
     if (g_n_segs == g_segs_cap) {
         g_segs_cap = g_segs_cap ? g_segs_cap * 2 : 64;
@@ -266,7 +282,7 @@ static void sf_seg_insert(uint32_t at, uint32_t s0, uint32_t n,
     }
     memmove(&g_segs[at + 1], &g_segs[at], (g_n_segs - at) * sizeof(*g_segs));
     g_segs[at] = (SfSlotSeg){ .s0 = s0, .n = n, .owner = owner, .map = map,
-                              .freed = freed };
+                              .freed = freed, .hugetlb = hugetlb };
     g_n_segs++;
 }
 
@@ -276,17 +292,20 @@ static void sf_seg_erase(uint32_t at)
     g_n_segs--;
 }
 
-/* Merge the free interval at @at with whichever neighbours are also free and
- * adjacent. Without this, a chain deleted layer by layer leaves N intervals of
- * one layer each and a workload whose layers grow can never carve them. */
+/* Merge the free interval at @at with whichever neighbours are also free,
+ * adjacent and of the same backing. Without this, a chain deleted layer by
+ * layer leaves N intervals of one layer each and a workload whose layers grow
+ * can never carve them. */
 static void sf_seg_coalesce(uint32_t at)
 {
     if (at + 1 < g_n_segs && g_segs[at + 1].freed &&
+        g_segs[at + 1].hugetlb == g_segs[at].hugetlb &&
         g_segs[at].s0 + g_segs[at].n == g_segs[at + 1].s0) {
         g_segs[at].n += g_segs[at + 1].n;
         sf_seg_erase(at + 1);
     }
     if (at > 0 && g_segs[at - 1].freed &&
+        g_segs[at - 1].hugetlb == g_segs[at].hugetlb &&
         g_segs[at - 1].s0 + g_segs[at - 1].n == g_segs[at].s0) {
         g_segs[at - 1].n += g_segs[at].n;
         sf_seg_erase(at);
@@ -316,10 +335,12 @@ static uint32_t sf_slots_carve(SfSnapNode *owner, uint32_t n, uint32_t align)
         g_segs[i].owner = owner;
         g_segs[i].freed = false;
         if (trail) {
-            sf_seg_insert(i + 1, s0 + n, trail, NULL, SF_SLOT_MAP_ANON, true);
+            sf_seg_insert(i + 1, s0 + n, trail, NULL, SF_SLOT_MAP_ANON, true,
+                          g_segs[i].hugetlb);
         }
         if (lead) {
-            sf_seg_insert(i, base, lead, NULL, SF_SLOT_MAP_ANON, true);
+            sf_seg_insert(i, base, lead, NULL, SF_SLOT_MAP_ANON, true,
+                          g_segs[i].hugetlb);
         }
         return s0;
     }
@@ -360,7 +381,7 @@ uint32_t sf_slots_alloc(SfSnapNode *owner, uint32_t n, bool file)
     if (cur > hi || hi - cur < n) {
         return SF_SLOT_NONE;
     }
-    sf_seg_insert(at, cur, n, owner, SF_SLOT_MAP_NONE, false);
+    sf_seg_insert(at, cur, n, owner, SF_SLOT_MAP_NONE, false, false);
 out:
     g_last_reused = cur < part->hwm ? MIN(n, part->hwm - cur) : 0;
     part->hwm = MAX(part->hwm, cur + n);
@@ -391,10 +412,13 @@ void sf_slots_free(uint32_t s0, uint32_t n)
         && sf_backing_hot.slot_va && s0 >= sf_backing_hot.n_pages) {
         /* Into the free list: the mapping and the physical pages stay ours, so
          * the next store here writes into pages that are already there.
-         * MADV_FREE is what keeps that from being a leak — the kernel may take
-         * them back whenever memory gets tight, and then the next touch just
-         * faults as it does today (D29). */
-        if (madvise(sf_backing_hot.slot_va + (size_t)s0 * psize, (size_t)n * psize,
+         * MADV_FREE is what keeps a THP range from being a leak — the kernel may
+         * take them back whenever memory gets tight, and then the next touch
+         * just faults as it does today (D29). A hugetlb range gets nothing: its
+         * pages are the host's reserved pool, held until the process exits or
+         * the slot space is torn down. */
+        if (!g_segs[at].hugetlb &&
+            madvise(sf_backing_hot.slot_va + (size_t)s0 * psize, (size_t)n * psize,
                     MADV_FREE) < 0) {
             warn_report("sf: slot range [%u,%u) not MADV_FREE'd: %s — its pages "
                         "are now pinned to this process", s0, s0 + n,
@@ -428,32 +452,60 @@ void sf_slots_free(uint32_t s0, uint32_t n)
  * delete) gets out of D30 — its first snap.slot_pool_mb of copies cost no fault
  * and no clear. Sized by config because the right number is the peak a workload
  * holds between deletes; failing to get it is not fatal, saves just fall back to
- * one fresh mapping each. */
+ * one fresh mapping each.
+ *
+ * Its 2 MiB pages come from the host's hugetlb pool (vm.nr_hugepages, reserved
+ * once by setup-env), so W processes arming at once compact nothing. A private
+ * hugetlb mapping charges its whole length against that pool at mmap time, so
+ * too small a pool fails right here, and the pool falls back to THP the way it
+ * was before hugetlb — which is where arm-time compaction comes back. */
 static void sf_slots_pool_init(void)
 {
     size_t psize = qemu_real_host_page_size();
     uint32_t s0 = g_anon_base;
     uint64_t want = (uint64_t)sf_config()->slot_pool_mb << 20;
-    uint32_t n;
+    uint8_t *at = sf_backing_hot.slot_va + (size_t)s0 * psize;
+    size_t len;
+    bool hugetlb = true;
     void *p;
 
     if (!want || s0 >= g_slot_cap) {
         return;
     }
-    n = (uint32_t)MIN(want / psize, (uint64_t)(g_slot_cap - s0));
-    p = mmap(sf_backing_hot.slot_va + (size_t)s0 * psize, (size_t)n * psize,
-             PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
-             -1, 0);
+    len = MIN(ROUND_UP(want, SF_SLOT_HUGE), (uint64_t)(g_slot_cap - s0) * psize);
+    p = mmap(at, len, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_HUGETLB |
+             (21 << MAP_HUGE_SHIFT), -1, 0);
     if (p == MAP_FAILED) {
-        warn_report("sf: slot pool (%u MB) not mapped: %s", sf_config()->slot_pool_mb,
-                    strerror(errno));
-        return;
+        /* A failed MAP_FIXED may already have unmapped the reservation under
+         * it; the THP mapping below lands on the same range either way. */
+        /* stderr, not warn_report: under an HMP command (the selftest arms from
+         * one) that would go to the monitor and miss the log. */
+        fprintf(stderr, "sf-slots: warning: slot pool: %zu hugetlb pages not "
+                "mapped (%s) — falling back to THP, which compacts at arm time; "
+                "reserve them with vm.nr_hugepages (scripts/setup-env.sh)\n",
+                (size_t)(len / SF_SLOT_HUGE), strerror(errno));
+        hugetlb = false;
+        p = mmap(at, len, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        if (p == MAP_FAILED) {
+            warn_report("sf: slot pool (%u MB) not mapped: %s",
+                        sf_config()->slot_pool_mb, strerror(errno));
+            if (mmap(at, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS |
+                     MAP_NORESERVE | MAP_FIXED, -1, 0) == MAP_FAILED) {
+                warn_report("sf: slot pool range left unreserved: %s",
+                            strerror(errno));
+            }
+            return;
+        }
+        qemu_madvise(p, len, QEMU_MADV_HUGEPAGE);
     }
-    if (sf_config()->slot_thp) {
-        qemu_madvise(p, (size_t)n * psize, QEMU_MADV_HUGEPAGE);
+    if (qemu_madvise(p, len, QEMU_MADV_POPULATE_WRITE) < 0) {
+        warn_report("sf: slot pool not populated: %s — its pages fault in on "
+                    "first save", strerror(errno));
     }
-    qemu_madvise(p, (size_t)n * psize, QEMU_MADV_POPULATE_WRITE);
-    sf_seg_insert(0, s0, n, NULL, SF_SLOT_MAP_ANON, true);
+    sf_seg_insert(0, s0, (uint32_t)(len / psize), NULL, SF_SLOT_MAP_ANON, true,
+                  hugetlb);
 }
 
 static uint8_t *sf_slots_map(uint32_t s0, uint32_t n, int prot, int flags,
@@ -520,19 +572,17 @@ uint8_t *sf_slots_map_anon(uint32_t s0, uint32_t n, Error **errp)
     bytes = (size_t)big * qemu_real_host_page_size();
     /* THP over the page copies: a store is written end to end the moment it is
      * created, so one 2 MiB fault replaces 512 4 KiB ones — the fault machinery,
-     * not the copy, is what a save spends its time on. Guest RAM is a different
+     * not the copy, is what a save spends its time on — and POPULATE_WRITE takes
+     * them in one kernel loop instead of one trap each. Guest RAM is a different
      * mapping and is not touched by this: dirty tracking keeps its 4 KiB
      * granularity. Advisory — a kernel with THP off just ignores it. */
-    if (sf_config()->slot_thp) {
-        qemu_madvise(p, bytes, QEMU_MADV_HUGEPAGE);
-    }
-    if (sf_config()->slot_populate) {
-        qemu_madvise(p, bytes, QEMU_MADV_POPULATE_WRITE);
-    }
+    qemu_madvise(p, bytes, QEMU_MADV_HUGEPAGE);
+    qemu_madvise(p, bytes, QEMU_MADV_POPULATE_WRITE);
     if (at < g_n_segs) {
         g_segs[at].map = SF_SLOT_MAP_ANON;
         if (big > n) {
-            sf_seg_insert(at + 1, s0 + n, big - n, NULL, SF_SLOT_MAP_ANON, true);
+            sf_seg_insert(at + 1, s0 + n, big - n, NULL, SF_SLOT_MAP_ANON, true,
+                          false);
         }
     }
     return p;

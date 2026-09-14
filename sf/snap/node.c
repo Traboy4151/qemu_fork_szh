@@ -11,7 +11,6 @@
 #include "qemu/queue.h"
 #include "qemu/crc32c.h"
 #include "qemu/cutils.h"   /* buffer_is_zero: the root backing leaves zero pages as holes */
-#include "qemu/madvise.h"  /* snap.root_thp / snap.root_populate shape the source mapping */
 #include "exec/cpu-common.h"
 #include "system/memory.h"
 #include "system/address-spaces.h"
@@ -73,42 +72,6 @@ static void sf_store_crc_report(const char *what, const char *path,
     fprintf(stderr, "sf-store: %s crc %s: %.0f MB in %.1f ms (%.1f GB/s)\n",
             what, path ? path : "?", bytes / 1e6, us / 1e3,
             us ? bytes / 1e3 / us : 0);
-}
-
-/* root.ram is the restore SOURCE: 55% of the pages a restore copies are read
- * through this one read-only private mapping of the tmpfs file
- * (sf_rootstore_open_file, the cold-start path every worker takes). Two knobs
- * shape that mapping, both off by default (plan 2026-09-01-01):
- *  - snap.root_thp:      MADV_HUGEPAGE, so the tmpfs page cache backing this
- *    file can hand out 2 MiB folios. Needs the mount to say huge=advise (that
- *    policy is the mount's, not the host shmem_enabled sysfs, which only rules
- *    the internal shmem mount) — without it the advice is inert, not an error.
- *    The folios are page-cache state, SHARED between every process mapping the
- *    same base, so this is not an A/B you can run twice in one batch.
- *  - snap.root_populate: MADV_POPULATE_READ, moving every first-touch file
- *    fault of this range out of the arm loop and into open time. It also reads
- *    the file's holes, and reading a hole in shmem allocates a page, so a
- *    hole-punched root.ram grows to its apparent size the first time.
- * Order matters: HUGEPAGE before POPULATE, or the populate faults 4K and the
- * advice has nothing left to grow. */
-static void sf_store_src_prep(uint8_t *p, size_t len, const char *path)
-{
-    bool thp = sf_config()->root_thp, pop = sf_config()->root_populate;
-    int64_t t0;
-
-    if (!p || !len || (!thp && !pop)) {
-        return;
-    }
-    t0 = g_get_monotonic_time();
-    if (thp) {
-        qemu_madvise(p, len, QEMU_MADV_HUGEPAGE);
-    }
-    if (pop && madvise(p, len, MADV_POPULATE_READ) != 0) {
-        error_report("sf-store: MADV_POPULATE_READ %s: %s", path, strerror(errno));
-    }
-    fprintf(stderr, "sf-store: srcmap %s: thp=%d populate=%d %.0f MB in %.1f ms\n",
-            path ? path : "?", thp, pop, len / 1e6,
-            (g_get_monotonic_time() - t0) / 1e3);
 }
 
 SfSnapNode  *sf_active;
@@ -1009,7 +972,6 @@ int sf_rootstore_open_file(SfRamStore *s, const char *path, Error **errp)
         close(fd);
         return -1;
     }
-    sf_store_src_prep(base, len, path);
     s->fd = fd;
     s->data = base;
     s->map_base = base;

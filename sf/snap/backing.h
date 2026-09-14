@@ -64,7 +64,7 @@ uint8_t *sf_pidx_to_host(uint32_t p);   /* live guest page; NULL if out of range
  * for a store with no node behind it), in the file segment when the store is a
  * file view from creation on (@file), else in the anon segment. Returns
  * SF_SLOT_NONE if that segment is exhausted. Freeing an anon range puts it in
- * the free list — mapping and (MADV_FREE'd) pages kept, so the next store
+ * the free list — mapping and pages kept (THP ones MADV_FREE'd), so the next store
  * carved out of it pays no fault and no clear; a file view goes back to
  * PROT_NONE instead, and so does the root's [0,N). */
 uint32_t sf_slots_alloc(SfSnapNode *owner, uint32_t n, bool file);
