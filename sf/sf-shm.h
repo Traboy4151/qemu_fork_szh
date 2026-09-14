@@ -146,6 +146,17 @@
 #define SF_SHM_EXEC_CMD_MAX 4096
 
 /**
+ * 埋点(`sf_guest::core::mark`)的总开关:QEMU 在 arm 时按配置键 `perf.mark` 写一次,guest 只读;
+ * 0 = `mark` 就地返回、不陷出。住临时段:它是这一趟的运行参数,跟快照走会被 restore 回快照那一刻的值。
+ */
+#define SF_SHM_MARK_ON_OFF 4160
+
+/**
+ * 埋点陷出前 guest 写的自己的 `CLOCK_MONOTONIC`(ns);引擎原样打进 `sf-mark:` 行,不换算。
+ */
+#define SF_SHM_MARK_GCLOCK_OFF 4168
+
+/**
  * 临时实验区首(相对临时段首):引擎区之后**页对齐**起。命令区占掉第一页尾巴,所以起在第
  * 二页之后。
  */

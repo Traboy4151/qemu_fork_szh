@@ -295,10 +295,10 @@ void sf_shm_publish_next_id(void)
  * observe that its write does not reach the guest. Same bytes twice in the normal
  * case, harmless. */
 static void sf_shm_stamp_one(const char *what, uint8_t *host, int fd,
-                             const void *bytes, size_t len)
+                             const void *bytes, size_t len, size_t off)
 {
-    memcpy(host, bytes, len);
-    if (fd >= 0 && pwrite(fd, bytes, len, 0) != (ssize_t)len) {
+    memcpy(host + off, bytes, len);
+    if (fd >= 0 && pwrite(fd, bytes, len, off) != (ssize_t)len) {
         error_report("sf-shm: stamping %s into the memfd failed: %s",
                      what, strerror(errno));
         exit(1);
@@ -317,8 +317,12 @@ void sf_shm_stamp(void)
     }
     sf_shm_fill_desc(desc);
     sf_shm_fill_params(params);
-    sf_shm_stamp_one("the layout descriptor", pers, g_pers_fd, desc, sizeof(desc));
-    sf_shm_stamp_one("the run parameters", temp, g_temp_fd, params, sizeof(params));
+    uint32_t mark_on = sf_config()->mark;
+
+    sf_shm_stamp_one("the layout descriptor", pers, g_pers_fd, desc, sizeof(desc), 0);
+    sf_shm_stamp_one("the run parameters", temp, g_temp_fd, params, sizeof(params), 0);
+    sf_shm_stamp_one("the mark switch", temp, g_temp_fd, &mark_on, sizeof(mark_on),
+                     SF_SHM_MARK_ON_OFF);
 }
 
 void sf_shm_setup(void)

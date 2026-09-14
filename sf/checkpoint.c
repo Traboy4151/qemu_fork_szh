@@ -194,6 +194,36 @@ bool sf_cp_execute_and_reply(uint32_t val)
     return true;
 }
 
+/* SF_CP_MARK (sf-cp.h): one cumulative line, straight back to the guest. Not a
+ * boundary — no gate, no host, no trigger apply, no stacks mark. The label rides
+ * %ebx; gclock_ns is what the guest wrote into sf-shm just before trapping. The
+ * vcpu stats are the restore line's set, read under the BQL like the restore path
+ * reads them (the per-fd read buffer is shared). */
+static void sf_cp_mark(void)
+{
+    uint64_t sv[SF_VCPU_STAT_N], gclock = 0;
+    uint8_t *temp = sf_shm_temp();
+    struct timespec wall, cpu;
+    bool take_bql = !bql_locked();
+
+    clock_gettime(CLOCK_MONOTONIC, &wall);
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu);
+    if (take_bql) { bql_lock(); }
+    sf_kvm_vcpu_stat_sum_many(sf_vcpu_stats, sv, SF_VCPU_STAT_N);
+    if (take_bql) { bql_unlock(); }
+    if (temp) {
+        memcpy(&gclock, temp + SF_SHM_MARK_GCLOCK_OFF, sizeof(gclock));
+    }
+    fprintf(stderr, "sf-mark: site=%u wall_ns=%" PRIu64 " vcpu_cpu_ns=%" PRIu64
+            " exit_all_cyc=%" PRIu64 " exit_npf_cyc=%" PRIu64 " pf_taken=%" PRIu64
+            " halt_ns=%" PRIu64 " gclock_ns=%" PRIu64 "\n",
+            sf_cp_guest_arg(),
+            (uint64_t)(wall.tv_sec * 1000000000LL + wall.tv_nsec),
+            (uint64_t)(cpu.tv_sec * 1000000000LL + cpu.tv_nsec),
+            sv[SF_STAT_EXIT_ALL_CYC], sv[SF_STAT_EXIT_NPF_CYC], sv[SF_STAT_PF_TAKEN],
+            sv[SF_STAT_HALT_WAIT_NS], gclock);
+}
+
 static void sf_cp_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
 {
     /* current_cpu is non-NULL only on a vcpu thread inside its exit handler —
@@ -201,6 +231,11 @@ static void sf_cp_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
     if (!current_cpu) {
         fprintf(stderr, "sf-cp: cmd=%" PRIu64 " on NON-VCPU-THREAD — ignored\n",
                 val);
+        return;
+    }
+
+    if (val == SF_CP_MARK) {
+        sf_cp_mark();
         return;
     }
 

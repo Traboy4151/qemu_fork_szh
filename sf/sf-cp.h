@@ -33,6 +33,14 @@
 #define SF_CP_OFFER 5
 
 /**
+ * 埋点:vCPU 线程就地打一行 `sf-mark:`(host 墙钟 / vCPU 线程 CPU / KVM 计数 / guest 时钟)后
+ * 直接放行。**不是停点**:不经 gate、不交 host、不跑框架服务。标签骑 `%ebx`(id 那一格),
+ * 不占 `%ecx` 的语义 id 空间(那只有 [`SITE_MAX`] 个位)。开关在 sf-shm 的 `MARK_ON_OFF`,
+ * 关着时 guest 根本不发这一条。
+ */
+#define SF_CP_MARK 6
+
+/**
  * **语义 id** 的值域(那一发 `outl` 的 `%ecx`)。id 是**实验层**的东西 —— 「guest 这次是从哪个
  * 陷出点掉出来的」;引擎不解释它的含义,只当整数用,id→SITE 名的映射住实验层。
  *

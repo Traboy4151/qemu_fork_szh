@@ -254,6 +254,9 @@ static SfCfgItem sf_cfg_table[] = {
     { .key = "perf.rusage", .type = SF_T_BOOL, .def = "0", .runtime = true,
       .dst = &sf_cfg.rusage,
       .help = "needs perf.restore_time: append minflt= (minor faults taken) and rss_kb= (net resident-set change; hugetlb pages are not in it, so a save carved out of the hugetlb slot pool shows none) to every save/restore sf-time line. The engine reads getrusage + /proc/self/statm on both sides of the operation, outside its timing brackets, so the sampling lands in no bucket. Off = neither read happens and neither field is printed" },
+    { .key = "perf.mark", .type = SF_T_BOOL, .def = "0", .runtime = false,
+      .dst = &sf_cfg.mark,
+      .help = "the guest mark primitive (sf_guest::core::mark): written once into the sf-shm temporary segment at stamp time; on, each call traps and the vCPU thread prints one cumulative `sf-mark: site= wall_ns= vcpu_cpu_ns= exit_all= exit_npf= pf_taken= halt_ns= gclock_ns=` line (exit_all/exit_npf are the *_cyc vcpu stats, halt_ns = halt_wait_ns; subtract offline) and resumes the guest without a boundary; off, the guest never traps" },
 
     /* ---- shm.*: the sf-shm window — persistent segment (layout descriptor,
      * guest self-description, persistent experiment zone) + temporary segment
