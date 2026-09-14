@@ -548,7 +548,12 @@ static uint8_t *sf_slots_map(uint32_t s0, uint32_t n, int prot, int flags,
         int e = errno;
 
         /* A MAP_FIXED that fails past its unmap step leaves a hole in the
-         * reservation: cover it again before anyone else's mmap lands there. */
+         * reservation: cover it again before anyone else's mmap lands there.
+         * ponytail: the hole is still open between the failed mmap and this
+         * one — another thread's mmap landing in it gets covered and faults on
+         * its next touch (a crash on a path that is already failing, not a
+         * silent corruption). Map elsewhere + mremap(MREMAP_FIXED), as
+         * sf_slots_pool_init does, closes it if this path ever turns common. */
         mmap(want, (size_t)n * psize, PROT_NONE,
              MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
         errno = e;
