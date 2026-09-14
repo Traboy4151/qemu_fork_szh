@@ -457,8 +457,8 @@ void sf_slots_free(uint32_t s0, uint32_t n)
  * Its 2 MiB pages come from the host's hugetlb pool (vm.nr_hugepages, reserved
  * once by setup-env), so W processes arming at once compact nothing. A private
  * hugetlb mapping charges its whole length against that pool at mmap time, so
- * too small a pool fails right here, and the pool falls back to THP the way it
- * was before hugetlb — which is where arm-time compaction comes back. */
+ * too small a pool fails right here, and the pool falls back to THP — which is
+ * where arm-time compaction comes back. */
 static void sf_slots_pool_init(void)
 {
     size_t psize = qemu_real_host_page_size();
@@ -473,18 +473,42 @@ static void sf_slots_pool_init(void)
         return;
     }
     len = MIN(ROUND_UP(want, SF_SLOT_HUGE), (uint64_t)(g_slot_cap - s0) * psize);
-    p = mmap(at, len, PROT_READ | PROT_WRITE,
-             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_HUGETLB |
-             (21 << MAP_HUGE_SHIFT), -1, 0);
-    if (p == MAP_FAILED) {
-        /* A failed MAP_FIXED may already have unmapped the reservation under
-         * it; the THP mapping below lands on the same range either way. */
+    /*
+     * Mapped somewhere else first, then moved into place. A MAP_HUGETLB |
+     * MAP_FIXED straight over [S, S+len) would unmap the reservation there
+     * BEFORE charging the hugetlb pool (mm/mmap.c mmap_region: do_vmi_munmap,
+     * then call_mmap → hugetlb_reserve_pages), so a short pool would leave a
+     * real hole another thread's mmap can land in. mremap(MREMAP_FIXED) swaps
+     * the range under one mmap write lock. Populated before the move: the
+     * pages travel with their page tables, and nothing is left to fault from a
+     * reservation the move does not carry over (clear_vma_resv_huge_pages).
+     */
+    p = mmap(NULL, len, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | (21 << MAP_HUGE_SHIFT),
+             -1, 0);
+    if (p != MAP_FAILED) {
+        if (qemu_madvise(p, len, QEMU_MADV_POPULATE_WRITE) < 0) {
+            warn_report("sf: slot pool not populated: %s — its pages fault in "
+                        "on first save", strerror(errno));
+        }
+        if (mremap(p, len, len, MREMAP_MAYMOVE | MREMAP_FIXED, at) == MAP_FAILED) {
+            /* Rare (ENOMEM inside the move); the range may now be a hole, and
+             * the THP mapping below lands on it either way. */
+            warn_report("sf: slot pool not moved into place: %s", strerror(errno));
+            munmap(p, len);
+            p = MAP_FAILED;
+        } else {
+            p = at;
+        }
+    } else {
         /* stderr, not warn_report: under an HMP command (the selftest arms from
          * one) that would go to the monitor and miss the log. */
         fprintf(stderr, "sf-slots: warning: slot pool: %zu hugetlb pages not "
                 "mapped (%s) — falling back to THP, which compacts at arm time; "
                 "reserve them with vm.nr_hugepages (scripts/setup-env.sh)\n",
                 (size_t)(len / SF_SLOT_HUGE), strerror(errno));
+    }
+    if (p == MAP_FAILED) {
         hugetlb = false;
         p = mmap(at, len, PROT_READ | PROT_WRITE,
                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
@@ -499,10 +523,10 @@ static void sf_slots_pool_init(void)
             return;
         }
         qemu_madvise(p, len, QEMU_MADV_HUGEPAGE);
-    }
-    if (qemu_madvise(p, len, QEMU_MADV_POPULATE_WRITE) < 0) {
-        warn_report("sf: slot pool not populated: %s — its pages fault in on "
-                    "first save", strerror(errno));
+        if (qemu_madvise(p, len, QEMU_MADV_POPULATE_WRITE) < 0) {
+            warn_report("sf: slot pool not populated: %s — its pages fault in "
+                        "on first save", strerror(errno));
+        }
     }
     sf_seg_insert(0, s0, (uint32_t)(len / psize), NULL, SF_SLOT_MAP_ANON, true,
                   hugetlb);
@@ -521,6 +545,13 @@ static uint8_t *sf_slots_map(uint32_t s0, uint32_t n, int prot, int flags,
     got = mmap(want, (size_t)n * psize, prot, flags | MAP_FIXED, fd,
                (off_t)off);
     if (got == MAP_FAILED) {
+        int e = errno;
+
+        /* A MAP_FIXED that fails past its unmap step leaves a hole in the
+         * reservation: cover it again before anyone else's mmap lands there. */
+        mmap(want, (size_t)n * psize, PROT_NONE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+        errno = e;
         error_setg_errno(errp, errno, "sf: mapping slot range [%u,%u)", s0,
                          s0 + n);
         return NULL;
@@ -609,6 +640,13 @@ uint8_t *sf_slots_map_file(uint32_t s0, uint32_t n, int fd, uint64_t off,
         g_segs[at].map = SF_SLOT_MAP_FILE;
     }
     return p;
+}
+
+bool sf_slot_file_view(uint32_t s0)
+{
+    uint32_t at = sf_seg_at(s0);
+
+    return at < g_n_segs && g_segs[at].map == SF_SLOT_MAP_FILE;
 }
 
 uint8_t *sf_slot_page(uint32_t s)

@@ -887,9 +887,10 @@ SfSnapNode *sf_snap_build_diff(SfSnapNode *parent, bool activate,
 /*
  * A2 (plan 09-03): classify each restore page's owner layer by pointer range
  * into the node chain. Buckets:
- *   root     — root store (shared base ceiling under root-sharing)
- *   shared   — SCHEMA/PREFIX (sharing target under prefix-sharing)
- *   private  — CLEAN/RUN/other worker-private layers
+ *   root     — root store
+ *   shared   — a layer whose slot range is a file view (page cache, shared
+ *              across QEMUs)
+ *   private  — a layer whose slot range holds this process's anon pages
  * Debug-gate only (caller gates on perf.restore_time); not on the memcpy hot path.
  */
 typedef struct {
@@ -920,10 +921,9 @@ static void sf_src_stat_one(SfSnapNode *dst, const uint8_t *src,
         } else if (n->ram.data && n->ram.n_pages) {
             size_t span = (size_t)n->ram.n_pages * psize;
             if (src >= n->ram.data && (size_t)(src - n->ram.data) < span) {
-                /* shared = any FILE-backed layer (cold-start MAP_SHARED
-                 * page-cache share). The old SCHEMA/PREFIX kind checks were
-                 * dead: no production path ever set those labels. */
-                if (n->ram.backing == SF_BACKING_FILE) {
+                /* By what the range maps, not by the store's backing: a P
+                 * promote writes the file but keeps the anon pages. */
+                if (sf_slot_file_view(n->ram.s0)) {
                     st->shared++;
                 } else {
                     st->private++;

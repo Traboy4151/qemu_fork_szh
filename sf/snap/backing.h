@@ -85,6 +85,8 @@ uint8_t *sf_slots_map_file(uint32_t s0, uint32_t n, int fd, uint64_t off,
  * one step at the same address. */
 uint8_t *sf_slots_map_root(int fd, Error **errp);
 
+/* The store range starting at @s0 maps a file's page cache (not anon pages). */
+bool     sf_slot_file_view(uint32_t s0);
 uint8_t *sf_slot_page(uint32_t s);      /* data[s]; NULL if unmapped/no root */
 uint32_t sf_slot_page_of(uint32_t s);
 void     sf_slot_set_page_of(uint32_t s, uint32_t p);
