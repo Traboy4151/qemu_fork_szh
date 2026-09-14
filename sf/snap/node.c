@@ -449,7 +449,7 @@ int sf_ramstore_create_anon(SfRamStore *s, SfSnapNode *owner, uint32_t n_pages)
     if (n_pages == 0) {
         return 0;
     }
-    s->s0 = sf_slots_alloc(owner, n_pages);
+    s->s0 = sf_slots_alloc(owner, n_pages, false);
     if (s->s0 == SF_SLOT_NONE) {
         return -1;
     }
@@ -466,12 +466,11 @@ int sf_ramstore_create_anon(SfRamStore *s, SfSnapNode *owner, uint32_t n_pages)
 void sf_ramstore_destroy(SfRamStore *s)
 {
     if (s->map_base && s->map_len) {
-        munmap(s->map_base, s->map_len);   /* root backing: its own mapping */
+        /* the root's slots [0,N) back to reserved */
+        sf_slots_free(0, (uint32_t)(s->map_len / qemu_real_host_page_size()));
     }
     if (s->s0 != SF_SLOT_NONE && s->n_pages) {
-        sf_slots_free(s->s0, s->n_pages);  /* unmaps the range back to reserved */
-    } else if (s->backing == SF_BACKING_ANON && !s->map_base) {
-        g_free(s->data);                   /* anon ROOT backing: plain alloc */
+        sf_slots_free(s->s0, s->n_pages);  /* free list, or back to reserved */
     }
     g_free(s->stage);
     if (s->backing == SF_BACKING_FILE && s->fd >= 0) {
@@ -511,7 +510,7 @@ int sf_ramstore_create_file(SfRamStore *s, SfSnapNode *owner, uint32_t n_pages,
     s->backing = SF_BACKING_FILE;
     s->fd = -1;
     s->n_pages = n_pages;
-    s->s0 = sf_slots_alloc(owner, n_pages);
+    s->s0 = sf_slots_alloc(owner, n_pages, true);
     if (n_pages && s->s0 == SF_SLOT_NONE) {
         error_setg(errp, "sf_ramstore_create_file: slot space exhausted");
         return -1;
@@ -788,11 +787,9 @@ int sf_ramstore_to_file(SfRamStore *s, const char *path, Error **errp)
         error_setg_errno(errp, errno, "sf_ramstore_to_file: fdatasync");
         goto fail;
     }
-    /* Same slot range, now backed by the file. MAP_FIXED replaces the anon
-     * mapping in one step, at the same address. */
-    if (np && !sf_slots_map_file(s->s0, np, fd, data_off, errp)) {
-        goto fail;
-    }
+    /* The slot range keeps its anon pages: they hold exactly what the file now
+     * does, and a range that stays anon goes back to the free list when the
+     * node dies. */
     if (s->fd >= 0) {
         close(s->fd);
     }
@@ -854,7 +851,7 @@ int sf_ramstore_open_file(SfRamStore *s, SfSnapNode *owner, const char *path,
         error_setg_errno(errp, errno, "sf_ramstore_open_file: read index");
         goto fail;
     }
-    s->s0 = sf_slots_alloc(owner, hdr.n_pages);
+    s->s0 = sf_slots_alloc(owner, hdr.n_pages, true);
     if (hdr.n_pages && s->s0 == SF_SLOT_NONE) {
         error_setg(errp, "sf_ramstore_open_file: slot space exhausted");
         goto fail;
@@ -921,15 +918,38 @@ fail:
 
 int sf_rootstore_create_anon(SfRamStore *s)
 {
-    uint64_t len = sf_blocks_root_len();
+    Error *err = NULL;
 
     memset(s, 0, sizeof(*s));
     s->backing = SF_BACKING_ANON;
     s->fd = -1;
     s->s0 = SF_SLOT_NONE;   /* the root owns slots [0,N) by identity */
-    s->map_len = len;
-    s->data = len ? g_malloc(len) : NULL;
+    s->data = sf_slots_map_root(-1, &err);
+    if (!s->data) {
+        error_report_err(err);
+        return -1;
+    }
+    s->map_base = s->data;
+    s->map_len = sf_blocks_root_len();
     return 0;
+}
+
+/* A fresh, empty root.ram of the root's length (sparse pwrite relies on it
+ * starting empty). The caller maps it. */
+static int sf_rootstore_open_new(const char *path, Error **errp)
+{
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+
+    if (fd < 0) {
+        error_setg_errno(errp, errno, "sf_rootstore: open %s", path);
+        return -1;
+    }
+    if (ftruncate(fd, sf_blocks_root_len()) < 0) {
+        error_setg_errno(errp, errno, "sf_rootstore: ftruncate %s", path);
+        close(fd);
+        return -1;
+    }
+    return fd;
 }
 
 int sf_rootstore_create_file(SfRamStore *s, const char *path, Error **errp)
@@ -944,21 +964,14 @@ int sf_rootstore_create_file(SfRamStore *s, const char *path, Error **errp)
     s->s0 = SF_SLOT_NONE;   /* the root owns slots [0,N) by identity */
     s->map_len = len;
 
-    fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    fd = sf_rootstore_open_new(path, errp);
     if (fd < 0) {
-        error_setg_errno(errp, errno, "sf_rootstore_create_file: open %s", path);
-        return -1;
-    }
-    if (ftruncate(fd, len) < 0) {
-        error_setg_errno(errp, errno, "sf_rootstore_create_file: ftruncate");
-        close(fd);
         return -1;
     }
     /* 方案Y: read-only private view; writes go via sf_rootstore_pwrite (no
      * shared writable mapping => zero mkclean/mmu_notifier broadcasts). */
-    base = mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (base == MAP_FAILED) {
-        error_setg_errno(errp, errno, "sf_rootstore_create_file: mmap");
+    base = sf_slots_map_root(fd, errp);
+    if (!base) {
         close(fd);
         return -1;
     }
@@ -991,9 +1004,8 @@ int sf_rootstore_open_file(SfRamStore *s, const char *path, Error **errp)
         close(fd);
         return -1;
     }
-    base = mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (base == MAP_FAILED) {   /* private: mkclean skips non-shared VMAs (方案Y) */
-        error_setg_errno(errp, errno, "sf_rootstore_open_file: mmap");
+    base = sf_slots_map_root(fd, errp);   /* private: mkclean skips it (方案Y) */
+    if (!base) {
         close(fd);
         return -1;
     }
@@ -1003,6 +1015,32 @@ int sf_rootstore_open_file(SfRamStore *s, const char *path, Error **errp)
     s->map_base = base;
     s->map_len = len;
     s->path = g_strdup(path);
+    return 0;
+}
+
+int sf_rootstore_to_file(SfRamStore *s, const char *path, Error **errp)
+{
+    SfRamStore fs = {
+        .backing = SF_BACKING_FILE, .s0 = SF_SLOT_NONE,
+        .data = s->data, .map_base = s->map_base, .map_len = s->map_len,
+    };
+
+    fs.fd = sf_rootstore_open_new(path, errp);
+    if (fs.fd < 0) {
+        return -1;
+    }
+    /* Written out of the current mapping BEFORE the file is mapped over it. */
+    if (sf_rootstore_pwrite(&fs, 0, s->data, s->map_len, errp) < 0 ||
+        sf_rootstore_seal(&fs, errp) < 0 || !sf_slots_map_root(fs.fd, errp)) {
+        close(fs.fd);
+        return -1;
+    }
+    if (s->fd >= 0) {
+        close(s->fd);
+    }
+    g_free(s->path);
+    fs.path = g_strdup(path);
+    *s = fs;
     return 0;
 }
 

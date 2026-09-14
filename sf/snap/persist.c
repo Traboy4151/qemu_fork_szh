@@ -1121,7 +1121,6 @@ static int sf_persist_ensure_dirs(const char *dir, Error **errp)
 static int sf_promote_root_ram(SfSnapNode *root, const char *dir, Error **errp)
 {
     char *path = g_build_filename(dir, "root.ram", NULL);
-    SfRamStore fs;
     int ret;
 
     if (!root->ram.data || root->ram.map_len != sf_blocks_root_len()) {
@@ -1139,23 +1138,11 @@ static int sf_promote_root_ram(SfSnapNode *root, const char *dir, Error **errp)
         return ret;
     }
 
-    ret = sf_rootstore_create_file(&fs, path, errp);
+    /* 方案Y: no write mapping. The root's slots keep their address, so nothing
+     * that names them needs to hear about the swap. */
+    ret = sf_rootstore_to_file(&root->ram, path, errp);
     if (ret == 0) {
-        ret = sf_rootstore_pwrite(&fs, 0, root->ram.data, root->ram.map_len,
-                                  errp);   /* 方案Y: no write mapping */
-    }
-    if (ret == 0) {
-        ret = sf_rootstore_seal(&fs, errp);
-    }
-    if (ret == 0) {
-        /* Swap the root backing in place; sf_resolve reads root->ram.data live,
-         * so no re-registration is needed (the tracker keys off live RAM, not a
-         * separate shadow pointer). */
-        sf_ramstore_destroy(&root->ram);
-        root->ram = fs;
         root->state = SF_SNAP_PERSISTED;
-    } else {
-        sf_ramstore_destroy(&fs);
     }
     g_free(path);
     return ret;

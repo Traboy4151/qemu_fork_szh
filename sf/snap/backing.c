@@ -18,10 +18,18 @@
 
 /* ---- dense page space + slot reservation --------------------------------
  * One PROT_NONE reservation holds every slot, so data[s] is base + s*page and
- * costs no lookup. Slots [0,N) are the root's — its own file/anon mapping, not
- * part of the reservation, so a promote or a cold-start remap of root.ram stays
- * exactly what it is today. The reservation is VA only (MAP_NORESERVE): what a
- * range costs is decided when a store maps its pages into it.
+ * costs no lookup. It is cut into three by address:
+ *   [0, N)    the root: root.ram (or the anon root) mapped MAP_FIXED here;
+ *   [N, S)    the **file segment**: stores that are a file from creation on
+ *             (op `S`, cold start / refresh) — a read-only view of the page
+ *             cache, never on the free list;
+ *   [S, cap)  the **anon segment**: stores a save writes into, the slot pool
+ *             and the free list.
+ * S is the middle of the reservation. The reservation is VA only
+ * (MAP_NORESERVE): what a range costs is decided when a store maps its pages
+ * into it. Giving a range back is always a MAP_FIXED PROT_NONE over it, never a
+ * munmap: a hole in the middle of the reservation is where the next unrelated
+ * mmap of the process would land.
  * ponytail: one VMA per live store plus one per hole — a few thousand for the
  * trees we build, against a max_map_count of 65530. Coalesce ranges per node if
  * a workload ever keeps tens of thousands of nodes alive at once. */
@@ -39,6 +47,8 @@
 SfBackingHot sf_backing_hot;
 static uint64_t  g_slot_va_len;
 static uint32_t  g_slot_cap;    /* slots the reservation can hold */
+static uint32_t  g_file_base;   /* first slot of the file segment: N, aligned */
+static uint32_t  g_anon_base;   /* S: first slot of the anon segment */
 
 /* MADV_FREE (Linux 4.5): hand the kernel the right to take these pages under
  * pressure, but leave them mapped and intact until it does. A build header
@@ -48,9 +58,9 @@ static uint32_t  g_slot_cap;    /* slots the reservation can hold */
 #endif
 
 /* What the VA of a slot range currently carries. A range that came back from a
- * store keeps its ANON mapping (see g_segs below); a FILE view (方案Y promote)
- * must go back to the reservation instead, because its pages are the page
- * cache's, not ours to hand to the next store. */
+ * store keeps its ANON mapping (see g_segs below); a FILE view must go back to
+ * the reservation instead, because its pages are the page cache's, not ours to
+ * hand to the next store. */
 enum { SF_SLOT_MAP_NONE, SF_SLOT_MAP_ANON, SF_SLOT_MAP_FILE };
 
 /* Slot ranges, sorted by s0: the allocator AND the slot -> owning node map
@@ -71,17 +81,22 @@ typedef struct {
 } SfSlotSeg;
 static SfSlotSeg *g_segs;
 static uint32_t   g_n_segs, g_segs_cap;
-/* Allocation high water and how much of the LAST allocation came from below it
+/* How much of the LAST allocation came from below its segment's high water
  * (i.e. backfilled a gap a delete left). Read out per snapshot as slots_reused. */
-static uint32_t   g_slot_hwm, g_last_reused;
+static uint32_t   g_last_reused;
 /* Slots the LAST allocation took out of a free interval, i.e. that cost no
  * fault and no clear. Read out per snapshot as slots_pool_hit. */
 static uint32_t   g_last_pool_hit;
 
-/* page_of, indexed by slot - N (root slots answer by identity and are never
- * stored). Grown to the allocator's high water. */
-static uint32_t *g_page_of;
-static uint32_t  g_slot_arr_cap;   /* entries allocated */
+/* One segment's page_of, indexed by slot - base (root slots answer by identity
+ * and are never stored), grown to the segment's high water. One array per
+ * segment keeps each one's size its own peak, whatever S is. */
+typedef struct {
+    uint32_t *page_of;
+    uint32_t  cap;      /* entries allocated */
+    uint32_t  hwm;      /* allocation high water, absolute slot */
+} SfSlotPart;
+static SfSlotPart g_file, g_anon;
 
 /* ---- versions (tracker session) ---- */
 static SfSnapNode *g_ver_active;   /* the node versions[] is baselined to */
@@ -129,6 +144,18 @@ uint8_t *sf_pidx_to_host(uint32_t p)
            (size_t)(p - sf_backing_hot.pgbase[b]) * qemu_real_host_page_size();
 }
 
+/* Slots per huge page: every store starts on one, so its first fault can take a
+ * whole 2 MiB instead of walking the leading partial block 4 KiB at a time. N is
+ * whatever guest RAM happens to be, so without this the diff slots start off by
+ * ~half a huge page and every store pays ~512 small faults. The gap this leaves
+ * is address space plus 4 B per skipped slot in page_of. */
+static uint32_t sf_slot_align(void)
+{
+    size_t psize = qemu_real_host_page_size();
+
+    return psize < (2u << 20) ? (uint32_t)((2u << 20) / psize) : 1u;
+}
+
 static void sf_slots_pool_init(void);
 static void sf_anchors_destroy(void);
 
@@ -166,7 +193,9 @@ void sf_slots_init(void)
                      "tree has nowhere to put page copies", strerror(errno));
         abort();
     }
-    if (sf_backing_hot.n_pages >= g_slot_cap) {
+    g_file_base = ROUND_UP((uint32_t)sf_backing_hot.n_pages, sf_slot_align());
+    g_anon_base = ROUND_DOWN(g_slot_cap / 2, sf_slot_align());
+    if (g_file_base >= g_anon_base) {
         error_report("sf: guest RAM (%zu pages) does not fit the slot space "
                      "(%u slots)", sf_backing_hot.n_pages, g_slot_cap);
         abort();
@@ -180,7 +209,7 @@ void sf_slots_destroy(void)
         munmap(sf_backing_hot.slot_va, g_slot_va_len);
         sf_backing_hot.slot_va = NULL;
         g_slot_va_len = 0;
-        g_slot_cap = 0;
+        g_slot_cap = g_file_base = g_anon_base = 0;
     }
     g_free(sf_backing_hot.pgbase);
     sf_backing_hot.pgbase = NULL;
@@ -188,19 +217,19 @@ void sf_slots_destroy(void)
     g_free(g_segs);
     g_segs = NULL;
     g_n_segs = g_segs_cap = 0;
-    g_slot_hwm = g_last_reused = g_last_pool_hit = 0;
-    g_free(g_page_of);
-    g_page_of = NULL;
-    g_slot_arr_cap = 0;
+    g_last_reused = g_last_pool_hit = 0;
+    g_free(g_file.page_of);
+    g_free(g_anon.page_of);
+    g_file = g_anon = (SfSlotPart){ 0 };
     sf_anchors_destroy();
 }
 
 /* ---- slot allocator ------------------------------------------------------ */
 
-static void sf_slot_arrays_grow(uint32_t top)
+static void sf_slot_part_grow(SfSlotPart *part, uint32_t base, uint32_t top)
 {
-    uint32_t want = top > sf_backing_hot.n_pages ? top - (uint32_t)sf_backing_hot.n_pages : 0;
-    uint32_t cap = g_slot_arr_cap;
+    uint32_t want = top - base;
+    uint32_t cap = part->cap;
 
     if (want <= cap) {
         return;
@@ -208,8 +237,8 @@ static void sf_slot_arrays_grow(uint32_t top)
     while (cap < want) {
         cap = cap ? cap * 2 : 4096;
     }
-    g_page_of = g_renew(uint32_t, g_page_of, cap);
-    g_slot_arr_cap = cap;
+    part->page_of = g_renew(uint32_t, part->page_of, cap);
+    part->cap = cap;
 }
 
 /* Index of the first segment with s0 >= @s. */
@@ -226,18 +255,6 @@ static uint32_t sf_seg_lower(uint32_t s)
         }
     }
     return lo;
-}
-
-/* Slots per huge page: every store starts on one, so its first fault can take a
- * whole 2 MiB instead of walking the leading partial block 4 KiB at a time. N is
- * whatever guest RAM happens to be, so without this the diff slots start off by
- * ~half a huge page and every store pays ~512 small faults. The gap this leaves
- * is address space plus 4 B per skipped slot in page_of. */
-static uint32_t sf_slot_align(void)
-{
-    size_t psize = qemu_real_host_page_size();
-
-    return psize < (2u << 20) ? (uint32_t)((2u << 20) / psize) : 1u;
 }
 
 static void sf_seg_insert(uint32_t at, uint32_t s0, uint32_t n,
@@ -276,7 +293,8 @@ static void sf_seg_coalesce(uint32_t at)
     }
 }
 
-/* First fit over the free intervals. Returns the range's s0, already owned by
+/* First fit over the free intervals (all of them in the anon segment). Returns
+ * the range's s0, already owned by
  * @owner and already carrying its mapping and its pages, or SF_SLOT_NONE when
  * no interval holds @n aligned slots. */
 static uint32_t sf_slots_carve(SfSnapNode *owner, uint32_t n, uint32_t align)
@@ -308,41 +326,45 @@ static uint32_t sf_slots_carve(SfSnapNode *owner, uint32_t n, uint32_t align)
     return SF_SLOT_NONE;
 }
 
-uint32_t sf_slots_alloc(SfSnapNode *owner, uint32_t n)
+uint32_t sf_slots_alloc(SfSnapNode *owner, uint32_t n, bool file)
 {
     uint32_t align = sf_slot_align();
-    uint32_t cur = ROUND_UP((uint32_t)sf_backing_hot.n_pages, align);   /* root owns [0,N) */
-    uint32_t at = 0;
+    uint32_t lo = file ? g_file_base : g_anon_base;
+    uint32_t hi = file ? g_anon_base : g_slot_cap;
+    SfSlotPart *part = file ? &g_file : &g_anon;
+    uint32_t cur, at;
 
     if (!sf_backing_hot.slot_va || !n) {
         return SF_SLOT_NONE;   /* an empty store owns no slot range */
     }
     /* A free interval first: its pages are already ours, so the map that
-     * follows is a no-op instead of a fault-and-clear of the whole range. */
+     * follows is a no-op instead of a fault-and-clear of the whole range. A
+     * file view has no use for them — it maps the page cache over the range. */
     g_last_pool_hit = 0;
-    cur = sf_slots_carve(owner, n, align);
+    cur = file ? SF_SLOT_NONE : sf_slots_carve(owner, n, align);
     if (cur != SF_SLOT_NONE) {
         g_last_pool_hit = n;
         goto out;
     }
-    /* First fit over the gaps between the ranges we hold — live and free alike,
-     * a free one being ours to hand out again. Ranges are few (one per node), so
-     * the scan is cheaper than a second index to keep in sync. */
-    cur = ROUND_UP((uint32_t)sf_backing_hot.n_pages, align);
-    for (at = 0; at < g_n_segs; at++) {
+    /* First fit over the gaps between the ranges we hold in this segment — live
+     * and free alike, a free one being ours to hand out again. Ranges are few
+     * (one per node), so the scan is cheaper than a second index to keep in
+     * sync. */
+    cur = lo;
+    for (at = sf_seg_lower(lo); at < g_n_segs && g_segs[at].s0 < hi; at++) {
         if (g_segs[at].s0 >= cur && g_segs[at].s0 - cur >= n) {
             break;
         }
         cur = MAX(cur, ROUND_UP(g_segs[at].s0 + g_segs[at].n, align));
     }
-    if (cur > g_slot_cap || g_slot_cap - cur < n) {
+    if (cur > hi || hi - cur < n) {
         return SF_SLOT_NONE;
     }
     sf_seg_insert(at, cur, n, owner, SF_SLOT_MAP_NONE, false);
 out:
-    g_last_reused = cur < g_slot_hwm ? MIN(n, g_slot_hwm - cur) : 0;
-    g_slot_hwm = MAX(g_slot_hwm, cur + n);
-    sf_slot_arrays_grow(cur + n);
+    g_last_reused = cur < part->hwm ? MIN(n, part->hwm - cur) : 0;
+    part->hwm = MAX(part->hwm, cur + n);
+    sf_slot_part_grow(part, lo, cur + n);
     return cur;
 }
 
@@ -383,9 +405,9 @@ void sf_slots_free(uint32_t s0, uint32_t n)
         sf_seg_coalesce(at);
         return;
     }
-    if (sf_backing_hot.slot_va && s0 >= sf_backing_hot.n_pages) {
-        /* A file view, or an allocation whose mapping never landed. Back to
-         * reservation: drops the pages AND keeps the VA ours. Failing here loses
+    if (sf_backing_hot.slot_va) {
+        /* A file view, the root, or an allocation whose mapping never landed.
+         * Back to reservation: drops the pages AND keeps the VA ours. Failing here loses
          * no data (the next allocation of this range maps over it), but it does
          * keep the pages resident — say so rather than leak quietly. */
         if (mmap(sf_backing_hot.slot_va + (size_t)s0 * psize, (size_t)n * psize, PROT_NONE,
@@ -410,7 +432,7 @@ void sf_slots_free(uint32_t s0, uint32_t n)
 static void sf_slots_pool_init(void)
 {
     size_t psize = qemu_real_host_page_size();
-    uint32_t s0 = ROUND_UP((uint32_t)sf_backing_hot.n_pages, sf_slot_align());
+    uint32_t s0 = g_anon_base;
     uint64_t want = (uint64_t)sf_config()->slot_pool_mb << 20;
     uint32_t n;
     void *p;
@@ -516,6 +538,15 @@ uint8_t *sf_slots_map_anon(uint32_t s0, uint32_t n, Error **errp)
     return p;
 }
 
+uint8_t *sf_slots_map_root(int fd, Error **errp)
+{
+    uint32_t n = (uint32_t)sf_backing_hot.n_pages;
+
+    return fd < 0 ? sf_slots_map(0, n, PROT_READ | PROT_WRITE,
+                                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0, errp)
+                  : sf_slots_map(0, n, PROT_READ, MAP_PRIVATE, fd, 0, errp);
+}
+
 uint8_t *sf_slots_map_file(uint32_t s0, uint32_t n, int fd, uint64_t off,
                            Error **errp)
 {
@@ -532,7 +563,7 @@ uint8_t *sf_slots_map_file(uint32_t s0, uint32_t n, int fd, uint64_t off,
 
 uint8_t *sf_slot_page(uint32_t s)
 {
-    if (s == SF_SLOT_NONE) {
+    if (s == SF_SLOT_NONE || !sf_backing_hot.slot_va) {
         return NULL;
     }
     return sf_backing_slot_page(&sf_backing_hot, s);
@@ -540,12 +571,20 @@ uint8_t *sf_slot_page(uint32_t s)
 
 uint32_t sf_slot_page_of(uint32_t s)
 {
-    return s < sf_backing_hot.n_pages ? s : g_page_of[s - sf_backing_hot.n_pages];
+    if (s < sf_backing_hot.n_pages) {
+        return s;
+    }
+    return s < g_anon_base ? g_file.page_of[s - g_file_base]
+                           : g_anon.page_of[s - g_anon_base];
 }
 
 void sf_slot_set_page_of(uint32_t s, uint32_t p)
 {
-    g_page_of[s - sf_backing_hot.n_pages] = p;
+    if (s < g_anon_base) {
+        g_file.page_of[s - g_file_base] = p;
+    } else {
+        g_anon.page_of[s - g_anon_base] = p;
+    }
 }
 
 /* The live store range holding @s, or NULL (the root's own copies, a freed
@@ -1459,16 +1498,10 @@ void sf_backing_forget_versions(void)
 
 void sf_backing_build(SfSnapNode *active)
 {
-    SfSnapNode *root = active;
-
     sf_backing_free();
     if (!active || !sf_backing_hot.pgbase) {
         return;
     }
-    while (root->parent) {
-        root = root->parent;
-    }
-    sf_backing_hot.root_data = root->ram.data;   /* stable while armed */
     g_ver_active = active;
     sf_backing_hot.versions = g_new(SfVersion, sf_backing_hot.n_pages ? sf_backing_hot.n_pages : 1);
     memset(sf_backing_hot.versions, 0xFF, sf_backing_hot.n_pages * sizeof(*sf_backing_hot.versions));
@@ -1484,7 +1517,6 @@ void sf_backing_free(void)
     g_free(sf_backing_hot.versions);
     sf_backing_hot.versions = NULL;
     g_ver_active = NULL;
-    sf_backing_hot.root_data = NULL;
     g_free(g_build.d);
     g_build = (SfAnchorRec){ 0 };
     g_build_parent = NULL;

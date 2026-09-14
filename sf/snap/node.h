@@ -108,7 +108,7 @@ typedef struct SfRamStore {
     SfBacking   backing;
     uint32_t    n_pages;
     int         fd;        /* FILE backing fd; -1 for ANON */
-    void       *map_base;  /* root: contiguous mmap base */
+    void       *map_base;  /* root: its slots [0,N), i.e. the reservation base */
     size_t      map_len;   /* root: contiguous mmap length; 0 otherwise */
     char       *path;      /* FILE backing path, for root.ram persist fast path */
     void       *stage;     /* FILE creator only (方案Y, plan 2026-07-17-03): anon
@@ -237,6 +237,9 @@ uint64_t sf_blocks_root_len(void);
 int   sf_rootstore_create_anon(SfRamStore *s);
 int   sf_rootstore_create_file(SfRamStore *s, const char *path, Error **errp);
 int   sf_rootstore_open_file(SfRamStore *s, const char *path, Error **errp);
+/* Root promote to a different file: write the root out to @path, then map it
+ * over the root's slots [0,N) in place (same address, same slot numbers). */
+int   sf_rootstore_to_file(SfRamStore *s, const char *path, Error **errp);
 int   sf_rootstore_seal(SfRamStore *s, Error **errp);
 uint8_t *sf_rootstore_page(const SfRamStore *s, SfPageKey key);
 void  sf_node_observe_id(uint32_t id);

@@ -7,9 +7,10 @@
  * rewritten when a store moves (promote swaps a node's whole store for a
  * file-backed one) or when a node is squashed away.
  *
- *   data[s]         the 4 KB copy. Slots [0,N) are the root's full-RAM shadow
- *                   (slot s IS dense page s); the rest live in one PROT_NONE VA
- *                   reservation that each node's store maps its own range into.
+ *   data[s]         the 4 KB copy, at reservation base + s pages: one PROT_NONE
+ *                   VA reservation that each store maps its own range into.
+ *                   Slots [0,N) are the root's full-RAM shadow (slot s IS dense
+ *                   page s).
  *   page_of[s]      which dense page this copy is of. On disk with the node.
  *
  * A **version** of page p is one such copy; versions[p] is the one the ACTIVE
@@ -60,11 +61,13 @@ bool     sf_key_to_pidx(SfPageKey key, size_t *out);   /* false = not guest RAM 
 uint8_t *sf_pidx_to_host(uint32_t p);   /* live guest page; NULL if out of range */
 
 /* Allocate/free a contiguous slot range for @owner's store (@owner may be NULL
- * for a store with no node behind it). Returns SF_SLOT_NONE if the reservation
- * is exhausted. Freeing an anon range puts it in the free list — mapping and
- * (MADV_FREE'd) pages kept, so the next store carved out of it pays no fault
- * and no clear; a file view goes back to PROT_NONE instead. */
-uint32_t sf_slots_alloc(SfSnapNode *owner, uint32_t n);
+ * for a store with no node behind it), in the file segment when the store is a
+ * file view from creation on (@file), else in the anon segment. Returns
+ * SF_SLOT_NONE if that segment is exhausted. Freeing an anon range puts it in
+ * the free list — mapping and (MADV_FREE'd) pages kept, so the next store
+ * carved out of it pays no fault and no clear; a file view goes back to
+ * PROT_NONE instead, and so does the root's [0,N). */
+uint32_t sf_slots_alloc(SfSnapNode *owner, uint32_t n, bool file);
 void     sf_slots_free(uint32_t s0, uint32_t n);
 /* Slots the last sf_slots_alloc took from below the allocation high water — i.e.
  * backfilled into a range a delete gave back. 0 = it grew the high water. */
@@ -77,6 +80,10 @@ uint32_t sf_slots_last_pool_hit(void);
 uint8_t *sf_slots_map_anon(uint32_t s0, uint32_t n, Error **errp);
 uint8_t *sf_slots_map_file(uint32_t s0, uint32_t n, int fd, uint64_t off,
                            Error **errp);
+/* The root's slots [0,N): @fd's first N pages read-only (root.ram), or writable
+ * anon memory when @fd < 0. MAP_FIXED, so mapping it again swaps the backing in
+ * one step at the same address. */
+uint8_t *sf_slots_map_root(int fd, Error **errp);
 
 uint8_t *sf_slot_page(uint32_t s);      /* data[s]; NULL if unmapped/no root */
 uint32_t sf_slot_page_of(uint32_t s);
@@ -114,7 +121,6 @@ SfVersion sf_version_walk(SfSnapNode *from, uint32_t p, size_t *steps);
 typedef struct SfBackingHot {
     SfVersion *versions;    /* versions[p]; NULL = no tracker session armed */
     size_t    *pgbase;      /* [b] = first dense idx of block b; [n] = N */
-    uint8_t   *root_data;   /* the root store's copies: slots [0,N) */
     uint8_t   *slot_va;     /* reservation base (slot 0 would live here) */
     size_t     n_pages;     /* N */
     unsigned   page_shift;  /* log2(host page): slot/page arithmetic is a shift */
@@ -152,13 +158,11 @@ static inline void sf_snap_hot_load(SfSnapHot *h, void *target)
     }
 }
 
-/* data[s] for a slot known not to be SF_SLOT_NONE. NULL if its half of the
- * space is unmapped (no root store / no reservation). */
+/* data[s] for a slot known not to be SF_SLOT_NONE, with a reservation standing
+ * (any armed table implies one). */
 static inline uint8_t *sf_backing_slot_page(const SfBackingHot *hb, uint32_t s)
 {
-    uint8_t *base = s < hb->n_pages ? hb->root_data : hb->slot_va;
-
-    return base ? base + ((size_t)s << hb->page_shift) : NULL;
+    return hb->slot_va + ((size_t)s << hb->page_shift);
 }
 
 /* The lazy fill: @p has no versions[] entry yet (backing.c). */
@@ -168,8 +172,7 @@ uint8_t *sf_backing_page_slow(size_t p);
  * The owner_active page for the guest page at host VA @host, in one straight
  * line (plan 2026-09-01-01 D59 (2)): block scan, shift to the dense index,
  * versions[] read, slot arithmetic — no call, no division, no getpagesize() on
- * the way. NULL when unarmed, when @host lies outside every block, or when the
- * slot is unmapped.
+ * the way. NULL when unarmed or when @host lies outside every block.
  */
 static inline uint8_t *sf_backing_page_host(const SfSnapHot *h, const void *host)
 {
