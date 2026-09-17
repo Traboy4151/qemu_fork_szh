@@ -114,6 +114,15 @@ int  sf_snap_node_open(SfSnapNode *n, Error **errp);
  * branch already walked is. */
 int  sf_snap_open_path(SfSnapNode *dst, Error **errp);
 
+/* The diff stores only, for a node whose PAGES a restore or an anchor needs but
+ * which is not the restore target: @n alone, or @dst's whole root path. Opening a
+ * .dev reparses it INTO the live devices (sf_preparse_stream's side effect), so
+ * doing that for a start point after the target's device replay would land the
+ * vCPU on the start point's registers; the device half waits until the node is on
+ * a restore target's path (sf_snap_open_path). */
+int  sf_snap_node_open_ram(SfSnapNode *n, Error **errp);
+int  sf_snap_open_path_ram(SfSnapNode *dst, Error **errp);
+
 /* Put every anchor this process declared whose node is already on disk into @dir
  * (delta file first, then the anchors.log line). Driven by promote and persist; an
  * anchor whose node is still memory-only waits for that node's promote. */

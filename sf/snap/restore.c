@@ -1051,10 +1051,11 @@ static size_t sf_restore_apply_ram(SfSnapNode *dst, SfSnapNode *src,
     if (anchor) {
         /* Its store and its ancestors' may still be on disk only: the pick just
          * made this node part of the restore. A tree that cannot open them is
-         * broken, and a quiet fall back to the plain walk would hide that. */
+         * broken, and a quiet fall back to the plain walk would hide that. Pages
+         * only: dst's devices are already replayed (persist.h). */
         Error *err = NULL;
 
-        if (sf_snap_open_path(anchor, &err) < 0) {
+        if (sf_snap_open_path_ram(anchor, &err) < 0) {
             error_report("sf: restore start point %u: %s", anchor->id,
                          error_get_pretty(err));
             abort();

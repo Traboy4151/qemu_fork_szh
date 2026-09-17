@@ -1488,48 +1488,57 @@ out:
 static uint64_t sf_stores_opened;
 static uint64_t sf_store_bytes_opened;
 
+int sf_snap_node_open_ram(SfSnapNode *n, Error **errp)
+{
+    if (!n->lazy.dir || n->lazy.ram_open || !n->parent) {
+        return 0;          /* minted here, already open, or root (root.ram is mapped) */
+    }
+    if (sf_load_node_ram(n->lazy.dir, n, errp) < 0) {
+        return -1;
+    }
+    n->lazy.ram_open = true;
+    sf_stores_opened++;
+    sf_store_bytes_opened += (uint64_t)n->ram.n_pages * qemu_real_host_page_size();
+    return 0;
+}
+
 int sf_snap_node_open(SfSnapNode *n, Error **errp)
 {
     char dname[32];
-    int ret;
 
     if (!n->lazy.dir) {
         return 0;                       /* minted here, or already open */
     }
+    if (sf_snap_node_open_ram(n, errp) < 0) {
+        return -1;
+    }
     if (n->parent) {
-        if (sf_load_node_ram(n->lazy.dir, n, errp) < 0) {
-            return -1;
-        }
         snprintf(dname, sizeof(dname), "nodes/%u.dev", n->id);
     } else {
         snprintf(dname, sizeof(dname), "root.dev");
     }
-    ret = sf_load_dev(n->lazy.dir, dname, n->lazy.dev_len, n->lazy.dev_crc,
-                      &n->dev, errp);
-    if (ret < 0) {
-        /* The node stays marked unopened, and what the .ram half did is undone, so a
-         * second try fails the same way instead of quietly resolving this node's pages
-         * through an empty store. */
-        if (n->parent) {
-            sf_ramstore_destroy(&n->ram);
-        }
+    /* A failure leaves the node device-pending with its (valid) diff store open, so
+     * a second try reads the same .dev and fails the same way. */
+    if (sf_load_dev(n->lazy.dir, dname, n->lazy.dev_len, n->lazy.dev_crc,
+                    &n->dev, errp) < 0) {
         return -1;
-    }
-    if (n->parent) {
-        sf_stores_opened++;
-        sf_store_bytes_opened += (uint64_t)n->ram.n_pages *
-                                 qemu_real_host_page_size();
     }
     g_free(n->lazy.dir);
     n->lazy.dir = NULL;
     return 0;
 }
 
+static void sf_store_path_report(SfSnapNode *dst)
+{
+    fprintf(stderr, "sf-store: path id=%u depth=%u opened=%" PRIu64
+            " bytes=%" PRIu64 "\n", dst->id, dst->depth, sf_stores_opened,
+            sf_store_bytes_opened);
+}
+
 int sf_snap_open_path(SfSnapNode *dst, Error **errp)
 {
     g_autoptr(GPtrArray) path = NULL;
     SfSnapNode *n;
-    int ret = 0;
 
     /* The unopened nodes on a path are always its deepest stretch — opening goes
      * root first, so a node is open only when its ancestors are — which makes the
@@ -1550,16 +1559,37 @@ int sf_snap_open_path(SfSnapNode *dst, Error **errp)
         SfSnapNode *node = g_ptr_array_index(path, k);
 
         if (node->lazy.dir && sf_snap_node_open(node, errp) < 0) {
-            ret = -1;
-            break;
+            return -1;
         }
     }
-    if (ret == 0) {
-        fprintf(stderr, "sf-store: path id=%u depth=%u opened=%" PRIu64
-                " bytes=%" PRIu64 "\n", dst->id, dst->depth, sf_stores_opened,
-                sf_store_bytes_opened);
+    sf_store_path_report(dst);
+    return 0;
+}
+
+int sf_snap_open_path_ram(SfSnapNode *dst, Error **errp)
+{
+    g_autoptr(GPtrArray) path = g_ptr_array_new();
+    bool opened = false;
+
+    /* ponytail: a full chain walk per call (a node can have its store opened alone,
+     * so "pending ones are the deepest stretch" does not hold here). Callers are a
+     * cross restore that picked an anchor and an anchor declaration, both of which
+     * walk the chain anyway. */
+    for (SfSnapNode *n = dst; n; n = n->parent) {
+        if (n->parent && n->lazy.dir && !n->lazy.ram_open) {
+            g_ptr_array_add(path, n);
+        }
     }
-    return ret;
+    for (guint k = path->len; k-- > 0; ) {
+        if (sf_snap_node_open_ram(g_ptr_array_index(path, k), errp) < 0) {
+            return -1;
+        }
+        opened = true;
+    }
+    if (opened) {
+        sf_store_path_report(dst);
+    }
+    return 0;
 }
 
 /* One string field of the machine shape, compared against @live. */

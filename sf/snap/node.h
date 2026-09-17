@@ -167,11 +167,14 @@ typedef struct SfSnapNode {
     /* A node whose record has been read but whose on-disk state is not open yet
      * (persist.h「按需开 store」): the layer directory its record came from, plus
      * what that record said about its device stream. dir == NULL ⇔ there is
-     * nothing left to open — a node minted here, or one already opened. */
+     * nothing left to open — a node minted here, or one already opened. ram_open:
+     * its diff store is open but its device stream is not (a node used only for its
+     * pages — a restore start point, an anchor delta's copy — never reparses .dev). */
     struct {
         char    *dir;
         uint64_t dev_len;
         uint32_t dev_crc;
+        bool     ram_open;
     } lazy;
 } SfSnapNode;
 

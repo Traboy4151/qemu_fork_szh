@@ -13,7 +13,7 @@
 #include "qemu/queue.h"
 #include "sf/snap/node.h"
 #include "sf/snap/backing.h"
-#include "sf/snap/persist.h"   /* sf_snap_node_open: a delta's slots on first use */
+#include "sf/snap/persist.h"   /* sf_snap_node_open_ram: a delta's slots on first use */
 #include "qemu/bitmap.h"
 
 /* ---- dense page space + slot reservation --------------------------------
@@ -950,7 +950,7 @@ static uint32_t sf_anchor_slot_of(uint32_t node_id, uint32_t idx)
     if (!n->parent) {
         return idx;                      /* the root's copies: slot IS the page */
     }
-    if (sf_snap_node_open(n, &err) < 0) {
+    if (sf_snap_node_open_ram(n, &err) < 0) {
         error_report("sf: anchor delta: %s", error_get_pretty(err));
         abort();
     }
@@ -1332,7 +1332,7 @@ int sf_anchor_declare(uint32_t node_id, Error **errp)
                    "it by anchoring below %u instead", node_id, below, below);
         return -EPERM;
     }
-    if (sf_snap_open_path(x, errp) < 0) {
+    if (sf_snap_open_path_ram(x, errp) < 0) {
         return -1;
     }
     a = sf_anchor_nearest(x->parent);
