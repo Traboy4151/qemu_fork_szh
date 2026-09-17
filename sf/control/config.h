@@ -126,6 +126,8 @@ typedef struct {
     bool          fault_inject_cp_skip_tsc;
     bool          fault_inject_cp_skip_kvmclock;
     uint32_t      slot_pool_mb;
+    uint32_t      hugepage_wait_s;
+    bool          slot_pool_wait_expired;
     bool          save_nt;
     bool          diff_memcmp;
     bool          diff_stat;

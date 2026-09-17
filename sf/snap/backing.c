@@ -483,9 +483,14 @@ static void sf_slots_pool_init(void)
      * pages travel with their page tables, and nothing is left to fault from a
      * reservation the move does not carry over (clear_vma_resv_huge_pages).
      */
-    p = mmap(NULL, len, PROT_READ | PROT_WRITE,
+    if (sf_config()->slot_pool_wait_expired) {
+        p = MAP_FAILED;
+        errno = ENOMEM;
+    } else {
+        p = mmap(NULL, len, PROT_READ | PROT_WRITE,
              MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | (21 << MAP_HUGE_SHIFT),
              -1, 0);
+    }
     if (p != MAP_FAILED) {
         if (qemu_madvise(p, len, QEMU_MADV_POPULATE_WRITE) < 0) {
             warn_report("sf: slot pool not populated: %s — its pages fault in "
@@ -494,19 +499,22 @@ static void sf_slots_pool_init(void)
         if (mremap(p, len, len, MREMAP_MAYMOVE | MREMAP_FIXED, at) == MAP_FAILED) {
             /* Rare (ENOMEM inside the move); the range may now be a hole, and
              * the THP mapping below lands on it either way. */
-            warn_report("sf: slot pool not moved into place: %s", strerror(errno));
+            int move_errno = errno;
             munmap(p, len);
+            errno = move_errno;
             p = MAP_FAILED;
         } else {
             p = at;
         }
-    } else {
+    }
+    if (p == MAP_FAILED) {
         /* stderr, not warn_report: under an HMP command (the selftest arms from
          * one) that would go to the monitor and miss the log. */
         fprintf(stderr, "sf-slots: warning: slot pool: %zu hugetlb pages not "
                 "mapped (%s) — falling back to THP, which compacts at arm time; "
-                "reserve them with vm.nr_hugepages (scripts/setup-env.sh)\n",
-                (size_t)(len / SF_SLOT_HUGE), strerror(errno));
+                "admission=%s (owners and wait time: hugepage-claim.txt)\n",
+                (size_t)(len / SF_SLOT_HUGE), strerror(errno),
+                sf_config()->slot_pool_wait_expired ? "wait_timeout" : "mapping_failed");
     }
     if (p == MAP_FAILED) {
         hugetlb = false;
