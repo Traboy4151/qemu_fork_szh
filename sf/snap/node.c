@@ -308,7 +308,7 @@ int sf_blocks_enumerate(Error **errp)
             descs[n].host = block->host;
             descs[n].len = block->used_length;
             descs[n].root_off = root_off;
-            g_strlcpy(descs[n].idstr, block->idstr ? block->idstr : "",
+            g_strlcpy(descs[n].idstr, block->idstr,
                       sizeof(descs[n].idstr));
             /* Page-aligned per block, so block-order byte offset == dense page
              * index × page: root.ram IS slots [0,N) laid out in order. */
