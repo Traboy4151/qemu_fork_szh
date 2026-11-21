@@ -63,4 +63,7 @@ bool sf_cp_execute_and_reply(uint32_t val);
  * restore is fatal, never a guest sentinel). */
 bool sf_checkpoint_restore(uint32_t id);
 
+/* Require the current kernel patch ABI and feature bits before using sf KVM. */
+void sf_kvm_require_caps(unsigned int required, const char *feature);
+
 #endif /* SF_CHECKPOINT_H */

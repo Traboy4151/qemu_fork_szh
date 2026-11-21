@@ -54,6 +54,7 @@
 #include "qemu/range.h"
 #include "sf/track/tracker.h"
 #include "sf/control/config.h"
+#include "sf/checkpoint.h"
 
 #include "hw/core/boards.h"
 #include "system/stats.h"
@@ -1551,8 +1552,7 @@ int sf_kvm_arena_setup(void *base, size_t size)
     }
     r = kvm_vm_ioctl(kvm_state, KVM_SF_ARENA_SETUP, &a);
     if (r < 0) {
-        error_report("sf: KVM_SF_ARENA_SETUP failed: %s (sf-kvm patch v2 loaded?)",
-                     strerror(-r));
+        error_report("sf: KVM_SF_ARENA_SETUP failed: %s", strerror(-r));
     }
     return r;
 }
@@ -1560,7 +1560,12 @@ int sf_kvm_arena_setup(void *base, size_t size)
 void sf_kvm_arena_teardown(void)
 {
     if (kvm_state) {
-        kvm_vm_ioctl(kvm_state, KVM_SF_ARENA_TEARDOWN, 0);
+        int ret = kvm_vm_ioctl(kvm_state, KVM_SF_ARENA_TEARDOWN, 0);
+
+        if (ret < 0) {
+            error_report("sf: KVM_SF_ARENA_TEARDOWN failed: %s", strerror(-ret));
+            abort();
+        }
     }
 }
 
@@ -3819,6 +3824,7 @@ void kvm_cpu_synchronize_post_init(CPUState *cpu)
      * only advances in guest mode; 0 => stock. Fail-loud if requested but the
      * sf-kvm patch isn't loaded — a silently-unfrozen run defeats the point. */
     if (cpu == first_cpu && sf_config()->time_freeze) {
+        sf_kvm_require_caps(KVM_SF_CAP_TSC_FREEZE, "KVM TSC freeze");
         int r = kvm_vm_ioctl(kvm_state, KVM_SF_TSC_FREEZE, 0);
         if (r) {
             error_report("sf: KVM_SF_TSC_FREEZE failed: %s (sf-kvm freeze patch loaded? single-vCPU?)",

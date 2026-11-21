@@ -35,10 +35,19 @@ int sf_kvm_force_tsc(CPUState *cs, uint64_t value);
 /* Read the guest TSC via KVM_GET_MSRS(MSR_IA32_TSC). */
 uint64_t sf_kvm_read_tsc(CPUState *cs);
 
+/* Effective vCPU TSC frequency in kHz, or a negative errno. */
+int sf_kvm_read_tsc_khz(CPUState *cs);
+
 /* Re-freeze: force the guest TSC to the value already replayed into CPUState
  * (env->tsc = the snapshot's T0). Call after cpu_synchronize_post_init on the
  * restore/snapshot-freeze paths so the rewind actually sticks. */
-void sf_kvm_refreeze_tsc(CPUState *cs);
+int sf_kvm_refreeze_tsc(CPUState *cs);
+
+/* Snapshot sync defers the deadline MSR until the forced TSC write succeeds. */
+void sf_kvm_synchronize_for_refreeze(CPUState *cs);
+
+/* Clear the live deadline before LAPIC state replay can rearm it. */
+int sf_kvm_cancel_tsc_deadline(CPUState *cs);
 
 /* Put @value into the guest's %RAX and push to KVM directly (KVM_GET_REGS → rax
  * → KVM_SET_REGS). Used by the CHECKPOINT port write handler to return the

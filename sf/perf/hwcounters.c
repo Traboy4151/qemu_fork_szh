@@ -93,6 +93,7 @@ SfHwGroup *sf_hw_open(bool guest_only)
     SfHwGroup *g = g_new(SfHwGroup, 1);
     int i, ok = 0;
 
+    sf_check_vcpu_affinity();
     for (i = 0; i < SF_HW_N; i++) {
         g->fd[i] = sf_hw_open_one(walk ? evs_walk[i].type : evs[i].type,
                                   walk ? evs_walk[i].config : evs[i].config,
@@ -125,6 +126,7 @@ SfHwGroup *sf_hw_open_hier(void)
     const uint64_t *cfg = sf_config()->stall_pmc ? cfg_stall : cfg_fill;
     SfHwGroup *g = g_new(SfHwGroup, 1);
     int i, ok = 0;
+    sf_check_vcpu_affinity();
     g->aperf_fd = g->mperf_fd = -1;   /* host group: no aperf/mperf */
     for (i = 0; i < SF_HW_N; i++) {
         struct perf_event_attr a;

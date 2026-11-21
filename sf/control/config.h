@@ -147,6 +147,7 @@ typedef struct {
     bool          mark;                /* SF_CP_MARK traps and prints its sf-mark: line */
 
     /* shm.* / dump.* / offer.* / vm.* */
+    char          vcpu_cpus[4096];    /* launcher-selected CPU list */
     bool          shm_fault_inject_no_remap;
     bool          shm_save;
     uint32_t      offer_max_bytes;
@@ -171,6 +172,11 @@ void sf_config_load(void);
 
 /* The live config (never NULL after sf_config_load; zero-valued before). */
 const SfConfig *sf_config(void);
+void sf_apply_vcpu_affinity(int cpu_index);
+void sf_check_vcpu_affinity(void);
+#ifdef CONFIG_LINUX
+bool sf_parse_cpu_mask(const char *list, cpu_set_t *mask);
+#endif
 
 /* Runtime setter for `sf_config <key> <val>` (HMP). Returns 0, or -1 with errp
  * set on an unclaimed key, a bad value, or a boot-tier key (those are fixed

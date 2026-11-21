@@ -4,6 +4,7 @@
  * Clean-room: no QEMU-Nyx code.
  */
 #include "qemu/osdep.h"
+#include "qemu/cutils.h"
 #include "qemu/error-report.h"
 #include "qapi/error.h"
 #include "sf/control/config.h"
@@ -12,6 +13,10 @@
 
 static SfConfig sf_cfg;
 static bool sf_cfg_loaded;
+#ifdef CONFIG_LINUX
+static __thread cpu_set_t sf_vcpu_affinity;
+static __thread bool sf_vcpu_affinity_set;
+#endif
 
 typedef enum {
     SF_T_STR,
@@ -97,6 +102,9 @@ static SfCfgItem sf_cfg_table[] = {
     { .key = "vm.tsc_scale", .type = SF_T_SCALE, .def = "1", .runtime = false,
       .dst = &sf_cfg.scale_ppm,
       .help = "perceived-time scale (1 = matched), stamped into the HEADER both as ppm and as the raw string. QEMU only records it; the launcher is what multiplies it into -cpu tsc-frequency and what bounds how far it may go" },
+    { .key = "vm.vcpu_cpus", .type = SF_T_STR, .def = "", .runtime = false,
+      .dst = &sf_cfg.vcpu_cpus, .cap = sizeof(sf_cfg.vcpu_cpus),
+      .help = "launcher-selected CPU list for a single KVM vCPU, as CPU indices or ranges; command line only" },
     { .key = "vm.worker_id", .type = SF_T_U32, .def = "0", .runtime = false,
       .dst = &sf_cfg.worker_id, .max = SF_ID_MAX_WORKER,
       .help = "this process' worker identity 0..255 — the high field of every node id it mints. Worker 0 additionally starts its local id counter at 1, because the root node occupies local 0; every other worker starts at 0, its root being somebody else's node. Out of range refuses to start, whether or not this run ever touches the snapshot tree" },
@@ -250,10 +258,10 @@ static SfCfgItem sf_cfg_table[] = {
      * T3/T7). These three hang off the restore timing path, not off the sampler. ---- */
     { .key = "perf.guest_pmc", .type = SF_T_BOOL, .def = "0", .runtime = false,
       .dst = &sf_cfg.guest_pmc,
-      .help = "needs perf.restore_time: the guest PMC group swaps its insns slot for Zen3 ls_tablewalker.dside, splitting DRAM fill into walk vs data (it keeps landing in the insns field — relabel offline)" },
+      .help = "needs perf.restore_time: Intel family 6 model 0xba adds separate guest load/store DTLB-walk counts alongside instructions and cycles; legacy Zen3 places its original D-side walk event in the instructions slot" },
     { .key = "perf.stall_pmc", .type = SF_T_BOOL, .def = "0", .runtime = false,
       .dst = &sf_cfg.stall_pmc,
-      .help = "needs perf.restore_time: the host PMC group swaps the miss hierarchy for cycles plus the two Zen3 queue-stall events (they keep landing in the dram/l3/ccx fields — relabel offline)" },
+      .help = "needs perf.restore_time: Intel family 6 model 0xba measures store-buffer stall cycles on P and separate store/load-buffer-full cycles on E, on the restore vCPU; legacy Zen3 uses its queue-stall profile" },
     { .key = "perf.restore_time", .type = SF_T_BOOL, .def = "0", .runtime = true,
       .dst = &sf_cfg.restore_time,
       .help = "the sf-time: line per restore/save plus its sub-buckets; also the one switch that opens the PMC groups, and only on the first timed restore that runs on a vCPU thread (a cold-start's boot restore is deliberately too early)" },
@@ -478,6 +486,10 @@ static void apply_or_die(const char *key, const char *val, const char *origin)
                      origin, key, nearest_key(key));
         exit(1);
     }
+    if (it->dst == &sf_cfg.vcpu_cpus && strcmp(origin, "cmdline -sf")) {
+        error_report("sf-config: %s: vm.vcpu_cpus must come from the launcher command line", origin);
+        exit(1);
+    }
     if (item_set(it, val, origin, &err) < 0) {
         error_report("sf-config: %s: %s", origin, error_get_pretty(err));
         exit(1);
@@ -639,6 +651,105 @@ void sf_config_load(void)
 const SfConfig *sf_config(void)
 {
     return &sf_cfg;
+}
+
+#ifdef CONFIG_LINUX
+bool sf_parse_cpu_mask(const char *p, cpu_set_t *mask)
+{
+    CPU_ZERO(mask);
+    for (;;) {
+        const char *end;
+        unsigned long first, last;
+
+        if (!g_ascii_isdigit(*p) || qemu_strtoul(p, &end, 10, &first)) {
+            return false;
+        }
+        last = first;
+        if (*end == '-') {
+            p = end + 1;
+            if (!g_ascii_isdigit(*p) || qemu_strtoul(p, &end, 10, &last)) {
+                return false;
+            }
+        }
+        if (first > last || last >= CPU_SETSIZE || (*end != ',' && *end)) {
+            return false;
+        }
+        for (unsigned long cpu = first; cpu <= last; cpu++) {
+            CPU_SET(cpu, mask);
+        }
+        if (!*end) {
+            return true;
+        }
+        p = end + 1;
+    }
+}
+#endif
+
+void sf_apply_vcpu_affinity(int cpu_index)
+{
+    const char *list = sf_cfg.vcpu_cpus;
+
+    if (!*list) {
+        return;
+    }
+#ifdef CONFIG_LINUX
+    cpu_set_t inherited, requested;
+
+    if (cpu_index != 0) {
+        error_report("sf-placement: vm.vcpu_cpus requires a single vCPU");
+        exit(1);
+    }
+    if (sched_getaffinity(0, sizeof(inherited), &inherited) < 0) {
+        error_report("sf-placement: read inherited vCPU affinity: %s", strerror(errno));
+        exit(1);
+    }
+    if (!sf_parse_cpu_mask(list, &requested)) {
+        error_report("sf-placement: invalid CPU list in vm.vcpu_cpus=%s", list);
+        exit(1);
+    }
+    for (size_t cpu = 0; cpu < CPU_SETSIZE; cpu++) {
+        if (CPU_ISSET(cpu, &requested) && !CPU_ISSET(cpu, &inherited)) {
+            error_report("sf-placement: CPU %zu is outside inherited vCPU affinity", cpu);
+            exit(1);
+        }
+    }
+    if (sched_setaffinity(0, sizeof(requested), &requested) < 0) {
+        error_report("sf-placement: apply vCPU affinity %s: %s",
+                     sf_cfg.vcpu_cpus, strerror(errno));
+        exit(1);
+    }
+    sf_vcpu_affinity = requested;
+    sf_vcpu_affinity_set = true;
+    sf_check_vcpu_affinity();
+    fprintf(stderr, "sf-placement: vCPU %d pinned before KVM initialization cpus=%s\n",
+            cpu_index, sf_cfg.vcpu_cpus);
+#else
+    error_report("sf-placement: vm.vcpu_cpus requires Linux affinity support");
+    exit(1);
+#endif
+}
+
+void sf_check_vcpu_affinity(void)
+{
+#ifdef CONFIG_LINUX
+    cpu_set_t effective;
+
+    if (!sf_cfg.vcpu_cpus[0]) {
+        return;
+    }
+    if (!sf_vcpu_affinity_set) {
+        error_report("sf-placement: the calling thread has no verified vCPU affinity");
+        exit(1);
+    }
+    if (sched_getaffinity(0, sizeof(effective), &effective) < 0) {
+        error_report("sf-placement: read effective vCPU affinity: %s", strerror(errno));
+        exit(1);
+    }
+    if (!CPU_EQUAL(&effective, &sf_vcpu_affinity)) {
+        error_report("sf-placement: effective vCPU affinity no longer matches %s", sf_cfg.vcpu_cpus);
+        exit(1);
+    }
+#endif
 }
 
 int sf_config_set(const char *key, const char *val, Error **errp)

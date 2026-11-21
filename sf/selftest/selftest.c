@@ -664,16 +664,10 @@ static void sf_selftest_cpu(Monitor *mon, bool *all_ok)
 /* ---- TSC-freeze case (⑦) ----------------------------------------------- */
 
 /*
- * ⑦ TSC frozen across the boundary. Snapshot T0, run the guest briefly so its
- * TSC free-runs, then restore. A plain cpu_synchronize_post_init writes
- * MSR_IA32_TSC=T0, but stock KVM's kvm_synchronize_tsc treats a host TSC write
- * within ~1s of the free-running value as a CPU sync-up and keeps the old offset
- * (see sf/kvm_tsc.h) — so at a sub-1s gap the plain write is SWALLOWED and the
- * guest TSC stays at wall clock while kvmclock (explicit KVM_SET_CLOCK) freezes,
- * which is the clocksource skew the guest reports (cs vs wd). This case measures
- * both: the plain read (must show the swallow = teeth) and the forced read after
- * sf_kvm_refreeze_tsc (must be back at T0 = the fix). Host-side gate; the
- * authoritative check is the guest reading its own TSC across the boundary.
+ * ⑦ Compare ordinary and forced writes of the saved TSC. KVM's matching
+ * window is relative to its last userspace write plus elapsed host time.
+ * Seed that window after stopping the vCPU and rolling back RAM, then
+ * replay the saved device state before pushing its TSC with post_init.
  */
 static void sf_selftest_tsc(Monitor *mon, bool *all_ok)
 {
@@ -705,19 +699,37 @@ static void sf_selftest_tsc(Monitor *mon, bool *all_ok)
 
     uint64_t tsc_snap = sf_kvm_read_tsc(cpu);   /* T0 */
 
-    sf_run_guest_ms(500);                        /* free-run the TSC (sub-1s gap) */
-
-    /* Restore inline, plain path first (no forced rewind). */
-    sf_replay(&t);
+    sf_run_guest_ms(500);
     sf_tst_rollback();
+
+    int tsc_khz = sf_kvm_read_tsc_khz(cpu);
+    if (tsc_khz <= 0) {
+        snprintf(buf, sizeof(buf), "KVM_GET_TSC_KHZ=%d", tsc_khz);
+        report(mon, all_ok, "7 tsc-sync setup", false, buf);
+        goto out;
+    }
+    /* 250 ms in the vCPU's own TSC units leaves 750 ms of matching margin. */
+    uint64_t seed = tsc_snap + (uint64_t)tsc_khz * 250;
+    gint64 seed_us = g_get_monotonic_time();
+    int ret = sf_kvm_force_tsc(cpu, seed);
+    if (ret < 0) {
+        snprintf(buf, sizeof(buf), "cannot seed TSC matching window: %s", strerror(-ret));
+        report(mon, all_ok, "7 tsc-sync setup", false, buf);
+        goto out;
+    }
+    uint64_t seed_read = sf_kvm_read_tsc(cpu);
+
+    /* Replay env->tsc after force_tsc changed it to the seed. */
+    sf_replay(&t);
     cpu_synchronize_post_init(cpu);              /* plain KVM_SET_MSRS(TSC=T0) */
     uint64_t tsc_plain = sf_kvm_read_tsc(cpu);
+    gint64 plain_us = g_get_monotonic_time() - seed_us;
 
     /* The fix: forced double-write. Aim at the same value we measured (tsc_snap)
      * so this isolates the KVM mechanism (does force_tsc make the guest read the
      * requested value?) from whether env->tsc was replayed exactly — the latter
      * is ⑥'s job. */
-    sf_kvm_force_tsc(cpu, tsc_snap);
+    ret = sf_kvm_force_tsc(cpu, tsc_snap);
     uint64_t tsc_forced = sf_kvm_read_tsc(cpu);
 
     uint64_t d_plain = tsc_plain > tsc_snap ? tsc_plain - tsc_snap
@@ -725,15 +737,21 @@ static void sf_selftest_tsc(Monitor *mon, bool *all_ok)
     uint64_t d_forced = tsc_forced > tsc_snap ? tsc_forced - tsc_snap
                                               : tsc_snap - tsc_forced;
 
-    bool teeth = d_plain > tol;    /* plain post_init did NOT rewind (bug visible) */
-    bool frozen = d_forced < tol;  /* forced write rewound the TSC to T0 (fix works) */
+    uint64_t d_seed = seed_read > seed ? seed_read - seed : seed - seed_read;
+    uint64_t d_match = tsc_plain > seed_read ? tsc_plain - seed_read
+                                             : seed_read - tsc_plain;
+    bool teeth = d_plain > tol && d_seed < tol && d_match < tol;
+    bool frozen = ret == 0 && d_forced < tol;
 
     snprintf(buf, sizeof(buf),
-             "gap=500ms d_plain=%" PRIu64 " d_forced=%" PRIu64
-             " (teeth=%d frozen=%d)", d_plain, d_forced, teeth, frozen);
+             "seed_gap=250ms plain_us=%" PRIi64 " d_seed=%" PRIu64
+             " d_match=%" PRIu64 " d_plain=%" PRIu64 " d_forced=%" PRIu64
+             " force_rc=%d (teeth=%d frozen=%d)", plain_us, d_seed,
+             d_match, d_plain, d_forced, ret, teeth, frozen);
     report(mon, all_ok, "7 tsc-freeze (forced rewind)", frozen, buf);
     report(mon, all_ok, "7-neg tsc-sync-teeth (plain swallowed)", teeth, buf);
 
+out:
     sf_replay_tables_destroy(&t);
 }
 

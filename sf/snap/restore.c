@@ -49,6 +49,7 @@
 #include "sf/control/config.h" /* sf_config: snap_dir = the root backing dir */
 #include "sf/snap/tripwire.h"
 #include "sf/perf/hwcounters.h"   /* per-round guest/host hw counters (perf.restore_time) */
+#include "sf/perf/intel.h"
 #include "sf/sf.h"          /* sf_skip_tsc (defined here); sf_vcpu_stats */
 
 /* ---- timing probe (perf.restore_time) ---- */
@@ -195,6 +196,7 @@ static uint64_t sf_restore_last_guest_time_ns;
  * Lazy-opened on the first timed restore, on the vCPU thread. */
 static SfHwGroup *sf_hw_guest;  /* {insns,cycles,DRAM} guest-run interval */
 static SfHwGroup *sf_hw_host;   /* {DRAM,L3,cross-CCX} restore-memcpy miss hierarchy */
+static SfIntelPmu *sf_hw_intel;
 static bool sf_hw_tried;
 static SfHwCounts sf_restore_last_hw_guest;
 
@@ -1508,25 +1510,32 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
     SfCrossStat cross = {0};   /* cross-node page accounting; scratch freed below */
     SfHwCounts hw_guest = {0}, hw_rst = {0};   /* guest-run + restore-memcpy deltas */
     SfHwCounts hw_rst0 = {0};   /* restore memcpy: DRAM/L3/cross-CCX fill hierarchy */
+    SfIntelPmu *intel_pmu;
+    bool legacy_hw;
+
+    /* Task-bound counters belong to the vCPU, including when cold-start
+     * restores first run on the main thread. Keep setup outside timing. */
+    if (timing && !sf_hw_tried && kvm_enabled() && current_cpu && sf_host_is_intel()) {
+        sf_hw_intel = sf_intel_pmu_open();
+        sf_hw_tried = true;
+    }
+    intel_pmu = current_cpu ? sf_hw_intel : NULL;
+    if (intel_pmu) {
+        sf_intel_pmu_end(intel_pmu, true);
+    }
 
     if (memstat) { ma = sf_memstat_read(); }
     if (timing) {
         t0 = sf_now_ns();
         c0 = sf_now_thread_ns();
         t_start_us = sf_now_real_us();
-        /* perf_event_open(pid=0) binds to the *calling* thread. Open only once we
-         * are on a vCPU thread (current_cpu set): cold-start's boot restore runs on
-         * the main/init thread — opening there would bind the counters to a thread
-         * that goes idle, zeroing every later per-round delta. */
-        if (!sf_hw_tried && current_cpu) {
-            /* guest: {insns,cycles,DRAM} (IPC/freq/guest-bandwidth). host: the
-             * restore memcpy's L2-miss HIERARCHY {DRAM, same-CCX-L3, cross-CCX}.
-             * 3 + 3 = 6 core PMCs, no multiplex. */
+        if (!sf_hw_tried && kvm_enabled() && current_cpu) {
             sf_hw_guest = sf_hw_open(true);
             sf_hw_host = sf_hw_open_hier();
             sf_hw_tried = true;
         }
     }
+    legacy_hw = current_cpu && sf_hw_host;
 
     /* Step 1: drain the ring + get the persistent plan, resolved to dst. */
     if (timing) {
@@ -1549,8 +1558,14 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
         uint64_t halt_now = sv[SF_STAT_HALT_WAIT_NS];
         uint64_t poll_now = sv[SF_STAT_HALT_POLL_SUCCESS_NS] + sv[SF_STAT_HALT_POLL_FAIL_NS];
         uint64_t gtime_now = sf_restore_guest_time_ns();
-        SfHwCounts hw_g_now;
-        sf_hw_read(sf_hw_guest, &hw_g_now);   /* guest-run interval endpoint */
+        if (legacy_hw) {
+            SfHwCounts hw_g_now;
+            sf_hw_read(sf_hw_guest, &hw_g_now);   /* guest-run interval endpoint */
+            if (sf_restore_exec_base_valid) {
+                sf_hw_delta(&hw_guest, &hw_g_now, &sf_restore_last_hw_guest);
+            }
+            sf_restore_last_hw_guest = hw_g_now;
+        }
 
         if (sf_restore_exec_base_valid) {
             guest_active_wall_us =
@@ -1566,9 +1581,7 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
             halt_wait_us = (halt_now - sf_restore_last_halt_wait_ns) / 1000;
             halt_poll_us = (poll_now - sf_restore_last_halt_poll_ns) / 1000;
             guest_only_cpu_us = (gtime_now - sf_restore_last_guest_time_ns) / 1000;
-            sf_hw_delta(&hw_guest, &hw_g_now, &sf_restore_last_hw_guest);
         }
-        sf_restore_last_hw_guest = hw_g_now;
         sf_restore_last_guest_active_wall_ns = wall_now;
         sf_restore_last_guest_active_cpu_ns = cpu_now;
         sf_restore_last_pf_taken = pf_now;
@@ -1603,6 +1616,22 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
         c1 = sf_now_thread_ns();
     }
 
+    /* KVM_SET_LAPIC in device replay can rearm the live deadline. Retire it
+     * before replay, then restore the saved deadline after the final TSC. */
+    bool rewind_tsc = kvm_enabled() && !sf_skip_tsc();
+    if (rewind_tsc && dst->dev.have) {
+        CPUState *cpu;
+
+        CPU_FOREACH(cpu) {
+            int ret = sf_kvm_cancel_tsc_deadline(cpu);
+            if (ret < 0) {
+                error_report("sf: cannot cancel live TSC deadline: %s",
+                             strerror(-ret));
+                exit(1);
+            }
+        }
+    }
+
     /* Step 2: device replay (registers; restores env->tsc etc. for step 4). */
     if (dst->dev.have) {
         if (debug) {
@@ -1612,19 +1641,29 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
         }
     }
     if (timing) {
+        if (intel_pmu) {
+            sf_intel_pmu_begin(intel_pmu, false);
+        }
         t2 = sf_now_ns();
         c2 = sf_now_thread_ns();  /* anchors ram_cpu start (device wall-only) */
-        sf_hw_read_hier(sf_hw_host, &hw_rst0);   /* restore-memcpy window start */
+        if (legacy_hw) {
+            sf_hw_read_hier(sf_hw_host, &hw_rst0);
+        }
     }
 
     /* Step 3: RAM delta-restore — plan (+ cross-node path pages) → live guest. */
     n = sf_restore_apply_ram(dst, src, plan, timing ? &cross : NULL);
     if (timing) {
-        SfHwCounts hw_h_now;
-        sf_hw_read_hier(sf_hw_host, &hw_h_now);
-        sf_hw_delta(&hw_rst, &hw_h_now, &hw_rst0);
+        if (legacy_hw) {
+            SfHwCounts hw_h_now;
+            sf_hw_read_hier(sf_hw_host, &hw_h_now);
+            sf_hw_delta(&hw_rst, &hw_h_now, &hw_rst0);
+        }
         t3 = sf_now_ns();
         c3 = sf_now_thread_ns();
+        if (intel_pmu) {
+            sf_intel_pmu_end(intel_pmu, false);
+        }
         /* bg apply thread's CPU for this apply (0 if single-thread); folded into
          * ram_cpu AND restore_cpu so both count all apply threads, not just caller. */
         ram_bg_cpu = sf_track_last_apply_bg_cpu_ns();
@@ -1640,10 +1679,19 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
         CPUState *cpu;
         CPU_FOREACH(cpu) {
             uint64_t ca = timing ? sf_now_ns() : 0;
-            cpu_synchronize_post_init(cpu);
+            if (rewind_tsc) {
+                sf_kvm_synchronize_for_refreeze(cpu);
+            } else {
+                cpu_synchronize_post_init(cpu);
+            }
             uint64_t cb = timing ? sf_now_ns() : 0;
-            if (kvm_enabled() && !sf_skip_tsc()) {
-                sf_kvm_refreeze_tsc(cpu);
+            if (rewind_tsc) {
+                int ret = sf_kvm_refreeze_tsc(cpu);
+                if (ret < 0) {
+                    error_report("sf: cannot restore TSC and deadline: %s",
+                                 strerror(-ret));
+                    exit(1);
+                }
             }
             if (timing) {
                 t_cpusync += cb - ca;
@@ -1670,10 +1718,22 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
     }
 
     if (timing) {
+        g_autofree char *hw_fields = NULL;
+
         t_reprotect = sf_now_ns();
         c_reprotect = sf_now_thread_ns();
         if (memstat) { mb = sf_memstat_read(); }
         sf_memstat_fmt(mem_fields, sizeof(mem_fields), memstat, ma, mb);
+        if (intel_pmu) {
+            hw_fields = sf_intel_pmu_fields(intel_pmu);
+        } else if (legacy_hw) {
+            hw_fields = g_strdup_printf(
+                " g_insns=%" PRIu64 " g_cycles=%" PRIu64 " g_dram=%" PRIu64
+                " a_aperf=%" PRIu64 " a_mperf=%" PRIu64
+                " r_dram=%" PRIu64 " r_l3=%" PRIu64 " r_ccx=%" PRIu64,
+                hw_guest.insns, hw_guest.cycles, hw_guest.dram_fill,
+                hw_guest.aperf, hw_guest.mperf, hw_rst.dram_fill, hw_rst.l3_fill, hw_rst.ccx_fill);
+        }
         fprintf(stderr,
                 "sf-time: restore dst=%u kind=%s t_start=%" PRIu64 "us "
                 "plan=%.1fus plan_cpu=%.1fus "
@@ -1688,10 +1748,7 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
                 "pf_taken_cyc=%" PRIu64 " pf_fast_cyc=%" PRIu64 " "
                 "exit_all_cyc=%" PRIu64 " exit_npf_cyc=%" PRIu64 " exit_io_cyc=%" PRIu64 " "
                 "halt_wait=%" PRIu64 "us halt_poll=%" PRIu64 "us "
-                "guest_only_cpu=%" PRIu64 "us "
-                "g_insns=%" PRIu64 " g_cycles=%" PRIu64 " g_dram=%" PRIu64 " "
-                "a_aperf=%" PRIu64 " a_mperf=%" PRIu64 " "
-                "r_dram=%" PRIu64 " r_l3=%" PRIu64 " r_ccx=%" PRIu64 "%s\n",
+                "guest_only_cpu=%" PRIu64 "us%s%s\n",
                 dst->id, src == dst ? "inplace" : "cross", t_start_us,
                 (t1 - t0) / 1000.0, (c1 - c0) / 1000.0,
                 stat_pre_ns / 1000.0,
@@ -1706,10 +1763,7 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
                 guest_active_wall_us, guest_active_cpu_us, pf_taken,
                 pf_taken_cyc, pf_fast_cyc,
                 exit_all_cyc, exit_npf_cyc, exit_io_cyc,
-                halt_wait_us, halt_poll_us, guest_only_cpu_us,
-                hw_guest.insns, hw_guest.cycles, hw_guest.dram_fill,
-                hw_guest.aperf, hw_guest.mperf,
-                hw_rst.dram_fill, hw_rst.l3_fill, hw_rst.ccx_fill, mem_fields);
+                halt_wait_us, halt_poll_us, guest_only_cpu_us, hw_fields ?: "", mem_fields);
         if (src != dst) {
             /* Cross-node accounting. Its own line so the restore line above
              * keeps the field set the read-out scripts parse. t/a = the two
@@ -1741,6 +1795,9 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
     g_free(cross.scratch);   /* NULL unless timing kept the applied page set */
     monitor_printf(NULL, "sf: restore ok: dst=%u device=%s ram W=%zu\n",
                    dst->id, dst->dev.have ? "replayed" : "SKIPPED", n);
+    if (timing && intel_pmu) {
+        sf_intel_pmu_begin(intel_pmu, true);
+    }
 }
 
 /*

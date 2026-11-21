@@ -8,6 +8,7 @@
  * design reference.
  */
 #include "qemu/osdep.h"
+#include "qemu/error-report.h"
 #include "qapi/error.h"
 #include "qobject/qdict.h"
 #include "monitor/monitor.h"
@@ -300,9 +301,16 @@ static int sf_do_snapshot(const char *persist_dir, const char *ro_chain)
         return -1;
     }
     if (current_cpu && kvm_enabled()) {
-        cpu_synchronize_post_init(current_cpu);   /* re-put env (T0 back into vcpu) */
         if (!sf_skip_tsc()) {
-            sf_kvm_refreeze_tsc(current_cpu);     /* force the TSC rewind */
+            sf_kvm_synchronize_for_refreeze(current_cpu);
+            int ret = sf_kvm_refreeze_tsc(current_cpu);
+            if (ret < 0) {
+                error_report("sf: cannot rewind snapshot TSC and deadline: %s",
+                             strerror(-ret));
+                exit(1);
+            }
+        } else {
+            cpu_synchronize_post_init(current_cpu);
         }
     }
     if (clock0) {

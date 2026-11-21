@@ -355,6 +355,17 @@ struct kvm_sf_perf_arm {
 };
 
 /**
+ * Extended `PERF_ARM` argument at the same ioctl number with a larger size.
+ */
+struct kvm_sf_perf_arm_mm {
+  struct kvm_sf_perf_arm arm;
+  /**
+   * Offset of `task_struct.mm` in the guest kernel. Zero disables the check.
+   */
+  __u32 koff_task_mm;
+};
+
+/**
  * `kvm_sf_stack_sample.stack_why[i]` — walked (a zero-length OK stack cannot
  * happen: stack 0 always has at least the sampled rip, and an extra stack
  * always gets its own pc).

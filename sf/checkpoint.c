@@ -261,6 +261,7 @@ static void sf_cp_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
      * KVM_RUN, which is exactly what a per-vCPU debug-register ioctl needs — and
      * it gives an HMP `sf_trig` edit a definite moment rather than landing in the
      * middle of whatever was running. No-op when nothing changed. */
+    sf_check_vcpu_affinity();
     sf_stacks_triggers_apply();
 
     /* 这条 CHECKPOINT 边界本身进事件流(标记 tag = 边界的类型码)。**装置只说"我在这里过了
@@ -366,31 +367,38 @@ const char *const sf_vcpu_stats[SF_VCPU_STAT_N] = {
  * TCG has no KVM to interrogate — the selftest's TCG pass is a supported way to
  * run, so that one returns instead of dying.
  */
-static void sf_kvm_gate(void)
+void sf_kvm_require_caps(unsigned int required, const char *feature)
 {
-    int cap, ver;
+    int cap = kvm_vm_ioctl(kvm_state, KVM_CHECK_EXTENSION,
+                           (void *)(uintptr_t)KVM_CAP_SF_NPT_DBIT);
+    const char *backend = access("/sys/module/kvm_intel", F_OK) == 0 ? "Intel/VMX" :
+                          access("/sys/module/kvm_amd", F_OK) == 0 ? "AMD/SVM" :
+                          "unknown";
+    unsigned int ver;
 
-    if (!kvm_enabled()) {
-        return;
-    }
-    cap = kvm_check_extension(kvm_state, KVM_CAP_SF_NPT_DBIT);
-    if (!(cap & KVM_SF_CAP_PRESENT)) {
-        error_report("sf: the loaded kvm.ko carries no sf patch "
-                     "(KVM_CAP_SF_NPT_DBIT=0x%x, engine wants patch version %d).",
-                     cap, KVM_SF_PATCH_VERSION);
-        error_report("sf:   fix it -> vendor/linux/sf-kvm-npt-dbit/build-and-load.sh stats");
+    required |= KVM_SF_CAP_PRESENT;
+    if (cap < 0) {
+        error_report("sf: %s (%s): capability ioctl failed: %s "
+                     "(required bits=0x%x version=%d)", feature, backend,
+                     strerror(-cap), required, KVM_SF_PATCH_VERSION);
         exit(1);
     }
     ver = (cap & KVM_SF_CAP_VERSION_MASK) >> KVM_SF_CAP_VERSION_SHIFT;
-    if (ver != KVM_SF_PATCH_VERSION) {
-        error_report("sf: sf patch version mismatch — kvm.ko says %d, engine was "
-                     "built against %d (KVM_CAP_SF_NPT_DBIT=0x%x).",
-                     ver, KVM_SF_PATCH_VERSION, cap);
-        error_report("sf:   rebuild both from one tree -> "
-                     "vendor/linux/sf-kvm-npt-dbit/{regen-patch.sh,build-stats-modules.sh}, "
-                     "then build-and-load.sh stats");
+    if (ver != KVM_SF_PATCH_VERSION || (cap & required) != required) {
+        error_report("sf: %s (%s): loaded bits=0x%x version=%u, "
+                     "required bits=0x%x version=%d, missing bits=0x%x",
+                     feature, backend, cap, ver, required, KVM_SF_PATCH_VERSION,
+                     required & ~cap);
         exit(1);
     }
+}
+
+static void sf_kvm_gate(void)
+{
+    if (!kvm_enabled()) {
+        return;
+    }
+    sf_kvm_require_caps(KVM_SF_CAP_EXIT_TIMING, "KVM exit timing");
     for (size_t i = 0; i < ARRAY_SIZE(sf_vcpu_stats); i++) {
         if (!sf_kvm_vcpu_stat_exists(sf_vcpu_stats[i])) {
             error_report("sf: the loaded kvm.ko declares no vcpu stat '%s' — it is "
@@ -430,10 +438,8 @@ static void sf_cp_machine_done(Notifier *n, void *unused)
      * numbers under a mode nobody selected. */
     sf_track_validate();
 
-    /* wp-cold: register the arena now, so the kernel's 4K-leaf gate covers the
-     * guest from its first NPT fault. Must precede any guest instruction —
-     * leaves built before this are 2 MiB under host THP and REPROTECT_ALL
-     * cannot split them. Arming still happens at the first snapshot. */
+    /* wp-cold: cover the first guest fault with the 4K-leaf gate and avoid
+     * splitting huge leaves when arming at the first snapshot. */
     sf_track_arena_register();
 
     memory_region_init_io(&sf_cp_io, NULL, &sf_cp_ops, NULL,

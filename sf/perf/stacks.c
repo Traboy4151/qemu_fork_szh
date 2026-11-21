@@ -1179,7 +1179,7 @@ static bool sf_wtab_kernel_load(const char *path)
  * time origin in one file. No offsets = identity off: the profile is still valid,
  * user frames just carry no process. */
 static bool sf_koff_parse(const char *path, SfIdentMode mode,
-                          struct kvm_sf_perf_arm *arm)
+                          struct kvm_sf_perf_arm *arm, uint32_t *task_mm)
 {
     g_autofree char *blob = NULL;
     GError *err = NULL;
@@ -1222,6 +1222,12 @@ static bool sf_koff_parse(const char *path, SfIdentMode mode,
             arm->koff_task_stack = (uint32_t)v;
         } else if (!strcmp(key, "task_tgid")) {
             arm->koff_task_tgid = (uint32_t)v;
+        } else if (!strcmp(key, "task_mm")) {
+            if (!v || v > UINT32_MAX || v % sizeof(uint64_t)) {
+                error_report("sf-stacks: %s has an invalid task_mm offset", path);
+                return false;
+            }
+            *task_mm = (uint32_t)v;
         }
     }
     /* pcpu_hot at 0 would be as wrong as a missing key (it is a real per-cpu
@@ -1263,6 +1269,7 @@ static bool sf_perf_arm(const SfPerfArmReq *req)
     struct kvm_sf_perf_harvest h0;
     SfStackFileHdr hdr = { 0 };   /* pad must go out as 0 */
     g_autofree char *path = NULL;
+    uint32_t task_mm = 0;
     int r;
 
     if (g_fd >= 0) {
@@ -1295,7 +1302,7 @@ static bool sf_perf_arm(const SfPerfArmReq *req)
     arm.on = 1;
     arm.max_frames = req->frames;
     arm.ring_cap = req->ring;
-    if (req->koff[0] && !sf_koff_parse(req->koff, req->ident, &arm)) {
+    if (req->koff[0] && !sf_koff_parse(req->koff, req->ident, &arm, &task_mm)) {
         return false;
     }
     g_period_ms = req->flush_ms;
@@ -1311,7 +1318,20 @@ static bool sf_perf_arm(const SfPerfArmReq *req)
     /* plan 2026-07-26-02: arm BEFORE the header write — the header carries the
      * arm baseline/tsc_khz, which only exist once armed. */
     g_batch = g_malloc(SF_STACK_BATCH_BYTES);
-    r = kvm_vm_ioctl(kvm_state, KVM_SF_PERF_ARM, &arm);
+    if (task_mm) {
+        struct kvm_sf_perf_arm_mm a = { .arm = arm, .koff_task_mm = task_mm };
+
+        r = kvm_vm_ioctl(kvm_state, KVM_SF_PERF_ARM_MM, &a);
+        if (r == -ENOTTY) {
+            warn_report("sf-stacks: KVM lacks the user address-space check; "
+                        "using the legacy sampling ABI");
+            r = kvm_vm_ioctl(kvm_state, KVM_SF_PERF_ARM, &arm);
+        } else if (r == 0) {
+            fprintf(stderr, "sf-stacks: user address-space check enabled\n");
+        }
+    } else {
+        r = kvm_vm_ioctl(kvm_state, KVM_SF_PERF_ARM, &arm);
+    }
     if (r < 0) {
         error_report("sf-stacks: KVM_SF_PERF_ARM failed: %s (sf-kvm patch with the "
                      "stack sampler loaded?)", strerror(-r));

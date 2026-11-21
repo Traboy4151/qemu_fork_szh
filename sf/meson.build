@@ -6,6 +6,7 @@ system_ss.add(files(
   'exec.c',
   'offer.c',
   'perf/hwcounters.c',
+  'perf/intel.c',
   'perf/stacks.c',
   'perf/utab.c',
   'control/channel.c',

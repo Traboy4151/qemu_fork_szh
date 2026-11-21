@@ -62,6 +62,7 @@
 #include "hw/i386/e820_memory_layout.h"
 
 #include "sf/kvm_tsc.h"
+#include "sf/checkpoint.h"
 #include "sf/sf-cp.h"   /* SF_CP_OUTL_OPCODE / SF_CP_OUTL_LEN */
 
 #include "hw/xen/xen.h"
@@ -3915,11 +3916,11 @@ int sf_kvm_force_tsc(CPUState *cs, uint64_t value)
     kvm_msr_entry_add(cpu, MSR_IA32_TSC, value);
 
     ret = kvm_vcpu_ioctl(cs, KVM_SET_MSRS, cpu->kvm_msr_buf);
-    if (ret < 0) {
-        return ret;
+    if (ret != 2) {
+        return ret < 0 ? ret : -EIO;
     }
     cpu->env.tsc = value;
-    return ret == 2 ? 0 : -1;
+    return 0;
 }
 
 uint64_t sf_kvm_read_tsc(CPUState *cs)
@@ -3930,9 +3931,9 @@ uint64_t sf_kvm_read_tsc(CPUState *cs)
     return value;
 }
 
-void sf_kvm_refreeze_tsc(CPUState *cs)
+int sf_kvm_read_tsc_khz(CPUState *cs)
 {
-    sf_kvm_force_tsc(cs, X86_CPU(cs)->env.tsc);
+    return kvm_vcpu_ioctl(cs, KVM_GET_TSC_KHZ, NULL);
 }
 
 /* Put @value into the guest's %RAX and push it to KVM directly (KVM_GET_REGS →
@@ -3945,6 +3946,7 @@ void sf_kvm_refreeze_tsc(CPUState *cs)
  * skips a verified checkpoint outl before resuming the guest. */
 int sf_kvm_triggers(CPUState *cs, struct kvm_sf_triggers *t)
 {
+    sf_kvm_require_caps(KVM_SF_CAP_TRIGGERS, "KVM breakpoint triggers");
     return kvm_vcpu_ioctl(cs, KVM_SF_TRIGGERS, t);
 }
 
@@ -4025,22 +4027,41 @@ void kvm_put_apicbase(X86CPU *cpu, uint64_t value)
     assert(ret == 1);
 }
 
-static int kvm_put_tscdeadline_msr(X86CPU *cpu)
+static int kvm_put_tscdeadline_msr(X86CPU *cpu, uint64_t deadline)
 {
-    CPUX86State *env = &cpu->env;
     int ret;
 
     if (!has_msr_tsc_deadline) {
         return 0;
     }
 
-    ret = kvm_put_one_msr(cpu, MSR_IA32_TSCDEADLINE, env->tsc_deadline);
+    ret = kvm_put_one_msr(cpu, MSR_IA32_TSCDEADLINE, deadline);
+    return ret == 1 ? 0 : (ret < 0 ? ret : -EIO);
+}
+
+void sf_kvm_synchronize_for_refreeze(CPUState *cs)
+{
+    X86CPU *cpu = X86_CPU(cs);
+
+    cpu->sf_defer_tsc_deadline = true;
+    cpu_synchronize_post_init(cs);
+    cpu->sf_defer_tsc_deadline = false;
+}
+
+int sf_kvm_cancel_tsc_deadline(CPUState *cs)
+{
+    return kvm_put_tscdeadline_msr(X86_CPU(cs), 0);
+}
+
+int sf_kvm_refreeze_tsc(CPUState *cs)
+{
+    X86CPU *cpu = X86_CPU(cs);
+    int ret = sf_kvm_force_tsc(cs, cpu->env.tsc);
+
     if (ret < 0) {
         return ret;
     }
-
-    assert(ret == 1);
-    return 0;
+    return kvm_put_tscdeadline_msr(cpu, cpu->env.tsc_deadline);
 }
 
 /*
@@ -5931,10 +5952,12 @@ int kvm_arch_put_registers(CPUState *cpu, KvmPutState level, Error **errp)
         }
     }
 
-    ret = kvm_put_tscdeadline_msr(x86_cpu);
-    if (ret < 0) {
-        error_setg_errno(errp, -ret, "Failed to set TSC deadline MSR");
-        return ret;
+    if (!x86_cpu->sf_defer_tsc_deadline) {
+        ret = kvm_put_tscdeadline_msr(x86_cpu, x86_cpu->env.tsc_deadline);
+        if (ret < 0) {
+            error_setg_errno(errp, -ret, "Failed to set TSC deadline MSR");
+            return ret;
+        }
     }
     ret = kvm_put_debugregs(x86_cpu);
     if (ret < 0) {

@@ -2500,6 +2500,7 @@ struct ArchCPU {
     Notifier machine_done;
 
     struct kvm_msrs *kvm_msr_buf;
+    bool sf_defer_tsc_deadline;
 
     int32_t node_id; /* NUMA node this CPU belongs to */
     int32_t socket_id;

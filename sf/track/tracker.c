@@ -19,6 +19,7 @@
 #include "system/address-spaces.h"
 #include "system/ramblock.h"     /* sf_track_arena_register: total guest pages */
 #include "system/ramlist.h"
+#include "sf/checkpoint.h"
 #include "sf/track/tracker.h"
 #include "sf/snap/node.h"
 #include "sf/snap/backing.h"     /* sf_snap_page_src: the per-dirty-page resolve */
@@ -83,7 +84,7 @@ static void sf_track_arena_init(size_t total_pages)
         }
         g_arena_bytes = bytes;
     }
-    /* Always (re)register: sf_track_end unpins, so each arm must re-pin. */
+    /* Refresh the pre-arm registration and its memslot table. */
     if (sf_kvm_arena_setup(g_arena, g_arena_bytes) < 0) {
         abort();
     }
@@ -129,15 +130,11 @@ static void sf_track_arena_init(size_t total_pages)
  * fault/host-write hooks only fire once REPROTECT_ALL has published
  * sf_round_bmap), so registering this early has no other effect.
  *
- * It has to be this early because REPROTECT_ALL write-protects leaves but does
- * NOT split them: any 2 MiB leaf built before the first snapshot survives as a
- * read-only 2 MiB leaf, and the next write to it hits the kernel's
- * KVM_BUG_ON(level != PG_LEVEL_4K). Host THP backing guest RAM makes those
- * leaves the normal case, not a corner case.
+ * Registering early avoids building huge leaves that REPROTECT_ALL would
+ * split on the first snapshot.
  *
- * Registration is per-VM state the kernel replaces cleanly, so the re-register
- * sf_track_arena_init() does at each arm is a no-op for the gate; only the hdr
- * contents (ignore range, cap) get refreshed there.
+ * Before tracking is armed, sf_track_arena_init() replaces the registration
+ * and refreshes both the slot table and the user header.
  */
 void sf_track_arena_register(void)
 {
@@ -518,25 +515,8 @@ void sf_track_validate(void)
         exit(1);
     }
 
-    int cap = kvm_check_extension(kvm_state, KVM_CAP_SF_NPT_DBIT);
-    if ((cap & (KVM_SF_CAP_PRESENT | KVM_SF_CAP_TDP_MMU | KVM_SF_CAP_AD_BITS)) ==
-        (KVM_SF_CAP_PRESENT | KVM_SF_CAP_TDP_MMU | KVM_SF_CAP_AD_BITS)) {
-        return;
-    }
-
-    /* Report which prerequisite is missing, then stop. Degrading to a stock-KVM
-     * mode would silently swap the measurement's meaning (blind's W is a union
-     * over rounds, not this round's dirty set), so the choice stays the human's. */
-    const char *why =
-        !(cap & KVM_SF_CAP_PRESENT) ? "the sf KVM patch is not loaded"
-        : !(cap & KVM_SF_CAP_TDP_MMU) ? "the TDP MMU is off (boot with kvm.tdp_mmu=1)"
-        : "no usable hardware A/D bits (AMD NPT only)";
-    error_report("sf: track.mode=%s needs the patched kernel, but %s "
-                 "(KVM_CAP_SF_NPT_DBIT=0x%x).", sf_track_mode_name(mode), why, cap);
-    error_report("sf:   fix it  -> vendor/linux/sf-kvm-npt-dbit/build-and-load.sh");
-    error_report("sf:   or run stock KVM explicitly, e.g. "
-                 "-sf track.mode=wp-all-every-n -sf track.reset_every_n=8");
-    exit(1);
+    sf_kvm_require_caps(KVM_SF_CAP_TDP_MMU | KVM_SF_CAP_AD_BITS,
+                        sf_track_mode_name(mode));
 }
 
 void sf_track_begin(const SfBlockReg *blocks, size_t n_blocks,
@@ -636,9 +616,8 @@ void sf_track_end(void)
             sf_kvm_arena_teardown();   /* unpin + kernel-side disarm (bmap NULL) */
             /* Teardown also clears sf_arena_kaddr, i.e. it switches the 4K-leaf
              * gate off. Put it straight back: between a tree teardown and the
-             * next arm the guest may run, and any 2 MiB leaf built in that
-             * window is one REPROTECT_ALL cannot split. Registering leaves the
-             * hooks disarmed, same as at presetup. */
+             * next arm the guest may run. Keeping the gate asserted avoids
+             * rebuilding huge leaves that the next arm would split. */
             sf_track_arena_register();
             g_free(g_wp_plan);
             g_wp_plan = NULL;

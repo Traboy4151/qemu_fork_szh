@@ -1386,7 +1386,10 @@ struct kvm_enable_cap {
 #define KVM_CAP_SF_NPT_DBIT 0x5f00
 #define KVM_SF_CAP_PRESENT	(1u << 0)	/* sf patch loaded */
 #define KVM_SF_CAP_TDP_MMU	(1u << 1)	/* tdp_mmu_enabled */
-#define KVM_SF_CAP_AD_BITS	(1u << 2)	/* hw A/D bits + AMD NPT */
+#define KVM_SF_CAP_AD_BITS	(1u << 2)	/* hardware A/D + supported NPT/EPT */
+#define KVM_SF_CAP_TSC_FREEZE	(1u << 4)
+#define KVM_SF_CAP_TRIGGERS	(1u << 5)
+#define KVM_SF_CAP_EXIT_TIMING	(1u << 6)
 #define KVM_SF_CAP_STACK	(1u << 3)	/* guest stack sampler, plan 2026-07-25-01 */
 /* Bits 16..23 of the same word carry the sf patch version, so a kvm.ko built
  * from a different sf tree than the engine says so instead of handing back
@@ -1399,7 +1402,7 @@ struct kvm_enable_cap {
  *     2026-09-01-01 T9e). */
 #define KVM_SF_CAP_VERSION_SHIFT 16
 #define KVM_SF_CAP_VERSION_MASK	0x00ff0000
-#define KVM_SF_PATCH_VERSION 4
+#define KVM_SF_PATCH_VERSION 5
 #define KVM_CAP_ARM_EL2 240
 #define KVM_CAP_ARM_EL2_E2H0 241
 #define KVM_CAP_RISCV_MP_STATE_RESET 242
@@ -1868,6 +1871,7 @@ struct kvm_enc_region {
  * armed a session and then sampled nothing, which is a thin profile that looks
  * real. Both directions now get -ENOTTY instead. 0xee stays retired. */
 #define KVM_SF_PERF_ARM             _IOW(KVMIO, KVM_SF_NR_PERF_ARM, struct kvm_sf_perf_arm)
+#define KVM_SF_PERF_ARM_MM          _IOW(KVMIO, KVM_SF_NR_PERF_ARM, struct kvm_sf_perf_arm_mm)
 #define KVM_SF_PERF_HARVEST         _IOWR(KVMIO, 0xef, struct kvm_sf_perf_harvest)
 /* plan 2026-08-09-01 S2c: the hrtimer trigger's rate, split out of ARM so the
  * frequency sampler is a trigger like any other. Arg __u32 hz; 0 removes it.
