@@ -3,12 +3,14 @@
  * Clean-room: no QEMU-Nyx code.
  */
 #include "qemu/osdep.h"
+#include <sys/file.h>
 #include "qapi/error.h"
 #include "qemu/crc32c.h"
 #include "qobject/qdict.h"
 #include "qobject/qlist.h"
 #include "qobject/qstring.h"
 #include "qemu/error-report.h"
+#include "qemu/main-loop.h"
 #include "sf/snap/node.h"
 #include "sf/snap/backing.h"   /* SF_SLOT_NONE: a loaded store takes a slot range */
 #include "sf/snap/tripwire.h"
@@ -39,6 +41,24 @@ static int sf_write_all(int fd, const void *buf, size_t len);  /* defined below 
 static int sf_persist_ensure_dirs(const char *dir, Error **errp);  /* defined below */
 static int sf_manifest_claim(const char *dir, const char *ro_chain, bool may_write,
                              Error **errp);  /* defined below */
+
+static int sf_persist_sync_path(const char *path, int flags, Error **errp)
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC | flags);
+    int ret = -1;
+
+    if (fd < 0) {
+        error_setg_errno(errp, errno, "sf_persist: open %s", path);
+        return -1;
+    }
+    if (RETRY_ON_EINTR(fsync(fd)) < 0) {
+        error_setg_errno(errp, errno, "sf_persist: fsync %s", path);
+    } else {
+        ret = 0;
+    }
+    close(fd);
+    return ret;
+}
 
 /* Bytes copied by promote's anon-diff → file materialization (memcpy②). A snapshot
  * built straight into its file store (op `S`) seals in place and adds nothing here;
@@ -869,10 +889,11 @@ bool sf_snap_tag_cmd(const char *args)
 #define SF_NODE_LOG_NAME "nodes.log"
 
 /* Format the 6-field payload (no crc, no newline) into @buf; return its length. */
-static int sf_node_record_payload(const SfSnapNode *n, char *buf, size_t bufsz)
+static int sf_node_record_payload(const SfSnapNode *n, const SfDevCapture *dev,
+                                  char *buf, size_t bufsz)
 {
     return snprintf(buf, bufsz,
-                    "%u %lld %u %" PRIu64 " %" PRIu64 " %u",
+                    "%u %lld %u %" PRIu64 " %" PRIu64 " %u%s%s",
                     n->id,
                     (long long)(n->parent ? (int64_t)n->parent->id : -1LL),
                     n->depth,
@@ -880,15 +901,17 @@ static int sf_node_record_payload(const SfSnapNode *n, char *buf, size_t bufsz)
                     /* dev_len is the presence signal (load keys on it, not crc):
                      * both fields track stream != NULL together so a real stream
                      * whose crc happens to be 0 is not misread as absent. */
-                    (uint64_t)(n->dev.stream ? n->dev.stream_len : 0),
-                    sf_dev_crc(&n->dev));
+                    (uint64_t)(dev->stream ? dev->stream_len : 0),
+                    sf_dev_crc(dev), n->disk ? " " : "",
+                    n->disk ? sf_disk_snapshot_name(n->disk) : "");
 }
 
 /* Full record line (payload + crc + newline) into @buf; return its length. */
-static int sf_node_record_line(const SfSnapNode *n, char *buf, size_t bufsz)
+static int sf_node_record_line(const SfSnapNode *n, const SfDevCapture *dev,
+                               char *buf, size_t bufsz)
 {
     char payload[160];
-    int plen = sf_node_record_payload(n, payload, sizeof(payload));
+    int plen = sf_node_record_payload(n, dev, payload, sizeof(payload));
     uint32_t crc = crc32c(0, (const uint8_t *)payload, plen);
 
     return snprintf(buf, bufsz, "%s %08x\n", payload, crc);
@@ -910,33 +933,94 @@ static int sf_write_all(int fd, const void *buf, size_t len)
             }
             return -1;
         }
+        if (w == 0) {
+            errno = EIO;
+            return -1;
+        }
         p += w;
         len -= (size_t)w;
     }
     return 0;
 }
 
-/* Append one node record to nodes.log (O_APPEND → commit point for promote).
- * fsyncs the log so the record survives a crash right after. */
-static int sf_node_log_append(const char *dir, const SfSnapNode *n, Error **errp)
+/* Find the committed end under the append lock. A reader's offset always ends
+ * at a newline, so truncating an incomplete tail leaves its offset valid. */
+static int sf_node_log_recover(int fd)
+{
+    char buf[256];
+    off_t size = lseek(fd, 0, SEEK_END);
+    off_t end = size;
+
+    if (size < 0) {
+        return -1;
+    }
+
+    while (end > 0) {
+        size_t len = MIN((off_t)sizeof(buf), end);
+        off_t start = end - len;
+        ssize_t got = RETRY_ON_EINTR(pread(fd, buf, len, start));
+
+        if (got != (ssize_t)len) {
+            if (got >= 0) {
+                errno = EIO;
+            }
+            return -1;
+        }
+        for (size_t i = len; i > 0; i--) {
+            if (buf[i - 1] == '\n') {
+                off_t committed = start + i;
+                return committed == size ? 0 : ftruncate(fd, committed);
+            }
+        }
+        end = start;
+    }
+    return size == 0 ? 0 : ftruncate(fd, 0);
+}
+
+/* Serialize tail recovery and append on the log inode, including short writes.
+ * A complete record becomes visible at its newline and durable at fsync. */
+static int sf_node_log_append(const char *dir, const SfSnapNode *n,
+                              const SfDevCapture *dev, Error **errp)
 {
     char line[192];
-    int llen = sf_node_record_line(n, line, sizeof(line));
+    int llen = sf_node_record_line(n, dev, line, sizeof(line));
     char *path = sf_node_log_path(dir);
-    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0600);
+    int fd = open(path, O_RDWR | O_CREAT | O_APPEND, 0600);
     int ret = -1;
 
     if (fd < 0) {
         error_setg_errno(errp, errno, "sf_persist: open %s", path);
         goto out;
     }
+    if (RETRY_ON_EINTR(flock(fd, LOCK_EX)) < 0) {
+        error_setg_errno(errp, errno, "sf_persist: lock %s", path);
+        goto out;
+    }
+    if (sf_persist_sync_path(dir, O_DIRECTORY, errp) < 0) {
+        goto out;
+    }
+    if (sf_node_log_recover(fd) < 0) {
+        error_setg_errno(errp, errno, "sf_persist: recover tail of %s", path);
+        goto out;
+    }
+    if (n->disk && sf_config()->fault_inject_disk_stage == SF_DISK_FAULT_BEFORE_PUBLISH) {
+        fprintf(stderr, "sf-disk-test: publication paused before-publish node=%u log=%s\n",
+                n->id, path);
+        raise(SIGSTOP);
+    }
     if (sf_write_all(fd, line, llen) < 0) {
         error_setg_errno(errp, errno, "sf_persist: append %s", path);
         goto out;
     }
-    if (fsync(fd) < 0) {
-        error_setg_errno(errp, errno, "sf_persist: fsync %s", path);
-        goto out;
+    if (RETRY_ON_EINTR(fsync(fd)) < 0) {
+        error_report("sf_persist: commit status unknown for node %u in %s: %s",
+                     n->id, path, strerror(errno));
+        exit(EXIT_FAILURE);
+    }
+    if (n->disk && sf_config()->fault_inject_disk_stage == SF_DISK_FAULT_AFTER_SYNC) {
+        fprintf(stderr, "sf-disk-test: publication paused after-sync node=%u log=%s\n",
+                n->id, path);
+        raise(SIGSTOP);
     }
     sf_layer_note_writer(dir);
     ret = 0;
@@ -963,7 +1047,11 @@ static int sf_manifest_write_header(const char *dir, uint64_t root_ram_len,
     char *mpath;
     int ret;
 
-    qdict_put_int(man, "version", SF_MANIFEST_VERSION);
+    qdict_put_int(man, "version", sf_disk_enabled() ?
+                  SF_DISK_MANIFEST_VERSION : SF_MANIFEST_VERSION);
+    if (sf_disk_enabled()) {
+        qdict_put(man, "disk", sf_disk_manifest());
+    }
     qdict_put_int(man, "page_size", qemu_real_host_page_size());
     /* The tree's self-description (see the builders above). No version bump: an
      * older reader ignores the keys, and a tree without them describes nothing —
@@ -988,6 +1076,9 @@ static int sf_manifest_write_header(const char *dir, uint64_t root_ram_len,
     json = qobject_to_json_pretty(QOBJECT(man), true);
     mpath = g_build_filename(dir, "manifest.json", NULL);
     ret = sf_write_file(mpath, json->str, json->len, errp);
+    if (ret == 0) {
+        ret = sf_persist_sync_path(mpath, 0, errp);
+    }
     g_free(mpath);
     g_string_free(json, TRUE);
     qobject_unref(man);
@@ -1039,18 +1130,17 @@ bool sf_manifest_cmd(const char *args)
     return true;
 }
 
-/* Promote (file-back + record) every not-yet-PERSISTED node in @n's subtree, parent
- * before child so sf_snap_promote's persisted-ancestor invariant holds. Nodes loaded
- * from a read-only layer are already PERSISTED → skipped (that is what makes those
- * layers read-only), but we still recurse so this run's own nodes hanging off them
- * are flushed. */
+/* Publish pending nodes parent-first and retry tag writes for committed nodes. */
 static int sf_persist_promote_subtree(SfSnapNode *n, const char *dir,
                                       const char *ro_chain, Error **errp)
 {
     SfSnapNode *child;
 
-    if (n->state != SF_SNAP_PERSISTED &&
-        sf_snap_promote(n, dir, ro_chain, errp) < 0) {
+    if (n->state != SF_SNAP_PERSISTED) {
+        if (sf_snap_promote(n, dir, ro_chain, errp) < 0) {
+            return -1;
+        }
+    } else if (sf_tag_log_flush(dir, n->id, errp) < 0) {
         return -1;
     }
     QLIST_FOREACH(child, &n->children, sibling) {
@@ -1131,9 +1221,6 @@ static int sf_promote_root_ram(SfSnapNode *root, const char *dir, Error **errp)
     if (root->ram.backing == SF_BACKING_FILE && root->ram.path &&
         !strcmp(root->ram.path, path)) {
         ret = sf_rootstore_seal(&root->ram, errp);
-        if (ret == 0) {
-            root->state = SF_SNAP_PERSISTED;
-        }
         g_free(path);
         return ret;
     }
@@ -1141,9 +1228,6 @@ static int sf_promote_root_ram(SfSnapNode *root, const char *dir, Error **errp)
     /* 方案Y: no write mapping. The root's slots keep their address, so nothing
      * that names them needs to hear about the swap. */
     ret = sf_rootstore_to_file(&root->ram, path, errp);
-    if (ret == 0) {
-        root->state = SF_SNAP_PERSISTED;
-    }
     g_free(path);
     return ret;
 }
@@ -1167,11 +1251,8 @@ static int sf_promote_node_ram(SfSnapNode *n, const char *dir, Error **errp)
      * versions[] entry and every anchor delta naming one of these copies names
      * it by slot number. */
     ret = sf_ramstore_to_file(&n->ram, path, errp);
-    if (ret == 0) {
-        if (!sealed_in_place) {
-            sf_promote_copy_bytes += (uint64_t)n->ram.n_pages * psize;
-        }
-        n->state = SF_SNAP_PERSISTED;
+    if (ret == 0 && !sealed_in_place) {
+        sf_promote_copy_bytes += (uint64_t)n->ram.n_pages * psize;
     }
     g_free(path);
     return ret;
@@ -1224,15 +1305,39 @@ int sf_snap_promote(SfSnapNode *node, const char *dir, const char *ro_chain,
                     Error **errp)
 {
     char dname[32];
+    g_autoptr(GBytes) packed = NULL;
+    SfDevCapture disk_dev = { 0 };
+    const SfDevCapture *dev;
 
     if (!node) {
         error_setg(errp, "sf_snap_promote: node required");
         return -EINVAL;
     }
+    if (node->state == SF_SNAP_PERSISTED) {
+        if (sf_tag_log_flush(dir, node->id, errp) < 0) {
+            return -1;
+        }
+        return sf_snap_anchor_flush(dir, errp);
+    }
     if (node->parent && node->parent->state != SF_SNAP_PERSISTED) {
         error_setg(errp, "sf_snap_promote: parent %u is not persisted",
                    node->parent->id);
         return -EINVAL;
+    }
+    dev = &node->dev;
+    if (sf_disk_enabled()) {
+        BQL_LOCK_GUARD();
+
+        if (!node->disk) {
+            error_setg(errp, "sf-disk: node %u has no sealed image", node->id);
+            return -EINVAL;
+        }
+        if (!sf_disk_sync_snapshot(node, dir, errp)) {
+            return -EIO;
+        }
+        packed = sf_disk_pack_dev(node);
+        disk_dev.stream = (uint8_t *)g_bytes_get_data(packed, &disk_dev.stream_len);
+        dev = &disk_dev;
     }
     if (sf_persist_ensure_dirs(dir, errp) < 0) {
         return -1;
@@ -1241,7 +1346,7 @@ int sf_snap_promote(SfSnapNode *node, const char *dir, const char *ro_chain,
      * header. Everyone else inherits it — the header is tree-level and stable, so a
      * later writer only checks itself against it (once) and appends its record. */
     if (sf_manifest_claim(dir, node->parent ? ro_chain : NULL,
-                          node->parent == NULL, errp) < 0) {
+                          !node->parent || (sf_disk_enabled() && ro_chain), errp) < 0) {
         return -1;
     }
     if (!node->parent) {
@@ -1263,16 +1368,24 @@ int sf_snap_promote(SfSnapNode *node, const char *dir, const char *ro_chain,
      * append. A crash before the append leaves an orphan .dev/.ram the log never
      * references (harmless); a crash after it finds both data files already on
      * disk. */
-    if (sf_persist_dev(dir, dname, &node->dev, errp) < 0) {
+    if (sf_persist_dev(dir, dname, dev, errp) < 0) {
         return -1;
+    }
+    if (node->parent) {
+        g_autofree char *nodes_dir = g_build_filename(dir, "nodes", NULL);
+
+        if (sf_persist_sync_path(nodes_dir, O_DIRECTORY, errp) < 0) {
+            return -1;
+        }
     }
     /* Commit point: append THIS node's record only. We never rewrite the log, so
      * sibling branches promoted before/after are preserved (snapshot-tree.md
      * §5.1 — the bug where a later promote rewrote manifest.json to a single
      * lineage and erased the sibling). fsync makes the append durable. */
-    if (sf_node_log_append(dir, node, errp) < 0) {
+    if (sf_node_log_append(dir, node, dev, errp) < 0) {
         return -1;
     }
+    node->state = SF_SNAP_PERSISTED;
     /* Its tag bindings go on disk after that record, never before: tags.log is
      * append-only too, so a reader that reaches a binding always finds the node it
      * names. Untagged nodes append nothing. */
@@ -1297,6 +1410,7 @@ typedef struct SfNodeRec {
     uint64_t tsc;
     uint64_t dev_len;
     uint32_t dev_crc;
+    char disk_name[43];
 } SfNodeRec;
 
 /* Parse one record line (WITHOUT the trailing '\n', @len bytes). Splits off the
@@ -1330,11 +1444,10 @@ static int sf_node_record_parse(const char *line, size_t len, SfNodeRec *rec,
     got = crc32c(0, (const uint8_t *)copy, (size_t)(p - copy));
     *crc_ok = (want == got);
 
-    /* Truncate at the separating space so g_strsplit yields exactly the 6
-     * payload fields. */
+    /* v2 adds the immutable layer name to the checksummed payload. */
     *p = '\0';
-    tok = g_strsplit_set(copy, " ", 6);
-    if (!tok || g_strv_length(tok) != 6) {
+    tok = g_strsplit_set(copy, " ", 0);
+    if (!tok || g_strv_length(tok) != (sf_disk_enabled() ? 7 : 6)) {
         goto out;
     }
     rec->id      = (uint32_t)g_ascii_strtoull(tok[0], NULL, 10);
@@ -1343,6 +1456,12 @@ static int sf_node_record_parse(const char *line, size_t len, SfNodeRec *rec,
     rec->tsc     = (uint64_t)g_ascii_strtoull(tok[3], NULL, 10);
     rec->dev_len = (uint64_t)g_ascii_strtoull(tok[4], NULL, 10);
     rec->dev_crc = (uint32_t)g_ascii_strtoull(tok[5], NULL, 10);
+    if (sf_disk_enabled()) {
+        if (!sf_disk_layer_name_valid(tok[6]) || !rec->dev_len) {
+            goto out;
+        }
+        memcpy(rec->disk_name, tok[6], sizeof(rec->disk_name));
+    }
     ret = 0;
 out:
     g_strfreev(tok);
@@ -1395,7 +1514,7 @@ static SfSnapNode *sf_load_node_rec(const SfNodeRec *rec, GHashTable *byid,
     n->ram.fd = -1;
     n->ram.s0 = SF_SLOT_NONE;
     /* The record is all that is read here; the .ram and .dev files behind it are
-     * opened the first time the node is on a restore path (sf_snap_node_open). */
+     * opened on demand (sf_snap_open_path). */
     n->lazy.dir = g_strdup(dir);
     n->lazy.dev_len = rec->dev_len;
     n->lazy.dev_crc = rec->dev_crc;
@@ -1407,11 +1526,15 @@ static SfSnapNode *sf_load_node_rec(const SfNodeRec *rec, GHashTable *byid,
         if (!parent) {
             error_setg(errp, "sf_snap_load: node %u parent %" PRId64 " not seen "
                        "yet (log not parent-before-child?)", n->id, rec->parent);
+            g_free(n->lazy.dir);
             g_free(n);
             return NULL;
         }
         n->parent = parent;
         QLIST_INSERT_HEAD(&parent->children, n, sibling);
+    }
+    if (sf_disk_enabled()) {
+        n->disk = sf_disk_snapshot_from_record(dir, rec->disk_name);
     }
     g_hash_table_insert(byid, GUINT_TO_POINTER(n->id), n);
     g_hash_table_insert(sf_node_origin, GUINT_TO_POINTER(n->id),
@@ -1442,8 +1565,9 @@ static int sf_load_node_ram(const char *dir, SfSnapNode *n, Error **errp)
  * stream bytes are freed after parsing: the replay tables are self-contained, and
  * a loaded node doesn't need to re-persist. */
 static int sf_load_dev(const char *dir, const char *name, uint64_t want_len,
-                       uint32_t want_crc, SfDevCapture *dev, Error **errp)
+                       uint32_t want_crc, SfSnapNode *node, Error **errp)
 {
+    SfDevCapture *dev = &node->dev;
     char *path;
     gchar *buf = NULL;
     gsize len = 0;
@@ -1467,6 +1591,10 @@ static int sf_load_dev(const char *dir, const char *name, uint64_t want_len,
     }
     if (crc32c(0, (const uint8_t *)buf, len) != want_crc) {
         error_setg(errp, "sf_snap_load: %s crc mismatch", name);
+        goto out;
+    }
+    if (node->disk) {
+        ret = sf_disk_unpack_dev(node, buf, len, errp) ? 0 : -1;
         goto out;
     }
     if (sf_preparse_stream((const uint8_t *)buf, len, &dev->tables, errp) < 0) {
@@ -1502,16 +1630,10 @@ int sf_snap_node_open_ram(SfSnapNode *n, Error **errp)
     return 0;
 }
 
-int sf_snap_node_open(SfSnapNode *n, Error **errp)
+static int sf_snap_node_open_dev(SfSnapNode *n, Error **errp)
 {
     char dname[32];
 
-    if (!n->lazy.dir) {
-        return 0;                       /* minted here, or already open */
-    }
-    if (sf_snap_node_open_ram(n, errp) < 0) {
-        return -1;
-    }
     if (n->parent) {
         snprintf(dname, sizeof(dname), "nodes/%u.dev", n->id);
     } else {
@@ -1520,7 +1642,7 @@ int sf_snap_node_open(SfSnapNode *n, Error **errp)
     /* A failure leaves the node device-pending with its (valid) diff store open, so
      * a second try reads the same .dev and fails the same way. */
     if (sf_load_dev(n->lazy.dir, dname, n->lazy.dev_len, n->lazy.dev_crc,
-                    &n->dev, errp) < 0) {
+                    n, errp) < 0) {
         return -1;
     }
     g_free(n->lazy.dir);
@@ -1537,33 +1659,13 @@ static void sf_store_path_report(SfSnapNode *dst)
 
 int sf_snap_open_path(SfSnapNode *dst, Error **errp)
 {
-    g_autoptr(GPtrArray) path = NULL;
-    SfSnapNode *n;
-
-    /* The unopened nodes on a path are always its deepest stretch — opening goes
-     * root first, so a node is open only when its ancestors are — which makes the
-     * common case (a restore inside a branch that has already been walked) this one
-     * pointer chase and nothing else. */
-    for (n = dst; n && n->lazy.dir; n = n->parent) {
-    }
-    if (n == dst) {
+    if (!dst->lazy.dir) {
         return 0;
     }
-    path = g_ptr_array_new();
-    for (n = dst; n; n = n->parent) {
-        g_ptr_array_add(path, n);       /* dst first, root last */
+    if (sf_snap_open_path_ram(dst, errp) < 0) {
+        return -1;
     }
-    /* Root first: a node is open only when its ancestors are, which is what
-     * makes the "already walked this branch" case one pointer chase. */
-    for (guint k = path->len; k-- > 0; ) {
-        SfSnapNode *node = g_ptr_array_index(path, k);
-
-        if (node->lazy.dir && sf_snap_node_open(node, errp) < 0) {
-            return -1;
-        }
-    }
-    sf_store_path_report(dst);
-    return 0;
+    return sf_snap_node_open_dev(dst, errp);
 }
 
 int sf_snap_open_path_ram(SfSnapNode *dst, Error **errp)
@@ -1839,20 +1941,23 @@ static int sf_manifest_claim(const char *dir, const char *ro_chain, bool may_wri
         qobject_unref(o);
         return -1;
     }
-    ret = sf_load_validate_machine(man, errp);
+    ret = sf_disk_check_manifest(man, errp) ? sf_load_validate_machine(man, errp) : -1;
     if (ret == 0) {
         ret = sf_manifest_check_image(dir, man, errp);
     }
     if (ret == 0) {
         ret = sf_load_validate_blocks(man, errp);
     }
-    if (ret == 0) {
+    if (ret == 0 && (!sf_disk_enabled() || ro_chain || !sf_cold_loaded_tree())) {
         ret = sf_manifest_check_ro(dir, man, ro_chain, errp);
     }
     qobject_unref(o);
     if (ret < 0) {
         error_prepend(errp, "sf_snap: refusing to write into %s — this run was started "
                       "differently from the tree already there: ", dir);
+        return -1;
+    }
+    if (sf_persist_sync_path(mpath, 0, errp) < 0) {
         return -1;
     }
     if (!sf_manifest_checked) {
@@ -1994,8 +2099,7 @@ int sf_snap_load(const char *dir, SfSnapNode **root_out, Error **errp)
         error_setg(errp, "sf_snap_load: manifest is not a JSON object");
         goto out;
     }
-    if (qdict_get_try_int(man, "version", -1) != SF_MANIFEST_VERSION) {
-        error_setg(errp, "sf_snap_load: manifest version unsupported");
+    if (!sf_disk_check_manifest(man, errp)) {
         goto out;
     }
     if (qdict_get_try_int(man, "page_size", -1) !=
@@ -2189,6 +2293,7 @@ void sf_snap_free_loaded(SfSnapNode *root)
         sf_snap_free_loaded(child);
     }
     sf_ramstore_destroy(&root->ram);
+    sf_disk_snapshot_free(root->disk);
     g_free(root->lazy.dir);
     g_free(root->bloom);
     g_free(root->dev.stream);    /* NULL for loaded trees (stream freed after parse) */

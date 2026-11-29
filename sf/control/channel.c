@@ -138,10 +138,11 @@ void sf_control_init(void)
     if (!qemu_chr_fe_init(&sf_ctl_fe, chr, &error_abort)) {
         return;
     }
+    /* Already-open chardevs deliver CHR_EVENT_OPENED during registration. */
+    sf_gate_init();
+    sf_ctl_inited = true;
     qemu_chr_fe_set_handlers(&sf_ctl_fe, sf_ctl_can_read, sf_ctl_read,
                              sf_ctl_event, NULL, NULL, NULL, true);
-    sf_gate_init();          /* state machine + timer + condvar */
-    sf_ctl_inited = true;
     fprintf(stderr, "sf-ctl: control channel attached to chardev '%s'\n",
             SF_CTL_CHARDEV_ID);
 }

@@ -36,6 +36,7 @@ bool sf_tripwire_armed(void);
  * violation (abort in debug mode, count + log in release mode).
  */
 void sf_tripwire_hit(struct MemoryRegion *mr, hwaddr addr, hwaddr length);
+void sf_tripwire_virtio_dma(struct MemoryRegion *mr, hwaddr addr, hwaddr length);
 
 /* Violation counter + recent-log (release mode / selftest). */
 unsigned long sf_tripwire_count(void);

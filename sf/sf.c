@@ -25,6 +25,7 @@
 #include "sf/vmstate_replay/replay.h"
 #include "sf/snap/node.h"
 #include "sf/snap/cold.h"
+#include "sf/snap/disk.h"
 #include "sf/snap/persist.h"
 #include "sf/control/config.h"
 #include "sf/perf/stacks.h"
@@ -276,8 +277,24 @@ static int sf_do_snapshot(const char *persist_dir, const char *ro_chain)
 {
     Error *err = NULL;
     uint64_t clock0 = 0;
+    uint64_t rax0 = 0;
     bool ok;
 
+    if (sf_disk_enabled()) {
+        if (!kvm_enabled()) {
+            if (!sf_disk_quiesce_and_flush(&err)) {
+                error_reportf_err(err, "sf-cp: snapshot FAILED: ");
+                return -1;
+            }
+            error_setg(&err, "sf-disk: disk snapshot capture is unavailable");
+        } else if (persist_dir && sf_active && sf_active->state != SF_SNAP_PERSISTED) {
+            error_setg(&err, "sf-disk: parent %u is not persisted", sf_active->id);
+        }
+        if (err || !sf_disk_can_save(&err) || !sf_disk_quiesce_and_flush(&err)) {
+            error_reportf_err(err, "sf-cp: snapshot FAILED: ");
+            return -1;
+        }
+    }
     if (kvm_enabled()) {
         clock0 = kvmclock_sf_clock_get();
     }
@@ -288,17 +305,27 @@ static int sf_do_snapshot(const char *persist_dir, const char *ro_chain)
          * restore-return + cold-start (the serialized vcpu state carries it). Lets
          * the guest always-write prefix_id without first-arrival detection. Root=0. */
         if (kvm_enabled()) {
-            sf_kvm_put_rax(current_cpu, sf_node_peek_next_id());
+            rax0 = sf_kvm_put_rax(current_cpu, sf_node_peek_next_id());
         }
     }
     /* save() builds a child of the active node (plan -04 §2): the first
      * CHECKPOINT builds root, subsequent ones build RUN diff layers on top. */
-    ok = (sf_active ? sf_snap_save_diff(persist_dir, ro_chain, &err)
-                    : sf_snap_save_root(persist_dir, ro_chain, &err)) == 0;
+    ok = (sf_disk_enabled() ? sf_snap_save_disk(&err) :
+          sf_active ? sf_snap_save_diff(persist_dir, ro_chain, &err) :
+                      sf_snap_save_root(persist_dir, ro_chain, &err)) == 0;
     if (!ok) {
+        if (current_cpu && kvm_enabled()) {
+            sf_kvm_put_rax(current_cpu, rax0);
+        }
         fprintf(stderr, "sf-cp: snapshot FAILED: %s\n", error_get_pretty(err));
         error_free(err);
         return -1;
+    }
+    if (sf_disk_enabled() && persist_dir &&
+        sf_snap_promote(sf_active, persist_dir, ro_chain, &err) < 0) {
+        error_reportf_err(err, "sf-disk: durable save of node %u failed after seal: ",
+                          sf_active->id);
+        exit(EXIT_FAILURE);
     }
     if (current_cpu && kvm_enabled()) {
         if (!sf_skip_tsc()) {
@@ -323,9 +350,17 @@ static int sf_do_snapshot(const char *persist_dir, const char *ro_chain)
     return 0;
 }
 
-void sf_checkpoint_snapshot(void)
+int sf_checkpoint_snapshot(void)
 {
-    sf_do_snapshot(NULL, NULL);
+    bool had_snapshot = sf_active != NULL;
+    int ret = sf_do_snapshot(NULL, NULL);
+
+    /* A diff save consumes the current dirty generation. Until that generation
+     * can be rolled back, a failed diff cannot safely resume the guest. */
+    if (ret < 0 && had_snapshot && !sf_disk_enabled()) {
+        exit(EXIT_FAILURE);
+    }
+    return ret;
 }
 
 /* Op `S`: snapshot the current boundary straight into @dir (durable, non-root). */

@@ -363,6 +363,38 @@ ERST
     },
 
     {
+        .name       = "sf_test_disk_quiesce",
+        .args_type  = "",
+        .params     = "",
+        .help       = "drain and flush the parked SF disk cutoff probe",
+        .cmd        = hmp_sf_test_disk_quiesce,
+    },
+
+    {
+        .name       = "sf_test_disk_pivot",
+        .args_type  = "fail:-f",
+        .params     = "[-f]",
+        .help       = "test a paused SF disk pivot (-f injects a seal failure)",
+        .cmd        = hmp_sf_test_disk_pivot,
+    },
+
+    {
+        .name       = "sf_test_disk_dma",
+        .args_type  = "gpa:l?",
+        .params     = "[gpa]",
+        .help       = "arm a test RAM baseline or check a DMA-only page at gpa",
+        .cmd        = hmp_sf_test_disk_dma,
+    },
+
+    {
+        .name       = "sf_test_disk_replay",
+        .args_type  = "arm:-a",
+        .params     = "[-a]",
+        .help       = "mask the cutoff probe IRQ, or verify replay after drain",
+        .cmd        = hmp_sf_test_disk_replay,
+    },
+
+    {
         .name       = "sf_r3_spike",
         .args_type  = "gpa:s?",
         .params     = "[gpa]",

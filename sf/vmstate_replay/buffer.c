@@ -32,6 +32,14 @@ QEMUFile *sf_qemufile_from_buffer_input(const void *data, size_t len)
     return f;
 }
 
+size_t sf_qemufile_buffer_input_pos(QEMUFile *f)
+{
+    QIOChannelBuffer *bioc = QIO_CHANNEL_BUFFER(qemu_file_get_ioc(f));
+    size_t unread = sf_qemu_file_input_bufsize(f) - sf_qemu_file_input_pos(f);
+
+    return bioc->offset - unread;
+}
+
 void sf_qemufile_get_output(QEMUFile *f, const uint8_t **data, size_t *len)
 {
     QIOChannelBuffer *bioc;

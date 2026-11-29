@@ -8,6 +8,7 @@
 #include "system/runstate.h"
 #include "system/kvm.h"
 #include "sf/snap/cold.h"
+#include "sf/snap/disk.h"
 #include "sf/snap/node.h"
 #include "sf/snap/persist.h"
 #include "sf/snap/tripwire.h"
@@ -312,13 +313,6 @@ int sf_cold_start(const char *ro_dirs, const char *snap_dir,
         goto out;
     }
 
-    /* Reset devices before sf_snap_load reparses .dev streams into live device
-     * state. This mirrors stock loadvm's snapshot-load reset boundary. */
-    qemu_system_reset(SHUTDOWN_CAUSE_SNAPSHOT_LOAD);
-
-    if (sf_cold_remap_live_ram(fd, errp) < 0) {
-        goto out;
-    }
     if (sf_snap_load(layers[0], &loaded, errp) < 0) {
         goto out;
     }
@@ -331,6 +325,23 @@ int sf_cold_start(const char *ro_dirs, const char *snap_dir,
         if (sf_snap_load_overlay(layers[i], loaded, errp) < 0) {
             goto out;
         }
+    }
+    if (sf_disk_enabled()) {
+        /* Validate the selected archive before resetting devices or mapping
+         * target RAM. Opening the v2 device payload does not apply it. */
+        target = sf_node_find_in(loaded, dst_id);
+        if (!target) {
+            error_setg(errp, "sf_cold_start: target id %u not found", dst_id);
+            goto out;
+        }
+        if (sf_snap_open_path(target, errp) < 0 ||
+            !sf_disk_restore_preflight(target, errp)) {
+            goto out;
+        }
+    }
+    qemu_system_reset(SHUTDOWN_CAUSE_SNAPSHOT_LOAD);
+    if (sf_cold_remap_live_ram(fd, errp) < 0) {
+        goto out;
     }
     /* Rebuild the NO_RESTORE region (registration + memfd backing + content)
      * before restore: the region is registered once per process by sf_shm_setup()

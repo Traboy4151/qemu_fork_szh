@@ -192,7 +192,17 @@ static SfCfgItem sf_cfg_table[] = {
       .help = "the ARCHIVED snapshot trees this run stands on, ':'-separated and BOTTOM FIRST (so a directory path may not contain ':'). The bottom one holds root.ram; each further one is an overlay grafted on the ones below it, e.g. a finished experiment's tree. All of them are read zero times over — a tree listed here is done being written, and everything this run mints goes to snap.dir. snap.dir may not be listed here: the write dir is not an archived tree, and a run that names it in both is refused before the machine starts; single-dir mode (the tree that built itself) = give snap.dir only. Empty = none given here, and a cold-start then follows the chain snap.dir's own manifest records" },
     { .key = "snap.dir", .type = SF_T_STR, .def = "", .runtime = true,
       .dst = sf_cfg.snap_dir, .cap = sizeof(sf_cfg.snap_dir),
-      .help = "THE tree of this experiment: persist/promote target, root.ram backing, shm.save output — everything that writes needs it. Writable, and every QEMU of this experiment writes this same one directory (nodes.log / tags.log are append-only, so concurrent promotes do not contend); those QEMUs must carry different vm.worker_id, which is what keeps their node ids apart" },
+      .help = "Writable tree for persist, promote, root.ram and shm.save. QEMUs sharing this directory serialize nodes.log appends and must use different vm.worker_id values to mint distinct node ids" },
+    { .key = "snap.disk_base", .type = SF_T_STR, .def = "", .runtime = false,
+      .dst = sf_cfg.disk_base, .cap = sizeof(sf_cfg.disk_base),
+      .help = "Local standalone qcow2 base for the SF data disk. The base is read-only and each worker creates a private writable overlay under snap.dir/disk" },
+    { .key = "snap.fault_inject_disk_hold_sector", .type = SF_T_U32, .def = "0", .runtime = false,
+      .dst = &sf_cfg.fault_inject_disk_hold_sector,
+      .help = "test only: hold the first write descriptor at this 512-byte sector until SF freezes the queue, and log matching 4 KiB read completions. Zero disables the probe" },
+    { .key = "snap.fault_inject_disk_stage", .type = SF_T_ENUM, .def = "off", .runtime = true,
+      .dst = &sf_cfg.fault_inject_disk_stage,
+      .vals = "off|drain|flush|pivot|before-publish|after-sync",
+      .help = "managed disk test only: fail flush or seal after pivot, or SIGSTOP the worker at drain, before the node record append, or after log fsync before reply" },
     { .key = "snap.cold_start_on_boot", .type = SF_T_BOOL, .def = "0", .runtime = false,
       .dst = &sf_cfg.cold_start_on_boot,
       .help = "1 = restore snap.initial_node instead of booting fresh, from a one-shot BH just after the machine starts (a few -kernel instructions run first and are then thrown away with the RAM). It also suppresses the fresh sf-shm setup: a worker's region comes back out of the store instead" },
@@ -609,6 +619,9 @@ void sf_config_load(void)
                       SF_NPT_SCAN != 2 || SF_WP_COLD != 3);           /* track.mode */
     QEMU_BUILD_BUG_ON(SF_ROOT_BACKING_FILE != 0 ||
                       SF_ROOT_BACKING_ANON != 1);               /* snap.root_backing */
+    QEMU_BUILD_BUG_ON(SF_DISK_FAULT_OFF != 0 || SF_DISK_FAULT_DRAIN != 1 ||
+                      SF_DISK_FAULT_FLUSH != 2 || SF_DISK_FAULT_PIVOT != 3 ||
+                      SF_DISK_FAULT_BEFORE_PUBLISH != 4 || SF_DISK_FAULT_AFTER_SYNC != 5);
     QEMU_BUILD_BUG_ON(SF_PREFAULT_OFF != 0 || SF_PREFAULT_DIFF != 1 ||
                       SF_PREFAULT_STORE != 2 || SF_PREFAULT_LIVE != 3); /* snap.prefault */
     sf_config_assert_no_sf_env();
@@ -764,6 +777,11 @@ int sf_config_set(const char *key, const char *val, Error **errp)
     if (!it->runtime) {
         error_setg(errp, "%s is a boot-tier key: it is fixed before the machine "
                    "is built, so set it with -sf %s=%s at launch", key, key, val);
+        return -1;
+    }
+    if (sf_cfg.disk_base[0] &&
+        (!strcmp(key, "snap.dir") || !strcmp(key, "snap.ro_dirs"))) {
+        error_setg(errp, "sf-disk: %s is fixed for the worker's lifetime", key);
         return -1;
     }
     return item_set(it, val, "monitor sf_config", errp);

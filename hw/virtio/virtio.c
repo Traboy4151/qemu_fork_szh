@@ -293,6 +293,7 @@ void virtio_init_region_cache(VirtIODevice *vdev, int n)
     size = virtio_queue_get_used_size(vdev, n);
     len = address_space_cache_init(&new->used, vdev->dma_as,
                                    vq->vring.used, size, true);
+    new->used.sf_virtio_dma = vdev->sf_tracked_dma;
     if (len < size) {
         g_autofree const char *devname = qdev_get_printable_name(DEVICE(vdev));
 
@@ -630,6 +631,11 @@ int virtio_queue_ready(VirtQueue *vq)
     return vq->vring.avail != 0;
 }
 
+unsigned int virtio_queue_get_inuse(VirtQueue *vq)
+{
+    return vq->inuse;
+}
+
 static void vring_packed_desc_read_flags(VirtIODevice *vdev,
                                          uint16_t *flags,
                                          MemoryRegionCache *cache,
@@ -851,16 +857,17 @@ static void virtqueue_unmap_sg(VirtQueue *vq, const VirtQueueElement *elem,
                                unsigned int len)
 {
     AddressSpace *dma_as = vq->vdev->dma_as;
+    MemTxAttrs attrs = MEMTXATTRS_UNSPECIFIED;
     unsigned int offset;
     int i;
 
     offset = 0;
+    attrs.sf_virtio_dma = vq->vdev->sf_tracked_dma;
     for (i = 0; i < elem->in_num; i++) {
         size_t size = MIN(len - offset, elem->in_sg[i].iov_len);
 
-        dma_memory_unmap(dma_as, elem->in_sg[i].iov_base,
-                         elem->in_sg[i].iov_len,
-                         DMA_DIRECTION_FROM_DEVICE, size);
+        address_space_unmap_attrs(dma_as, elem->in_sg[i].iov_base,
+                                  elem->in_sg[i].iov_len, true, size, attrs);
 
         offset += size;
     }

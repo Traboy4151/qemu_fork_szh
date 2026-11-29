@@ -57,6 +57,9 @@ typedef struct MemTxAttrs {
     /* PCI - IOMMU operations, see PCIAddressType */
     unsigned int address_type:1;
 
+    /* QEMU's SF-managed virtio-blk DMA, accounted outside the KVM ring. */
+    unsigned int sf_virtio_dma:1;
+
     /*
      * Bus masters which don't specify any attributes will get this
      * (via the MEMTXATTRS_UNSPECIFIED constant), so that we can

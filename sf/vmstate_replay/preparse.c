@@ -342,13 +342,14 @@ static const SfSe *find_se(GArray *a, const char *idstr, uint32_t instance_id)
  * across process boundaries; cold start feeds it to sf_preparse_stream *
  * to rebuild the replay tables.                                        *
  * ------------------------------------------------------------------ */
-int sf_device_stream_capture(uint8_t **out_bytes, size_t *out_len, Error **errp)
+int sf_device_stream_capture_filtered(uint8_t **out_bytes, size_t *out_len,
+                                      SfSaveDeviceSkip skip, Error **errp)
 {
     /* Mirror stock savevm (savevm.c): publish the current runstate into
      * global_state first, else globalstate's post_load rejects an empty one. */
     global_state_store();
     QEMUFile *wf = sf_qemufile_from_buffer_output();
-    if (qemu_save_device_state(wf, errp) != 0) {
+    if (sf_save_device_state_filtered(wf, skip, errp) != 0) {
         qemu_fclose(wf);
         return -1;
     }
@@ -360,6 +361,11 @@ int sf_device_stream_capture(uint8_t **out_bytes, size_t *out_len, Error **errp)
     *out_len = len;
     qemu_fclose(wf);
     return 0;
+}
+
+int sf_device_stream_capture(uint8_t **out_bytes, size_t *out_len, Error **errp)
+{
+    return sf_device_stream_capture_filtered(out_bytes, out_len, NULL, errp);
 }
 
 /* Parse a device-state stream (@bytes owned by caller) into replay tables via

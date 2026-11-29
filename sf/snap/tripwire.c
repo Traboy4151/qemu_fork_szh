@@ -9,6 +9,7 @@
 #include "sf/shm.h"
 #include "sf/snap/node.h"   /* sf_host_to_key_safe (snapshot-semantic membership) */
 #include "sf/control/config.h"   /* snap.tripwire (abort | count) */
+#include "sf/track/tracker.h"
 
 static bool          g_armed;
 static bool          g_inject_disable;
@@ -49,10 +50,7 @@ void sf_tripwire_hit(MemoryRegion *mr, hwaddr addr, hwaddr length)
         return;
     }
 
-    /* Violation: a host-side write reached snapshot-semantic RAM. This is the
-     * DMA / future non-NO_RESTORE-buf hazard. Upgrade path (plan -06 §2): turn
-     * this into a Nyx-style user-dirty record (append to the restore set +
-     * mark dirty) instead of abort, when the first non-NO_RESTORE buf appears. */
+    /* Untagged host writes are outside the snapshot dirty set. */
     g_count++;
     error_report("sf_tripwire: host write to snapshot RAM %p (mr=%s addr=0x%"
                  HWADDR_PRIx " len=%" HWADDR_PRIx ") — host writes bypass the KVM"
@@ -61,4 +59,9 @@ void sf_tripwire_hit(MemoryRegion *mr, hwaddr addr, hwaddr length)
     if (sf_trip_abort_mode()) {
         abort();
     }
+}
+
+void sf_tripwire_virtio_dma(MemoryRegion *mr, hwaddr addr, hwaddr length)
+{
+    sf_track_note_dma((uint8_t *)memory_region_get_ram_ptr(mr) + addr, length);
 }

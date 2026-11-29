@@ -22,6 +22,7 @@ struct MemoryRegionCache {
     FlatView *fv;
     MemoryRegionSection mrs;
     bool is_write;
+    bool sf_virtio_dma;
 };
 
 /**
@@ -76,6 +77,7 @@ void address_space_stb_cached(MemoryRegionCache *cache,
     if (likely(cache->ptr)) {
         stb_p(cache->ptr + addr, val);
     } else {
+        attrs.sf_virtio_dma |= cache->sf_virtio_dma;
         address_space_stb_cached_slow(cache, addr, val, attrs, result);
     }
 }

@@ -98,6 +98,7 @@
 #include "qemu/option.h"
 #include "qemu/config-file.h"
 #include "sf/control/config.h"   /* -sf / -sf-conf: the sf config table (sf M3) */
+#include "sf/snap/disk.h"
 #include "qemu/main-loop.h"
 #ifdef CONFIG_VIRTFS
 #include "fsdev/qemu-fsdev.h"
@@ -2805,8 +2806,18 @@ void qmp_x_exit_preconfig(Error **errp)
         return;
     }
 
+    if (sf_disk_enabled() && (incoming || loadvm || replay_mode != REPLAY_MODE_NONE)) {
+        error_setg(errp, "sf-disk: use SF for save and restore of the data disk");
+        return;
+    }
+    if (!sf_disk_configure(current_machine, errp)) {
+        return;
+    }
     qemu_init_board();
     qemu_create_cli_devices();
+    if (!sf_disk_attach(errp)) {
+        return;
+    }
     if (!qemu_machine_creation_done(errp)) {
         return;
     }

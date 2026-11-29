@@ -139,6 +139,7 @@ struct VirtIODevice
     bool broken; /* device in invalid state, needs reset */
     bool use_disabled_flag; /* allow use of 'disable' flag when needed */
     bool disabled; /* device in temporarily disabled state */
+    bool sf_tracked_dma; /* set by SF on its managed virtio-blk device */
     /**
      * @use_started: true if the @started flag should be used to check the
      * current state of the VirtIO device. Otherwise status bits
@@ -322,6 +323,7 @@ bool virtio_queue_get_notification(VirtQueue *vq);
 void virtio_queue_set_notification(VirtQueue *vq, int enable);
 
 int virtio_queue_ready(VirtQueue *vq);
+unsigned int virtio_queue_get_inuse(VirtQueue *vq);
 
 int virtio_queue_empty(VirtQueue *vq);
 

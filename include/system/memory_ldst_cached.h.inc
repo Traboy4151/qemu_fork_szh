@@ -78,6 +78,7 @@ static inline void ADDRESS_SPACE_ST_CACHED(w)(MemoryRegionCache *cache,
     if (likely(cache->ptr)) {
         ST_P(w)(cache->ptr + addr, val);
     } else {
+        attrs.sf_virtio_dma |= cache->sf_virtio_dma;
         ADDRESS_SPACE_ST_CACHED_SLOW(w)(cache, addr, val, attrs, result);
     }
 }
@@ -89,6 +90,7 @@ static inline void ADDRESS_SPACE_ST_CACHED(l)(MemoryRegionCache *cache,
     if (likely(cache->ptr)) {
         ST_P(l)(cache->ptr + addr, val);
     } else {
+        attrs.sf_virtio_dma |= cache->sf_virtio_dma;
         ADDRESS_SPACE_ST_CACHED_SLOW(l)(cache, addr, val, attrs, result);
     }
 }
@@ -100,6 +102,7 @@ static inline void ADDRESS_SPACE_ST_CACHED(q)(MemoryRegionCache *cache,
     if (likely(cache->ptr)) {
         ST_P(q)(cache->ptr + addr, val);
     } else {
+        attrs.sf_virtio_dma |= cache->sf_virtio_dma;
         ADDRESS_SPACE_ST_CACHED_SLOW(q)(cache, addr, val, attrs, result);
     }
 }

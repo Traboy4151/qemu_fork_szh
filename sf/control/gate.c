@@ -29,6 +29,7 @@
 #include "sf/kvm_tsc.h"           /* sf_kvm_get_rip / sf_kvm_skip_checkpoint_outl */
 #include "sf/shm.h"               /* sf_shm_stamp after a cold-start */
 #include "sf/snap/cold.h"         /* sf_cold_start: the `C` command */
+#include "sf/snap/disk.h"
 #include "sf/snap/node.h"         /* sf_snap_restore / sf_active / have_snapshot */
 #include "sf/snap/persist.h"      /* sf_snap_persist / promote / check_layers */
 #include "sf/snap/backing.h"      /* sf_anchor_declare: the `A` command */
@@ -199,8 +200,18 @@ void sf_gate_park_offer_at_node(uint32_t len, int fd)
     sf_gate_park_boundary_fd(SF_CS_PARKED_SNAPSHOT, SF_ST_OFFER, len, fd);
 }
 
+bool sf_gate_at_checkpoint(void)
+{
+    QEMU_LOCK_GUARD(&sf_gate_mtx);
+    return sf_gate_state == SF_CS_PARKED_CHECKPOINT;
+}
+
 void sf_gate_resume_boundary(void)
 {
+    if (sf_disk_enabled()) {
+        BQL_LOCK_GUARD();
+        sf_disk_resume();
+    }
     /* THE host-driven resume: whatever the host did while the guest was parked
      * (snapshot, restore, cold-start, plain continue) may have moved the id the next
      * snapshot will carry, and the guest reads it the moment it runs again. */
@@ -643,8 +654,12 @@ static bool sf_gate_boundary_cmd(const SfCtlCmd *cmd)
             return false;
         }
         bql_lock();
-        sf_checkpoint_snapshot();
+        int r = sf_checkpoint_snapshot();
         bql_unlock();
+        if (r < 0) {
+            sf_control_reply(SF_ST_ERROR, SF_ERR_SNAPSHOT_FAILED);
+            return false;
+        }
         /* Auto-dump if this boundary's landing site is the one `site=` armed (dump.h).
          * The window opens here and the guest answers it on the next resume, so the
          * host reads the same frames it always did. */
@@ -684,7 +699,7 @@ static bool sf_gate_boundary_cmd(const SfCtlCmd *cmd)
             sf_control_reply(SF_ST_ERROR, SF_ERR_PERSIST_FAILED);
             return false;
         }
-        int r = sf_snap_persist_prepare(dir, ro_chain, &err);  /* dirs+header, no bql */
+        int r = sf_disk_enabled() ? 0 : sf_snap_persist_prepare(dir, ro_chain, &err);
         if (r == 0) {
             bql_lock();   /* ponytail: promote disk I/O runs under bql (guest parked,
                            * single-vcpu); split out if bql contention ever matters */
@@ -722,7 +737,7 @@ static bool sf_gate_boundary_cmd(const SfCtlCmd *cmd)
                             && sf_gate_guest_intent != SF_CP_EXIT
                             && sf_gate_guest_intent != SF_CP_RESTORE;
         qemu_mutex_unlock(&sf_gate_mtx);
-        if (at_this_node && sf_active && id == sf_active->id) {
+        if (!sf_disk_enabled() && at_this_node && sf_active && id == sf_active->id) {
             sf_gate_resume_boundary();
             return true;
         }
@@ -734,6 +749,10 @@ static bool sf_gate_boundary_cmd(const SfCtlCmd *cmd)
             fprintf(stderr, "sf-gate: restore %u failed: %s\n",
                     id, error_get_pretty(err));
             error_free(err);
+            if (sf_disk_enabled()) {
+                sf_control_reply(SF_ST_ERROR, SF_ERR_RESTORE_FAILED);
+                return false;
+            }
             return sf_restore_fail(id, "restore engine error");
         }
         sf_gate_resume_boundary();
@@ -768,6 +787,10 @@ static bool sf_gate_boundary_cmd(const SfCtlCmd *cmd)
             fprintf(stderr, "sf-gate: pure restore %u failed: %s\n",
                     id, error_get_pretty(err));
             error_free(err);
+            if (sf_disk_enabled()) {
+                sf_control_reply(SF_ST_ERROR, SF_ERR_RESTORE_FAILED);
+                return false;
+            }
             return sf_restore_fail(id, "restore engine error");
         }
         /* Intent NOP: no guest asked for this stop (same as cold-start's park), so a

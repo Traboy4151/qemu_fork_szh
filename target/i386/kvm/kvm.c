@@ -3950,15 +3950,27 @@ int sf_kvm_triggers(CPUState *cs, struct kvm_sf_triggers *t)
     return kvm_vcpu_ioctl(cs, KVM_SF_TRIGGERS, t);
 }
 
-void sf_kvm_put_rax(CPUState *cs, uint64_t value)
+uint64_t sf_kvm_put_rax(CPUState *cs, uint64_t value)
 {
     struct kvm_regs regs;
-    if (kvm_vcpu_ioctl(cs, KVM_GET_REGS, &regs) < 0) {
-        return;
+    CPUX86State *env = &X86_CPU(cs)->env;
+    uint64_t previous;
+    int ret;
+
+    ret = kvm_vcpu_ioctl(cs, KVM_GET_REGS, &regs);
+    if (ret < 0) {
+        error_report("sf: reading checkpoint registers: %s", strerror(-ret));
+        exit(EXIT_FAILURE);
     }
+    previous = regs.rax;
     regs.rax = value;
-    kvm_vcpu_ioctl(cs, KVM_SET_REGS, &regs);
-    X86_CPU(cs)->env.regs[R_EAX] = value;
+    ret = kvm_vcpu_ioctl(cs, KVM_SET_REGS, &regs);
+    if (ret < 0) {
+        error_report("sf: writing checkpoint reply register: %s", strerror(-ret));
+        exit(EXIT_FAILURE);
+    }
+    env->regs[R_EAX] = value;
+    return previous;
 }
 
 /* Read the guest's %RBX (pull from KVM first). Used by the NO_RESTORE register

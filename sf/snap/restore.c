@@ -42,6 +42,7 @@
 #include "sf/vmstate_replay/preparse.h"
 #include "sf/vmstate_replay/replay.h"
 #include "sf/snap/node.h"
+#include "sf/snap/disk.h"
 #include "sf/snap/backing.h"   /* the resident owner_active table */
 #include "sf/perf/stacks.h"   /* sf_stacks_ident_flush: identity cache is per-timeline */
 #include "sf/shm.h"
@@ -494,7 +495,7 @@ const char *sf_root_backing_dir(void)
  * resolves it from snap.root_backing + the configured snap_dir (sf_snap_root),
  * the selftest passes a temp dir or NULL per case.
  */
-SfSnapNode *sf_snap_ram_root(const char *root_dir, Error **errp)
+static SfSnapNode *sf_snap_ram_root_impl(const char *root_dir, Error **errp)
 {
     Error *err = NULL;
     SfSnapNode *node;
@@ -572,6 +573,22 @@ SfSnapNode *sf_snap_ram_root(const char *root_dir, Error **errp)
      * on the root disarms). */
     sf_tripwire_arm(true);
     return node;
+}
+
+SfSnapNode *sf_snap_ram_root(const char *root_dir, Error **errp)
+{
+    if (sf_disk_enabled()) {
+        error_setg(errp, "sf-disk: disk snapshot capture is unavailable");
+        return NULL;
+    }
+    return sf_snap_ram_root_impl(root_dir, errp);
+}
+
+/* Anonymous RAM baseline for the managed-DMA test, never published. */
+bool sf_snap_test_dma_baseline(Error **errp)
+{
+    assert(sf_disk_enabled() && !sf_active);
+    return sf_snap_ram_root_impl(NULL, errp) != NULL;
 }
 
 /* Ascending dense page index, for the diff's own page_of segment. LSD radix,
@@ -1224,6 +1241,10 @@ int sf_snap_delta_restore(uint32_t dst_id, Error **errp)
     SfSnapNode *src = sf_active, *dst;
     const SfRestorePlan *plan;
 
+    if (sf_disk_enabled()) {
+        error_setg(errp, "sf-disk: a disk-enabled tree cannot restore RAM alone");
+        return -EINVAL;
+    }
     if (!src) {
         error_setg(errp, "sf_snap_delta_restore: no active snapshot");
         return -EINVAL;
@@ -1233,7 +1254,7 @@ int sf_snap_delta_restore(uint32_t dst_id, Error **errp)
         error_setg(errp, "sf_snap_delta_restore: node id %u not found", dst_id);
         return -ENOENT;
     }
-    if (sf_snap_open_path(dst, errp) < 0) {
+    if (dst->lazy.dir && sf_snap_open_path_ram(dst, errp) < 0) {
         return -1;
     }
     sf_track_drain(dst == src ? SF_DRAIN_EVENT_NONE : SF_DRAIN_EVENT_JUMP,
@@ -1273,7 +1294,7 @@ int sf_snap_delta_restore(uint32_t dst_id, Error **errp)
  * unknown vmstate section (a build option pulling in another device, a QEMU
  * bump) is hopeless — refusing the snapshot is the context-free guard.
  */
-static int sf_snap_dev_capture(SfSnapNode *node, bool keep_stream,
+static int sf_snap_dev_capture(SfDevCapture *dev, bool keep_stream,
                                SfSnapDevTiming *timing_out, Error **errp)
 {
     Error *err = NULL;
@@ -1286,13 +1307,15 @@ static int sf_snap_dev_capture(SfSnapNode *node, bool keep_stream,
         memset(timing_out, 0, sizeof(*timing_out));
         t0 = sf_now_ns();
     }
-    node->dev.have = false;
-    if (sf_device_stream_capture(&bytes, &len, &err) < 0) {
+    dev->have = false;
+    int ret = sf_disk_enabled() ? sf_disk_capture_common(&bytes, &len, &err) :
+                                 sf_device_stream_capture(&bytes, &len, &err);
+    if (ret < 0) {
         error_propagate_prepend(errp, err, "device stream capture failed: ");
         return -EIO;
     }
     if (timing) { t1 = sf_now_ns(); }
-    if (sf_preparse_stream(bytes, len, &node->dev.tables, &err) < 0) {
+    if (sf_preparse_stream(bytes, len, &dev->tables, &err) < 0) {
         g_free(bytes);
         error_propagate_prepend(errp, err, "device preparse failed: ");
         return -EIO;
@@ -1302,20 +1325,61 @@ static int sf_snap_dev_capture(SfSnapNode *node, bool keep_stream,
         timing_out->grab_ns = t1 - t0;
         timing_out->preparse_ns = t2 - t1;
     }
-    if (!sf_validate_hot_profile(NULL, &node->dev.tables)) {
-        sf_replay_tables_destroy(&node->dev.tables);
+    if (!sf_validate_hot_profile(NULL, &dev->tables)) {
+        sf_replay_tables_destroy(&dev->tables);
         g_free(bytes);
         error_setg(errp, "device hot-profile guard rejected the stream");
         return -EIO;
     }
     if (timing) { timing_out->hot_ns = sf_now_ns() - t2; }
     if (keep_stream) {
-        node->dev.stream = bytes;
-        node->dev.stream_len = len;
+        dev->stream = bytes;
+        dev->stream_len = len;
     } else {
         g_free(bytes);
     }
-    node->dev.have = true;
+    dev->have = true;
+    return 0;
+}
+
+int sf_snap_save_disk(Error **errp)
+{
+    SfDevCapture dev = { 0 };
+    SfDiskSnapshot *disk;
+    SfSnapNode *parent = sf_active;
+    SfSnapNode *node;
+    Error *err = NULL;
+    uint64_t start = sf_now_ns();
+    uint64_t ram_start;
+
+    if (sf_snap_dev_capture(&dev, true, NULL, errp) < 0) {
+        return -EIO;
+    }
+    disk = sf_disk_snapshot_seal(errp);
+    if (!disk) {
+        sf_replay_tables_destroy(&dev.tables);
+        g_free(dev.stream);
+        return -EIO;
+    }
+
+    /* The backend has pivoted and the vCPU and queue are still parked. This
+     * copies the same post-drain RAM, after all retryable save stages passed. */
+    ram_start = sf_now_ns();
+    node = parent ? sf_snap_build_diff(parent, true, NULL, NULL, &err) :
+                    sf_snap_ram_root_impl(NULL, &err);
+    if (!node) {
+        error_reportf_err(err, "sf-disk: RAM capture after seal for node %u: ",
+                          sf_node_peek_next_id());
+        exit(EXIT_FAILURE);
+    }
+    if (parent) {
+        node->kvm.tsc = sf_kvm_read_tsc(current_cpu);
+    }
+    node->disk = disk;
+    node->dev = dev;
+    sf_snap_set_active_node(node);
+    info_report("sf-disk: saved node=%u ram_us=%.1f save_us=%.1f", node->id,
+                (sf_now_ns() - ram_start) / 1000.0, (sf_now_ns() - start) / 1000.0);
     return 0;
 }
 
@@ -1347,7 +1411,7 @@ int sf_snap_save_root(const char *persist_dir,
             return -EIO;
         }
         if (timing) { tb = sf_now_ns(); }
-        if (sf_snap_dev_capture(node, true, timing ? &dev_t : NULL, &err) < 0) {   /* root keeps its stream */
+        if (sf_snap_dev_capture(&node->dev, true, timing ? &dev_t : NULL, &err) < 0) {
             sf_node_destroy(node);   /* root teardown disarms the tracker */
             sf_blocks_destroy();
             sf_active = NULL;
@@ -1355,6 +1419,9 @@ int sf_snap_save_root(const char *persist_dir,
             return -EIO;
         }
         if (sf_timing() && sf_root_selfcheck(NULL) < 0) {
+            sf_node_destroy(node);
+            sf_blocks_destroy();
+            sf_active = NULL;
             error_setg(errp, "sf_snap_save_root: root selfcheck failed");
             return -EIO;
         }
@@ -1429,7 +1496,7 @@ int sf_snap_save_diff(const char *persist_dir,
     if (timing) { tb = sf_now_ns(); }
     /* Keep the stock vmstate stream for every snapshot. It is the only data
      * needed to re-preparse this node after a later host promote/cold-start. */
-    if (sf_snap_dev_capture(node, true, timing ? &dev_t : NULL, &err) < 0) {
+    if (sf_snap_dev_capture(&node->dev, true, timing ? &dev_t : NULL, &err) < 0) {
         sf_node_destroy(node);
         error_propagate_prepend(errp, err, "sf_snap_save_diff: ");
         return -EIO;
@@ -1619,7 +1686,7 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
     /* KVM_SET_LAPIC in device replay can rearm the live deadline. Retire it
      * before replay, then restore the saved deadline after the final TSC. */
     bool rewind_tsc = kvm_enabled() && !sf_skip_tsc();
-    if (rewind_tsc && dst->dev.have) {
+    if (rewind_tsc && (dst->dev.have || dst->disk)) {
         CPUState *cpu;
 
         CPU_FOREACH(cpu) {
@@ -1633,7 +1700,7 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
     }
 
     /* Step 2: device replay (registers; restores env->tsc etc. for step 4). */
-    if (dst->dev.have) {
+    if (dst->dev.have && !dst->disk) {
         if (debug) {
             sf_replay_with_debug(&dst->dev.tables, debug);
         } else {
@@ -1653,6 +1720,25 @@ static void sf_snap_restore_core(SfSnapNode *dst, SfReplayDebug *debug)
 
     /* Step 3: RAM delta-restore — plan (+ cross-node path pages) → live guest. */
     n = sf_restore_apply_ram(dst, src, plan, timing ? &cross : NULL);
+    if (dst->disk) {
+        if (dst->dev.have) {
+            sf_replay_with_debug(&dst->dev.tables, debug);
+        } else {
+            Error *err = NULL;
+
+            if (sf_preparse_stream(dst->dev.stream, dst->dev.stream_len,
+                                   &dst->dev.tables, &err) < 0) {
+                error_reportf_err(err, "sf-disk: apply common state of node %u: ", dst->id);
+                exit(EXIT_FAILURE);
+            }
+            if (!sf_validate_hot_profile(NULL, &dst->dev.tables)) {
+                error_report("sf-disk: device hot-profile guard rejected node %u", dst->id);
+                exit(EXIT_FAILURE);
+            }
+            dst->dev.have = true;
+        }
+        sf_disk_restore_replay(dst);
+    }
     if (timing) {
         if (legacy_hw) {
             SfHwCounts hw_h_now;
@@ -1852,14 +1938,19 @@ int sf_snap_restore(uint32_t dst_id, const SfReplayDebug *debug, Error **errp)
         error_setg(errp, "sf_snap_restore: node id %u not found", dst_id);
         return -ENOENT;
     }
-    /* Its store may still be on disk only (persist.h「按需开 store」): a target and
-     * its ancestors are exactly what "this node is being used" means. */
+    /* The target and its ancestors supply RAM. Only the target supplies devices. */
     if (sf_snap_open_path(dst, errp) < 0) {
+        return -1;
+    }
+    if (sf_disk_enabled() && !sf_disk_restore_begin(dst, errp)) {
         return -1;
     }
     sf_snap_restore_core(dst, (SfReplayDebug *)debug);
     sf_apply_clock_tail(dst);
     sf_snap_set_active_node(dst);
+    if (dst->disk) {
+        sf_disk_restore_finish();
+    }
     /* plan 2026-07-29-02 T5: the sampler's cr3 -> process cache is only valid
      * within one timeline. Guest RAM just rolled back, page tables included, so
      * a cr3 recorded before this point can belong to a different process after

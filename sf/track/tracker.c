@@ -13,6 +13,7 @@
 #endif
 #include "qapi/error.h"
 #include "qemu/error-report.h"
+#include "qemu/main-loop.h"
 #include "qemu/thread.h"
 #include "system/kvm.h"
 #include "system/memory.h"
@@ -28,6 +29,9 @@
 
 static FlatStore        *g_store;
 static bool              g_armed;
+/* Only device-authored pages absent from the hardware tracking path use this
+ * side set; the kernel arena and its trace remain hardware-owned. BQL held. */
+static GHashTable       *g_dma_pages;
 
 /* Guest RAM registry, kept for host VA -> dense page index (track.dirty_trace). */
 static const SfBlockReg *g_blocks;
@@ -215,8 +219,8 @@ static void sf_spill_at_round_maybe(void)
 /* ---- track.dirty_trace: the policy-free per-round dirty record --------------
  * One record per wp-cold drain: what boundary it was, which baseline nodes it
  * ran between, the kernel's own candidate-set counters, and this round's dirty
- * page set (old candidates the harvest found dirty + the new-page segment —
- * together the exact set the restore plan is built from). Page identity is the
+ * hardware page set (old dirty candidates + the new-page segment). Managed
+ * device DMA is merged separately into the restore plan. Page identity is the
  * dense page index (the block registry laid end to end), i.e. the numbering the
  * snapshot layer's page_of arrays and root.ram already use.
  *
@@ -407,8 +411,20 @@ static const SfRestorePlan *sf_wpcold_plan(void *target)
     const uint64_t *ava = g_ava;
     SfPlanPage *pp;
     SfSnapHot h;
+    g_autoptr(GHashTable) dma = NULL;
 
     need = out_n + new_count;
+    if (g_dma_pages && g_hash_table_size(g_dma_pages)) {
+        GHashTableIter it;
+        gpointer page;
+
+        dma = g_hash_table_new(g_direct_hash, g_direct_equal);
+        g_hash_table_iter_init(&it, g_dma_pages);
+        while (g_hash_table_iter_next(&it, &page, NULL)) {
+            g_hash_table_add(dma, page);
+        }
+        need += g_hash_table_size(dma);
+    }
     if (g_wp_plan_cap < need) {
         g_wp_plan_cap = need ? need : 1;
         g_wp_plan = g_renew(SfPlanPage, g_wp_plan, g_wp_plan_cap);
@@ -423,6 +439,20 @@ static const SfRestorePlan *sf_wpcold_plan(void *target)
     for (uint64_t i = new_start; i < new_start + new_count; i++, pp++) {
         pp->dst = (void *)(uintptr_t)ava[i];
         pp->src = sf_snap_page_src(&h, pp->dst);
+    }
+    if (dma) {
+        GHashTableIter it;
+        gpointer page;
+
+        for (SfPlanPage *p = g_wp_plan; p < pp; p++) {
+            g_hash_table_remove(dma, p->dst);
+        }
+        g_hash_table_iter_init(&it, dma);
+        while (g_hash_table_iter_next(&it, &page, NULL)) {
+            pp->dst = page;
+            pp->src = sf_snap_page_src(&h, page);
+            pp++;
+        }
     }
     if (g_inject_drop) {   /* selftest teeth: keep the dropped page out */
         SfPlanPage *w = g_wp_plan;
@@ -468,6 +498,47 @@ bool sf_track_active(void)
 {
     /* wp-cold (Stage A) is store-less: the arena IS the candidate store. */
     return g_armed && (g_store || sf_track_mode() == SF_WP_COLD);
+}
+
+void sf_track_note_dma(void *host, size_t length)
+{
+    size_t psize = qemu_real_host_page_size();
+    uintptr_t start = (uintptr_t)host;
+    uintptr_t last = QEMU_ALIGN_DOWN(start + length - 1, psize);
+
+    assert(length && bql_locked() && sf_track_active());
+    for (uintptr_t addr = QEMU_ALIGN_DOWN(start, psize); addr <= last; addr += psize) {
+        void *page = (void *)addr;
+        SfPageKey key;
+
+        if (sf_host_to_key_safe(page, &key) && !sf_shm_contains(page)) {
+            if (!g_dma_pages) {
+                g_dma_pages = g_hash_table_new(g_direct_hash, g_direct_equal);
+            }
+            g_hash_table_add(g_dma_pages, page);
+        }
+    }
+}
+
+bool sf_track_test_dma_only(void *page)
+{
+    uint64_t end = g_ahdr->new_start + g_ahdr->new_count;
+
+    assert(sf_track_mode() == SF_WP_COLD && bql_locked());
+    if (!g_dma_pages || !g_hash_table_contains(g_dma_pages, page)) {
+        return false;
+    }
+    for (uint64_t i = 0; i < g_ahdr->out_n; i++) {
+        if (g_ava[g_aout[i]] == (uintptr_t)page) {
+            return false;
+        }
+    }
+    for (uint64_t i = g_ahdr->new_start; i < end; i++) {
+        if (g_ava[i] == (uintptr_t)page) {
+            return false;
+        }
+    }
+    return true;
 }
 
 static const struct { const char *name; SfTrackMode mode; } sf_track_names[] = {
@@ -610,6 +681,7 @@ void sf_track_end(void)
 {
     /* Detach only; the snap layer owns the store's lifetime (sf_flat_free). */
     g_store = NULL;
+    g_clear_pointer(&g_dma_pages, g_hash_table_unref);
     if (g_armed) {
         SfTrackMode mode = sf_track_mode();
         if (mode == SF_WP_COLD) {
@@ -678,6 +750,18 @@ void sf_track_drain(SfDrainEvent ev, uint32_t src_id, uint32_t dst_id)
         n = w;
     }
     sf_flat_note_batch(g_store, g_hostbuf, n);
+    if (g_dma_pages) {
+        GHashTableIter it;
+        gpointer page;
+
+        g_hash_table_iter_init(&it, g_dma_pages);
+        while (g_hash_table_iter_next(&it, &page, NULL)) {
+            if (page != g_inject_drop) {
+                sf_flat_note_batch(g_store, &page, 1);
+            }
+        }
+        g_hash_table_remove_all(g_dma_pages);
+    }
 }
 
 const SfRestorePlan *sf_track_plan(void *target)
@@ -690,6 +774,9 @@ const SfRestorePlan *sf_track_plan(void *target)
 
 size_t sf_track_after_restore(void *target)
 {
+    if (g_dma_pages) {
+        g_hash_table_remove_all(g_dma_pages);
+    }
     if (sf_track_mode() == SF_WP_COLD) {
         return 0;   /* kernel owns the candidate set; nothing to reset in-place */
     }
@@ -705,6 +792,9 @@ void sf_track_after_drain(void)
 
 void sf_track_set_active(void *node)
 {
+    if (g_dma_pages) {
+        g_hash_table_remove_all(g_dma_pages);
+    }
     if (sf_track_mode() == SF_WP_COLD) {
         /* Switching the active node is an ordinary round boundary (plan
          * 2026-08-29-03 T2): the candidate set and the writable leaves stay,

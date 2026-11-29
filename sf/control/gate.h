@@ -79,6 +79,7 @@ bool sf_restore_fail(uint32_t id, const char *reason);
  * WITHOUT the BQL. Two callers, and they must stay literally the same stop: the
  * guest's own boundary (sf/checkpoint.c) and the cold-start park work (gate.c). */
 void sf_gate_park_wait(void);
+bool sf_gate_at_checkpoint(void);
 
 /* Route a parsed command line (channel.c read callback) by state: PARKED_* ->
  * condvar handoff to the vcpu; STOPPED_TIMEOUT -> main-loop dispatch; RUNNING ->

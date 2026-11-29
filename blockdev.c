@@ -3467,6 +3467,11 @@ void qmp_blockdev_reopen(BlockdevOptionsList *reopen_list, Error **errp)
                        options->node_name);
             goto fail;
         }
+        if (bs->sf_disk_managed) {
+            error_setg(errp, "node '%s' belongs to the SF data disk",
+                       options->node_name);
+            goto fail;
+        }
 
         /* Put all options in a QDict and flatten it */
         v = qobject_output_visitor_new(&obj);

@@ -64,6 +64,10 @@ struct VirtIOBlock {
     bool ioeventfd_started;
     bool ioeventfd_starting;
     bool ioeventfd_stopping;
+    bool sf_queue_paused; /* SF's single main-AioContext queue, guarded by BQL */
+    uint32_t sf_hold_sector; /* Optional cutoff probe. Zero disables it. */
+    bool sf_hold_triggered;
+    struct VirtIOBlockReq *sf_held_req;
 
     /*
      * The AioContext for each virtqueue. The BlockDriverState will use the
@@ -110,5 +114,7 @@ typedef struct VirtIOBlkClass {
 
 void virtio_blk_handle_vq(VirtIOBlock *s, VirtQueue *vq);
 void virtio_blk_req_complete(VirtIOBlockReq *req, unsigned char status);
+bool virtio_blk_sf_quiesce(VirtIOBlock *s, bool stall, Error **errp);
+void virtio_blk_sf_resume(VirtIOBlock *s);
 
 #endif

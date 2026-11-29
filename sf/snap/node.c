@@ -215,6 +215,7 @@ static void sf_node_destroy_rec(SfSnapNode *n)
     }
     sf_backing_forget(n);      /* drop the versions naming this node's copies */
     sf_ramstore_destroy(&n->ram);   /* hands the slot range back */
+    sf_disk_snapshot_free(n->disk);
     g_free(n->lazy.dir);
     g_free(n->bloom);
     g_free(n->dev.stream);       /* NULL when absent, dropped, or capture failed */
@@ -251,7 +252,7 @@ static SfSnapNode *sf_tree_root(void)
     return n;
 }
 
-static SfSnapNode *sf_node_find_rec(SfSnapNode *root, uint32_t id)
+SfSnapNode *sf_node_find_in(SfSnapNode *root, uint32_t id)
 {
     SfSnapNode *child, *hit;
 
@@ -259,7 +260,7 @@ static SfSnapNode *sf_node_find_rec(SfSnapNode *root, uint32_t id)
         return root;
     }
     QLIST_FOREACH(child, &root->children, sibling) {
-        hit = sf_node_find_rec(child, id);
+        hit = sf_node_find_in(child, id);
         if (hit) {
             return hit;
         }
@@ -270,7 +271,7 @@ static SfSnapNode *sf_node_find_rec(SfSnapNode *root, uint32_t id)
 SfSnapNode *sf_node_find(uint32_t id)
 {
     SfSnapNode *root = sf_tree_root();
-    return root ? sf_node_find_rec(root, id) : NULL;
+    return root ? sf_node_find_in(root, id) : NULL;
 }
 
 SfSnapNode *sf_node_lca(SfSnapNode *a, SfSnapNode *b)

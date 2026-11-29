@@ -15,7 +15,7 @@
  * handler (sf/checkpoint.c) on the vcpu thread at an I/O-exit boundary. No
  * vm_stop — the single vCPU is already parked out of KVM_RUN with the BQL held.
  */
-void sf_checkpoint_snapshot(void);
+int sf_checkpoint_snapshot(void);
 /* Op `S`: durable snapshot — build the diff straight into @dir + promote (non-root).
  * @ro_chain (the read-only layers below @dir) threads to that promote. Returns 0 / -1. */
 int sf_checkpoint_snapshot_persist(const char *dir, const char *ro_chain);

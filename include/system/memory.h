@@ -2872,6 +2872,8 @@ void *address_space_map(AddressSpace *as, hwaddr addr,
  */
 void address_space_unmap(AddressSpace *as, void *buffer, hwaddr len,
                          bool is_write, hwaddr access_len);
+void address_space_unmap_attrs(AddressSpace *as, void *buffer, hwaddr len,
+                               bool is_write, hwaddr access_len, MemTxAttrs attrs);
 
 /*
  * address_space_register_map_client: Register a callback to invoke when

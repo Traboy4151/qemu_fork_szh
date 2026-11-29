@@ -141,6 +141,8 @@ struct PCIDevice {
     unsigned *msix_entry_used;
     /* MSIX function mask set or MSIX disabled */
     bool msix_function_masked;
+    /* Hold SF disk interrupts in the PBA across capture and replay. */
+    bool sf_defer_msix;
     /* Version id needed for VMState */
     int32_t version_id;
 

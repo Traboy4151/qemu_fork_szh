@@ -36,6 +36,7 @@
 #include "hw/pci/pci.h"
 #include "hw/pci/pcie.h"
 #include "hw/i386/x86.h"
+#include "sf/snap/disk.h"
 #include "util/block-helpers.h"
 
 static bool check_prop_still_unset(Object *obj, const char *name,
@@ -119,7 +120,7 @@ static void set_drive_helper(Object *obj, Visitor *v, const char *name,
     DeviceState *dev = DEVICE(obj);
     const Property *prop = opaque;
     void **ptr = object_field_prop_ptr(obj, prop);
-    char *str;
+    g_autofree char *str = NULL;
     BlockBackend *blk;
     bool blk_created = false;
     int ret;
@@ -142,6 +143,14 @@ static void set_drive_helper(Object *obj, Visitor *v, const char *name,
         if (!bs) {
             return;
         }
+        if (sf_disk_owns_node(blk_bs(blk)) || sf_disk_owns_node(bs)) {
+            error_setg(errp, "drive belongs to the SF data disk");
+            return;
+        }
+        if (sf_disk_enabled() && !bdrv_is_read_only(bs)) {
+            error_setg(errp, "writable block frontends are managed by SF");
+            return;
+        }
 
         if (ctx != bdrv_get_aio_context(bs)) {
             error_setg(errp, "Different aio context is not supported for new "
@@ -154,7 +163,6 @@ static void set_drive_helper(Object *obj, Visitor *v, const char *name,
     }
 
     if (!*str) {
-        g_free(str);
         *ptr = NULL;
         return;
     }
@@ -186,6 +194,12 @@ static void set_drive_helper(Object *obj, Visitor *v, const char *name,
                    object_get_typename(OBJECT(dev)), name, str);
         goto fail;
     }
+    if (sf_disk_owns_node(blk_bs(blk)) ||
+        (sf_disk_enabled() && phase_check(PHASE_MACHINE_READY) &&
+         blk_supports_write_perm(blk))) {
+        error_setg(errp, "writable block frontends are managed by SF");
+        goto fail;
+    }
     if (blk_attach_dev(blk, dev) < 0) {
         DriveInfo *dinfo = blk_legacy_dinfo(blk);
 
@@ -209,7 +223,6 @@ fail:
         blk_unref(blk);
     }
 
-    g_free(str);
 }
 
 static void set_drive(Object *obj, Visitor *v, const char *name, void *opaque,

@@ -163,6 +163,7 @@ typedef enum {
     SF_ERR_DELETE_REFUSED,
     /* `A` named something other than the active node (or named the root). */
     SF_ERR_ANCHOR_REFUSED,
+    SF_ERR_SNAPSHOT_FAILED,
 } SfCtlErr;
 
 /* Look for the control chardev (id "sfctl") and attach handlers. Called once at

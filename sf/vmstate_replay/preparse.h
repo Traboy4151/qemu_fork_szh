@@ -20,6 +20,7 @@
 #define SF_VMSTATE_REPLAY_PREPARSE_H
 
 #include "migration/vmstate.h"
+#include "migration/savevm.h"
 
 /* Contiguous run of device memory to memcpy back verbatim on replay. */
 typedef struct {
@@ -70,6 +71,8 @@ int sf_preparse(SfReplayTables *out, Error **errp);
  * persisted stream to rebuild its tables.
  */
 int sf_device_stream_capture(uint8_t **out_bytes, size_t *out_len, Error **errp);
+int sf_device_stream_capture_filtered(uint8_t **out_bytes, size_t *out_len,
+                                      SfSaveDeviceSkip skip, Error **errp);
 int sf_preparse_stream(const uint8_t *bytes, size_t len, SfReplayTables *out,
                        Error **errp);
 

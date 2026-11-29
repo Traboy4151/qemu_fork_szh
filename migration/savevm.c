@@ -1383,15 +1383,15 @@ int qemu_savevm_state_prepare(Error **errp)
     return 0;
 }
 
-int qemu_savevm_state_non_iterable_early(QEMUFile *f,
-                                         JSONWriter *vmdesc,
-                                         Error **errp)
+static int save_non_iterable_early(QEMUFile *f, JSONWriter *vmdesc,
+                                   SfSaveDeviceSkip skip, Error **errp)
 {
     SaveStateEntry *se;
     int ret;
 
     QTAILQ_FOREACH(se, &savevm_state.handlers, entry) {
-        if (se->vmsd && se->vmsd->early_setup) {
+        if (se->vmsd && se->vmsd->early_setup &&
+            !(skip && skip(se->vmsd, se->opaque))) {
             ret = vmstate_save(f, se, vmdesc, errp);
             if (ret) {
                 return ret;
@@ -1400,6 +1400,12 @@ int qemu_savevm_state_non_iterable_early(QEMUFile *f,
     }
 
     return 0;
+}
+
+int qemu_savevm_state_non_iterable_early(QEMUFile *f, JSONWriter *vmdesc,
+                                         Error **errp)
+{
+    return save_non_iterable_early(f, vmdesc, NULL, errp);
 }
 
 static int qemu_savevm_state_setup(QEMUFile *f, Error **errp)
@@ -1719,7 +1725,7 @@ void qemu_savevm_state_end_precopy(MigrationState *s, QEMUFile *f)
     qemu_savevm_state_vm_desc(s, f);
 }
 
-int qemu_savevm_state_non_iterable(QEMUFile *f, Error **errp)
+static int save_non_iterable(QEMUFile *f, SfSaveDeviceSkip skip, Error **errp)
 {
     MigrationState *ms = migrate_get_current();
     int64_t start_ts_each, end_ts_each;
@@ -1731,7 +1737,8 @@ int qemu_savevm_state_non_iterable(QEMUFile *f, Error **errp)
     cpu_synchronize_all_states();
 
     QTAILQ_FOREACH(se, &savevm_state.handlers, entry) {
-        if (se->vmsd && se->vmsd->early_setup) {
+        if (se->vmsd && (se->vmsd->early_setup ||
+                        (skip && skip(se->vmsd, se->opaque)))) {
             /* Already saved during qemu_savevm_state_setup(). */
             continue;
         }
@@ -1751,6 +1758,11 @@ int qemu_savevm_state_non_iterable(QEMUFile *f, Error **errp)
     trace_vmstate_downtime_checkpoint("src-non-iterable-saved");
 
     return 0;
+}
+
+int qemu_savevm_state_non_iterable(QEMUFile *f, Error **errp)
+{
+    return save_non_iterable(f, NULL, errp);
 }
 
 int qemu_savevm_state_complete_precopy(MigrationState *s)
@@ -1896,17 +1908,17 @@ static bool qemu_savevm_se_iterable(SaveStateEntry *se)
     return se->ops && se->ops->save_setup;
 }
 
-int qemu_save_device_state(QEMUFile *f, Error **errp)
+int sf_save_device_state_filtered(QEMUFile *f, SfSaveDeviceSkip skip, Error **errp)
 {
     int ret;
 
     /* Both COLO and Xen never use vmdesc, hence NULL. */
-    ret = qemu_savevm_state_non_iterable_early(f, NULL, errp);
+    ret = save_non_iterable_early(f, NULL, skip, errp);
     if (ret) {
         return ret;
     }
 
-    ret = qemu_savevm_state_non_iterable(f, errp);
+    ret = save_non_iterable(f, skip, errp);
     if (ret) {
         return ret;
     }
@@ -1914,6 +1926,11 @@ int qemu_save_device_state(QEMUFile *f, Error **errp)
     qemu_savevm_state_end(f);
 
     return 0;
+}
+
+int qemu_save_device_state(QEMUFile *f, Error **errp)
+{
+    return sf_save_device_state_filtered(f, NULL, errp);
 }
 
 static SaveStateEntry *find_se(const char *idstr, uint32_t instance_id)

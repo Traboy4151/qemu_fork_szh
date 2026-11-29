@@ -140,7 +140,7 @@ static void msix_handle_mask_update(PCIDevice *dev, int vector, bool was_masked)
 
     msix_fire_vector_notifier(dev, vector, is_masked);
 
-    if (!is_masked && msix_is_pending(dev, vector)) {
+    if (!is_masked && !dev->sf_defer_msix && msix_is_pending(dev, vector)) {
         msix_clr_pending(dev, vector);
         msix_notify(dev, vector);
     }
@@ -547,7 +547,7 @@ void msix_notify(PCIDevice *dev, unsigned vector)
         return;
     }
 
-    if (msix_is_masked(dev, vector)) {
+    if (dev->sf_defer_msix || msix_is_masked(dev, vector)) {
         msix_set_pending(dev, vector);
         return;
     }

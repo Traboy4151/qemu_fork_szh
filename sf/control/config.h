@@ -57,6 +57,15 @@ typedef enum {
 /* snap.root_backing: where the root RAM shadow lives. */
 typedef enum { SF_ROOT_BACKING_FILE = 0, SF_ROOT_BACKING_ANON } SfRootBacking;
 
+typedef enum {
+    SF_DISK_FAULT_OFF = 0,
+    SF_DISK_FAULT_DRAIN,
+    SF_DISK_FAULT_FLUSH,
+    SF_DISK_FAULT_PIVOT,
+    SF_DISK_FAULT_BEFORE_PUBLISH,
+    SF_DISK_FAULT_AFTER_SYNC,
+} SfDiskFault;
+
 /* snap.prefault: which restore *sources* to warm after a cold-start. */
 typedef enum {
     SF_PREFAULT_OFF = 0,
@@ -72,6 +81,9 @@ typedef struct {
     /* snap.ro_dirs: the read-only layers, ':'-separated, bottom (root.ram) first. */
     char          ro_dirs[1024];
     char          snap_dir[1024];
+    char          disk_base[1024];
+    uint32_t      fault_inject_disk_hold_sector;
+    unsigned      fault_inject_disk_stage;
     int64_t       flight_timeout_ms;    /* 0 = infinite */
     SfFlightClock flight_timeout_clock;
     uint32_t      gate_mask;

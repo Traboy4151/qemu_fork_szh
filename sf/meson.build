@@ -24,5 +24,6 @@ system_ss.add(files(
   'snap/tripwire.c',
   'snap/persist.c',
   'snap/cold.c',
+  'snap/disk.c',
   'selftest/selftest.c',
 ))

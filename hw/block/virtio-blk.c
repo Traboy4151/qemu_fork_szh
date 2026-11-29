@@ -42,6 +42,7 @@
 #define VIRTIO_BLK_MAX_ZONES_PER_BATCH 4096
 
 static void virtio_blk_ioeventfd_attach(VirtIOBlock *s);
+static void virtio_blk_ioeventfd_detach(VirtIOBlock *s);
 
 static void virtio_blk_init_request(VirtIOBlock *s, VirtQueue *vq,
                                     VirtIOBlockReq *req)
@@ -64,8 +65,22 @@ void virtio_blk_req_complete(VirtIOBlockReq *req, unsigned char status)
     stb_p(&req->in->status, status);
     iov_discard_undo(&req->inhdr_undo);
     iov_discard_undo(&req->outhdr_undo);
+    if (unlikely(s->sf_hold_sector) &&
+        (virtio_ldl_p(vdev, &req->out.type) & ~VIRTIO_BLK_T_BARRIER) == VIRTIO_BLK_T_IN &&
+        req->sector_num == s->sf_hold_sector && req->in_len == 4096 + sizeof(*req->in)) {
+        unsigned int last = req->elem.in_num - 1;
+        hwaddr address = req->elem.in_addr[last] + req->elem.in_sg[last].iov_len - sizeof(*req->in);
+
+        fprintf(stderr, "sf-disk-test: read sector=%" PRId64 " head=%u status_gpa=%#" PRIx64 "\n",
+                req->sector_num, req->elem.index, address);
+    }
     virtqueue_push(req->vq, &req->elem, req->in_len);
     virtio_notify(vdev, req->vq);
+    if (unlikely(s->sf_hold_sector) &&
+        (virtio_ldl_p(vdev, &req->out.type) & ~VIRTIO_BLK_T_BARRIER) == VIRTIO_BLK_T_OUT) {
+        fprintf(stderr, "sf-disk-test: completed sector=%" PRId64 " status=%u\n",
+                req->sector_num, status);
+    }
 }
 
 static int virtio_blk_handle_rw_error(VirtIOBlockReq *req, int error,
@@ -1008,11 +1023,41 @@ static int virtio_blk_handle_request(VirtIOBlockReq *req, MultiReqBuffer *mrb)
     return 0;
 }
 
+static bool virtio_blk_sf_hold(VirtIOBlock *s, VirtIOBlockReq *req)
+{
+    VirtIODevice *vdev = VIRTIO_DEVICE(s);
+    struct virtio_blk_outhdr out;
+    uint64_t sector;
+    bool hold;
+
+    if (iov_to_buf(req->elem.out_sg, req->elem.out_num, 0, &out, sizeof(out)) != sizeof(out) ||
+        (virtio_ldl_p(vdev, &out.type) & ~VIRTIO_BLK_T_BARRIER) != VIRTIO_BLK_T_OUT) {
+        return false;
+    }
+    sector = virtio_ldq_p(vdev, &out.sector);
+    hold = !s->sf_hold_triggered && sector == s->sf_hold_sector;
+    fprintf(stderr, "sf-disk-test: accepted sector=%" PRIu64 " held=%d\n",
+            sector, hold);
+    if (hold) {
+        s->sf_hold_triggered = true;
+        s->sf_held_req = req;
+        if (s->ioeventfd_started && !blk_in_drain(s->blk)) {
+            virtio_blk_ioeventfd_detach(s);
+        }
+    }
+    return hold;
+}
+
 void virtio_blk_handle_vq(VirtIOBlock *s, VirtQueue *vq)
 {
     VirtIOBlockReq *req;
     MultiReqBuffer mrb = {};
-    bool suppress_notifications = virtio_queue_get_notification(vq);
+    bool suppress_notifications;
+
+    if (unlikely(s->sf_queue_paused || s->sf_held_req)) {
+        return;
+    }
+    suppress_notifications = virtio_queue_get_notification(vq);
 
     defer_call_begin();
 
@@ -1022,6 +1067,9 @@ void virtio_blk_handle_vq(VirtIOBlock *s, VirtQueue *vq)
         }
 
         while ((req = virtio_blk_get_request(s, vq))) {
+            if (unlikely(s->sf_hold_sector) && virtio_blk_sf_hold(s, req)) {
+                break;
+            }
             if (virtio_blk_handle_request(req, &mrb)) {
                 virtqueue_detach_element(req->vq, &req->elem, 0);
                 g_free(req);
@@ -1032,7 +1080,7 @@ void virtio_blk_handle_vq(VirtIOBlock *s, VirtQueue *vq)
         if (suppress_notifications) {
             virtio_queue_set_notification(vq, 1);
         }
-    } while (!virtio_queue_empty(vq));
+    } while (!s->sf_held_req && !virtio_queue_empty(vq));
 
     if (mrb.num_reqs) {
         virtio_blk_submit_multireq(s, &mrb);
@@ -1045,6 +1093,9 @@ static void virtio_blk_handle_output(VirtIODevice *vdev, VirtQueue *vq)
 {
     VirtIOBlock *s = (VirtIOBlock *)vdev;
 
+    if (unlikely(s->sf_queue_paused || s->sf_held_req)) {
+        return;
+    }
     if (!s->ioeventfd_disabled && !s->ioeventfd_started) {
         /* Some guests kick before setting VIRTIO_CONFIG_S_DRIVER_OK so start
          * ioeventfd here instead of waiting for .set_status().
@@ -1149,6 +1200,11 @@ static void virtio_blk_reset(VirtIODevice *vdev)
 
     /* We drop queued requests after blk_drain() because blk_drain() itself can
      * produce them. */
+    req = g_steal_pointer(&s->sf_held_req);
+    if (req) {
+        virtqueue_detach_element(req->vq, &req->elem, 0);
+        g_free(req);
+    }
     WITH_QEMU_LOCK_GUARD(&s->rq_lock) {
         while (s->rq) {
             req = s->rq;
@@ -1429,12 +1485,93 @@ static void virtio_blk_ioeventfd_attach(VirtIOBlock *s)
     }
 }
 
+/* The managed SF frontend has one queue on the main AioContext. BQL
+ * serializes the cutoff with its consumers; blk_drain can then poll completion
+ * callbacks without admitting new descriptors. */
+bool virtio_blk_sf_quiesce(VirtIOBlock *s, bool stall, Error **errp)
+{
+    VirtIODevice *vdev = VIRTIO_DEVICE(s);
+    VirtQueue *vq = virtio_get_queue(vdev, 0);
+    unsigned int inuse;
+    bool retry;
+
+    assert(bql_locked());
+    if (s->conf.num_queues != 1 || s->conf.iothread ||
+        s->conf.iothread_vq_mapping_list ||
+        blk_get_aio_context(s->blk) != qemu_get_aio_context()) {
+        error_setg(errp, "SF requires one virtio-blk queue on the main AioContext");
+        return false;
+    }
+    if (!s->sf_queue_paused) {
+        s->sf_queue_paused = true;
+        if (s->ioeventfd_started && !blk_in_drain(s->blk) && !s->sf_held_req) {
+            virtio_blk_ioeventfd_detach(s);
+        }
+    }
+    if (stall) {
+        fprintf(stderr, "sf-disk-test: drain paused inuse=%u held=%d pending=%d\n",
+                virtio_queue_get_inuse(vq), s->sf_held_req != NULL, !virtio_queue_empty(vq));
+        raise(SIGSTOP);
+    }
+    if (s->sf_held_req) {
+        MultiReqBuffer mrb = {};
+        VirtIOBlockReq *req;
+
+        if (virtio_queue_get_inuse(vq) != 1 || virtio_queue_empty(vq)) {
+            error_setg(errp, "cutoff probe requires one held request and a pending descriptor");
+            return false;
+        }
+        /* Keep the cutoff event with the request events in qemu.err, even
+         * when an HMP command drives the drain. */
+        fprintf(stderr, "sf-disk-test: cutoff held=1 pending=1\n");
+        req = g_steal_pointer(&s->sf_held_req);
+        if (virtio_blk_handle_request(req, &mrb)) {
+            virtqueue_detach_element(req->vq, &req->elem, 0);
+            g_free(req);
+            error_setg(errp, "cutoff probe held an invalid write");
+            return false;
+        }
+        if (mrb.num_reqs) {
+            virtio_blk_submit_multireq(s, &mrb);
+        }
+    }
+    blk_drain(s->blk);
+    WITH_QEMU_LOCK_GUARD(&s->rq_lock) {
+        retry = s->rq != NULL;
+    }
+    inuse = virtio_queue_get_inuse(vq);
+    if (retry || inuse || virtio_device_disabled(vdev)) {
+        error_setg(errp, "unresolved virtio-blk state (retry=%d inuse=%u disabled=%d)",
+                   retry, inuse, virtio_device_disabled(vdev));
+        return false;
+    }
+    return true;
+}
+
+void virtio_blk_sf_resume(VirtIOBlock *s)
+{
+    assert(bql_locked());
+    if (!s->sf_queue_paused) {
+        return;
+    }
+    s->sf_queue_paused = false;
+    if (blk_in_drain(s->blk)) {
+        return;
+    }
+    if (s->ioeventfd_started) {
+        /* Reattach kicks the queue, including any descriptor without a kick. */
+        virtio_blk_ioeventfd_attach(s);
+    } else {
+        virtio_queue_notify(VIRTIO_DEVICE(s), 0);
+    }
+}
+
 /* Suspend virtqueue ioeventfd processing during drain */
 static void virtio_blk_drained_begin(void *opaque)
 {
     VirtIOBlock *s = opaque;
 
-    if (s->ioeventfd_started) {
+    if (s->ioeventfd_started && !s->sf_queue_paused && !s->sf_held_req) {
         virtio_blk_ioeventfd_detach(s);
     }
 }
@@ -1444,7 +1581,7 @@ static void virtio_blk_drained_end(void *opaque)
 {
     VirtIOBlock *s = opaque;
 
-    if (s->ioeventfd_started) {
+    if (s->ioeventfd_started && !s->sf_queue_paused && !s->sf_held_req) {
         virtio_blk_ioeventfd_attach(s);
     }
 }
@@ -1618,7 +1755,7 @@ static int virtio_blk_start_ioeventfd(VirtIODevice *vdev)
      * Attaching the notifier also kicks the virtqueues, processing any requests
      * they may already have.
      */
-    if (!blk_in_drain(s->conf.conf.blk)) {
+    if (!blk_in_drain(s->conf.conf.blk) && !s->sf_queue_paused && !s->sf_held_req) {
         virtio_blk_ioeventfd_attach(s);
     }
     return 0;
@@ -1670,7 +1807,7 @@ static void virtio_blk_stop_ioeventfd(VirtIODevice *vdev)
     }
     s->ioeventfd_stopping = true;
 
-    if (!blk_in_drain(s->conf.conf.blk)) {
+    if (!blk_in_drain(s->conf.conf.blk) && !s->sf_queue_paused && !s->sf_held_req) {
         for (i = 0; i < nvqs; i++) {
             VirtQueue *vq = virtio_get_queue(vdev, i);
             AioContext *ctx = s->vq_aio_context[i];

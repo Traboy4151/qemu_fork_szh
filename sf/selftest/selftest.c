@@ -2120,13 +2120,14 @@ static void sf_selftest_persist(Monitor *mon, bool *all_ok)
     /* A load reads records and nothing else (persist.h「按需开 store」), so the
      * stores this compares have to be opened first — which is also the only way
      * a store's bytes get checked against what was written. */
-    if (lL2 && sf_snap_open_path(lL2, &err) < 0) {
+    if (lL2 && sf_snap_open_path_ram(lL2, &err) < 0) {
         report(mon, all_ok, "G persist", false, error_get_pretty(err));
         error_free(err); err = NULL;
     }
     bool ok = lL1 && lL2 &&
               lroot->id == root->id && lL1->id == L1->id && lL2->id == L2->id &&
               lL1->parent == lroot && lL2->parent == lL1 &&
+              lroot->lazy.dir && lL1->lazy.dir && lL2->lazy.dir &&
               sf_store_eq(&lL1->ram, &L1->ram) && sf_store_eq(&lL2->ram, &L2->ram);
     snprintf(buf, sizeof(buf), "chain+stores match=%d (L1=%up L2=%up)",
              ok, L1->ram.n_pages, L2->ram.n_pages);
@@ -2287,16 +2288,15 @@ static void sf_selftest_persist(Monitor *mon, bool *all_ok)
         }
     }
 
-    /* G 崩溃尾行丢弃: 往 nodes.log 追加半行(无换行)模拟 crash mid-append,load
-     * 必须丢弃残缺尾行、其余节点完好(snapshot-tree.md「落盘布局」)。 */
+    /* G 崩溃尾行恢复: 读端跳过残行,下一次 promote 接在最后一条完整记录后。 */
     {
         char *cdir = g_dir_make_tmp("sf-crash-XXXXXX", NULL);
         if (!cdir) {
             report(mon, all_ok, "G crash tail-drop", false,
                    "g_dir_make_tmp failed");
         } else {
-            SfSnapNode *croot = NULL, *cL1 = NULL, *cL2 = NULL;
-            bool cok = true, dropped = false;
+            SfSnapNode *croot = NULL, *cL1 = NULL, *cL2 = NULL, *cL3 = NULL;
+            bool cok = true, dropped = false, appended = false;
             size_t cn = 0;
             do {
                 bool rok = sf_snap_root(mon, cdir);
@@ -2305,6 +2305,8 @@ static void sf_selftest_persist(Monitor *mon, bool *all_ok)
                 if (!cL1) { cok = false; break; }
                 sf_run_guest_ms(20); cL2 = sf_make_layer(mon, all_ok);
                 if (!cL2) { cok = false; break; }
+                sf_run_guest_ms(20); cL3 = sf_make_layer(mon, all_ok);
+                if (!cL3) { cok = false; break; }
                 croot = sf_active;
                 while (croot->parent) { croot = croot->parent; }
                 if (sf_snap_promote(croot, cdir, NULL, &err) < 0) {
@@ -2334,10 +2336,20 @@ static void sf_selftest_persist(Monitor *mon, bool *all_ok)
                 cn = sf_count_nodes(loaded);
                 sf_snap_free_loaded(loaded);
                 dropped = (cn == 3);   /* root + L1 + L2; half-line tail dropped */
+                loaded = NULL;
+                if (sf_snap_promote(cL3, cdir, NULL, &err) < 0 ||
+                    sf_snap_promote(cL3, cdir, NULL, &err) < 0 ||
+                    sf_snap_load(cdir, &loaded, &err) < 0) {
+                    error_free(err); err = NULL; break;
+                }
+                cn = sf_count_nodes(loaded);
+                appended = (cn == 4);
+                sf_snap_free_loaded(loaded);
             } while (0);
-            snprintf(buf, sizeof(buf), "loaded=%d nodes=%zu (want 3)", dropped, cn);
+            snprintf(buf, sizeof(buf), "dropped=%d appended=%d nodes=%zu (want 4)",
+                     dropped, appended, cn);
             report(mon, all_ok, "G crash tail-drop (half line dropped)",
-                   cok && dropped, buf);
+                   cok && dropped && appended, buf);
             sf_rmrf_persist_dir(cdir);
             g_free(cdir);
         }

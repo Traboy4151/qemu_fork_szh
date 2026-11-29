@@ -21,6 +21,7 @@
 #include "monitor/monitor.h"
 #include "sf/vmstate_replay/preparse.h"
 #include "sf/vmstate_replay/replay.h"   /* SfReplayDebug (sf_snap_restore) */
+#include "sf/snap/disk.h"
 /* SfStoreHdr / SF_STORE_MAGIC / SF_STORE_VERSION: the store file format's wire
  * definition. Single source is tools/sf/wire/src/store.rs (cbindgen); the Rust
  * reader (snaptree) eats the same one, so no one hand-copies a byte count. */
@@ -164,6 +165,7 @@ typedef struct SfSnapNode {
     uint32_t              bloom_blocks;
     SfDevCapture          dev;
     SfKvmCapture          kvm;
+    SfDiskSnapshot       *disk;
     /* A node whose record has been read but whose on-disk state is not open yet
      * (persist.h「按需开 store」): the layer directory its record came from, plus
      * what that record said about its device stream. dir == NULL ⇔ there is
@@ -188,6 +190,7 @@ extern size_t       sf_n_blocks;
 SfSnapNode *sf_node_new(SfSnapNode *parent);   /* root ⟺ parent == NULL */
 void        sf_node_destroy(SfSnapNode *node);   /* whole subtree, post-order */
 SfSnapNode *sf_node_find(uint32_t id);
+SfSnapNode *sf_node_find_in(SfSnapNode *root, uint32_t id);
 SfSnapNode *sf_node_lca(SfSnapNode *a, SfSnapNode *b);
 
 /* ---- Block registry / key<->host ---- */
@@ -280,6 +283,7 @@ int   sf_snap_save_root(const char *persist_dir,
                         const char *ro_chain, Error **errp);
 int   sf_snap_save_diff(const char *persist_dir,
                         const char *ro_chain, Error **errp);
+int   sf_snap_save_disk(Error **errp);
 /* @debug is an optional device-replay skip-knob (HMP debug= / snap.fault_inject_replay_skip);
  * NULL for a normal restore. */
 int   sf_snap_restore(uint32_t dst_id, const SfReplayDebug *debug, Error **errp);
@@ -296,6 +300,7 @@ void  sf_snap_tracker_disarm(void);
  * Exposed so the RAM diff/delta mechanics are testable under pc KVM (where the
  * microvm hot-profile guard refuses the full preparse). */
 SfSnapNode *sf_snap_ram_root(const char *root_dir, Error **errp);
+bool sf_snap_test_dma_baseline(Error **errp);
                               /* root backing + blocks + root node, sets sf_active.
                                * root_dir NULL = anonymous; else file-backed at
                                * <root_dir>/root.ram. Production passes

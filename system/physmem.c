@@ -3135,13 +3135,17 @@ MemoryRegion *get_system_io(void)
 }
 
 static void invalidate_and_set_dirty(MemoryRegion *mr, hwaddr addr,
-                                     hwaddr length)
+                                     hwaddr length, bool sf_virtio_dma)
 {
     /* sf tripwire (M3): every host-side write to guest RAM funnels through
      * here; catch writes that bypass the KVM dirty ring and would silently
      * corrupt a snapshot. One predicted branch when disarmed. */
-    if (unlikely(sf_tripwire_armed())) {
-        sf_tripwire_hit(mr, addr, length);
+    if (unlikely(length && sf_tripwire_armed())) {
+        if (sf_virtio_dma) {
+            sf_tripwire_virtio_dma(mr, addr, length);
+        } else {
+            sf_tripwire_hit(mr, addr, length);
+        }
     }
 
     uint8_t dirty_log_mask = memory_region_get_dirty_log_mask(mr);
@@ -3177,7 +3181,7 @@ void memory_region_flush_rom_device(MemoryRegion *mr, hwaddr addr, hwaddr size)
      */
     assert(memory_region_is_romd(mr));
 
-    invalidate_and_set_dirty(mr, addr, size);
+    invalidate_and_set_dirty(mr, addr, size, false);
 }
 
 int memory_access_size(MemoryRegion *mr, unsigned l, hwaddr addr)
@@ -3280,6 +3284,7 @@ static MemTxResult flatview_write_continue_step(MemTxAttrs attrs,
                (*l == 8 && len >= 8));
 #endif
         val = ldn_he_p(buf, *l);
+        attrs.sf_virtio_dma = false;
         result = memory_region_dispatch_write(mr, mr_addr, val,
                                               size_memop(*l), attrs);
         if (release_lock) {
@@ -3293,7 +3298,7 @@ static MemTxResult flatview_write_continue_step(MemTxAttrs attrs,
                                                false, true);
 
         memmove(ram_ptr, buf, *l);
-        invalidate_and_set_dirty(mr, mr_addr, *l);
+        invalidate_and_set_dirty(mr, mr_addr, *l, attrs.sf_virtio_dma);
 
         return MEMTX_OK;
     }
@@ -3525,7 +3530,7 @@ MemTxResult address_space_write_rom(AddressSpace *as, hwaddr addr,
             /* ROM/RAM case */
             void *ram_ptr = qemu_map_ram_ptr(mr->ram_block, addr1);
             memcpy(ram_ptr, buf, l);
-            invalidate_and_set_dirty(mr, addr1, l);
+            invalidate_and_set_dirty(mr, addr1, l, false);
         }
         len -= l;
         addr += l;
@@ -3790,16 +3795,16 @@ void *address_space_map(AddressSpace *as,
  * Will also mark the memory as dirty if is_write is true.  access_len gives
  * the amount of memory that was actually read or written by the caller.
  */
-void address_space_unmap(AddressSpace *as, void *buffer, hwaddr len,
-                         bool is_write, hwaddr access_len)
+void address_space_unmap_attrs(AddressSpace *as, void *buffer, hwaddr len,
+                               bool is_write, hwaddr access_len, MemTxAttrs attrs)
 {
     MemoryRegion *mr;
     ram_addr_t addr1;
 
     mr = memory_region_from_host(buffer, &addr1);
     if (mr != NULL) {
-        if (is_write) {
-            invalidate_and_set_dirty(mr, addr1, access_len);
+        if (is_write && access_len) {
+            invalidate_and_set_dirty(mr, addr1, access_len, attrs.sf_virtio_dma);
         }
         if (xen_map_cache_enabled()) {
             xen_invalidate_map_cache_entry(buffer);
@@ -3812,8 +3817,8 @@ void address_space_unmap(AddressSpace *as, void *buffer, hwaddr len,
     BounceBuffer *bounce = container_of(buffer, BounceBuffer, buffer);
     assert(bounce->magic == BOUNCE_BUFFER_MAGIC);
 
-    if (is_write) {
-        address_space_write(as, bounce->addr, MEMTXATTRS_UNSPECIFIED,
+    if (is_write && access_len) {
+        address_space_write(as, bounce->addr, attrs,
                             bounce->buffer, access_len);
     }
 
@@ -3824,6 +3829,13 @@ void address_space_unmap(AddressSpace *as, void *buffer, hwaddr len,
     /* Write bounce_buffer_size before reading map_client_list. */
     smp_mb();
     address_space_notify_map_clients(as);
+}
+
+void address_space_unmap(AddressSpace *as, void *buffer, hwaddr len,
+                         bool is_write, hwaddr access_len)
+{
+    address_space_unmap_attrs(as, buffer, len, is_write, access_len,
+                             MEMTXATTRS_UNSPECIFIED);
 }
 
 void *cpu_physical_memory_map(hwaddr addr,
@@ -3893,6 +3905,7 @@ int64_t address_space_cache_init(MemoryRegionCache *cache,
 
     cache->len = l;
     cache->is_write = is_write;
+    cache->sf_virtio_dma = false;
     return l;
 }
 
@@ -3902,7 +3915,8 @@ void address_space_cache_invalidate(MemoryRegionCache *cache,
 {
     assert(cache->is_write);
     if (likely(cache->ptr)) {
-        invalidate_and_set_dirty(cache->mrs.mr, addr + cache->xlat, access_len);
+        invalidate_and_set_dirty(cache->mrs.mr, addr + cache->xlat, access_len,
+                                 cache->sf_virtio_dma);
     }
 }
 
@@ -4030,11 +4044,13 @@ address_space_write_cached_slow(MemoryRegionCache *cache, hwaddr addr,
 {
     hwaddr mr_addr, l;
     MemoryRegion *mr;
+    MemTxAttrs attrs = MEMTXATTRS_UNSPECIFIED;
 
+    attrs.sf_virtio_dma = cache->sf_virtio_dma;
     l = len;
     mr = address_space_translate_cached(cache, addr, &mr_addr, &l, true,
                                         MEMTXATTRS_UNSPECIFIED);
-    return address_space_write_continue_cached(MEMTXATTRS_UNSPECIFIED,
+    return address_space_write_continue_cached(attrs,
                                                buf, len, mr_addr, l, mr);
 }
 

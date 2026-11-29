@@ -135,7 +135,9 @@ bool sf_cp_execute_and_reply(uint32_t val)
     switch (val) {
     case SF_CP_SNAPSHOT:
         if (take_bql) { bql_lock(); }
-        sf_checkpoint_snapshot();
+        if (sf_checkpoint_snapshot() < 0) {
+            exit(EXIT_FAILURE);
+        }
         if (take_bql) { bql_unlock(); }
         /* Reply = the just-created node id (sf_active was updated in the save;
          * also baked into %rax before the capture). The driver learns the id it
@@ -289,7 +291,10 @@ static void sf_cp_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
         sf_control_boundary(val);
         return;
     }
-    sf_cp_execute_and_reply(val);
+    if (sf_cp_execute_and_reply(val) && sf_disk_enabled()) {
+        BQL_LOCK_GUARD();
+        sf_disk_resume();
+    }
 }
 
 static const MemoryRegionOps sf_cp_ops = {
@@ -333,6 +338,7 @@ static void sf_boot_cold_start_bh(void *opaque)
             c->ro_dirs[0] ? c->ro_dirs : "(none)",
             c->snap_dir[0] ? c->snap_dir : "(none)", c->initial_node);
     if (was_running) {
+        sf_disk_resume();
         vm_start();
     }
 }

@@ -66,6 +66,8 @@ void qemu_savevm_send_postcopy_ram_discard(QEMUFile *f, const char *name,
                                            uint64_t *start_list,
                                            uint64_t *length_list);
 int qemu_save_device_state(QEMUFile *f, Error **errp);
+typedef bool (*SfSaveDeviceSkip)(const VMStateDescription *vmsd, void *opaque);
+int sf_save_device_state_filtered(QEMUFile *f, SfSaveDeviceSkip skip, Error **errp);
 int qemu_loadvm_state(QEMUFile *f, Error **errp);
 void qemu_loadvm_state_cleanup(MigrationIncomingState *mis);
 int qemu_loadvm_state_main(QEMUFile *f, MigrationIncomingState *mis,

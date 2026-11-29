@@ -26,6 +26,9 @@ QEMUFile *sf_qemufile_from_buffer_output(void);
  */
 QEMUFile *sf_qemufile_from_buffer_input(const void *data, size_t len);
 
+/* Logical bytes consumed by a buffer-backed input, including prior refills. */
+size_t sf_qemufile_buffer_input_pos(QEMUFile *f);
+
 /*
  * Flush @f and hand back a view of the bytes written so far. The pointer aliases
  * the QEMUFile's internal buffer and is valid until the next write or qemu_fclose().

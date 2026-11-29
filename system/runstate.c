@@ -61,6 +61,7 @@
 #include "system/confidential-guest-support.h"
 #include "system/system.h"
 #include "system/tpm.h"
+#include "sf/snap/disk.h"
 #include "trace.h"
 
 static NotifierList exit_notifiers =
@@ -1032,6 +1033,7 @@ void qemu_cleanup(int status)
      */
     bdrv_drain_all_begin();
     job_cancel_sync_all();
+    sf_disk_cleanup();
     bdrv_close_all();
 
     /* vhost-user must be cleaned up before chardevs.  */

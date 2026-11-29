@@ -53,7 +53,7 @@ int sf_kvm_cancel_tsc_deadline(CPUState *cs);
  * → KVM_SET_REGS). Used by the CHECKPOINT port write handler to return the
  * snapshot/restore reply on the same outl that carried the command (Nyx-style:
  * the guest reads it via a `+a` outl constraint, no inl). */
-void sf_kvm_put_rax(CPUState *cs, uint64_t value);
+uint64_t sf_kvm_put_rax(CPUState *cs, uint64_t value);
 
 /* Read the guest's %RBX (pull from KVM first). */
 uint64_t sf_kvm_get_rbx(CPUState *cs);

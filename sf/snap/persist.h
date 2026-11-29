@@ -75,8 +75,8 @@ extern uint64_t sf_promote_copy_bytes;
 /* Promote one node into @dir's append-only log. Root may be promoted first; a
  * non-root node is accepted only after its parent is already PERSISTED. The
  * node's RAM store is switched to file backing, its device stream is written,
- * then exactly one record is appended to nodes.log (the commit point). The log
- * is never rewritten, so sibling branches promoted before/after are preserved
+ * then exactly one record is appended to nodes.log (the commit point). Complete
+ * records are immutable, so sibling branches promoted before/after are preserved
  * (snapshot-tree.md «root file-backed + seal»). Root promote also writes the manifest.json header.
  * @ro_chain (the read-only layers, see sf_snap_persist) is recorded in the header;
  * WHERE each ancestor's prefix has to be found is not read off it — every node knows
@@ -97,29 +97,17 @@ int  sf_snap_load(const char *dir, SfSnapNode **root_out, Error **errp);
 
 /* ---- 按需开 store ----
  * Loading a tree registers its nodes and nothing else. A node's diff store (slot
- * range + mmap + snap.store_verify crc) and its device stream are opened the first
- * time the node is actually used, which is when it is on the root path of a restore
- * target. So a worker sharing one snap.dir with others never pays for the nodes its
+ * range + mmap + snap.store_verify crc) is opened on the root path of a restore
+ * target. A worker sharing one snap.dir never pays for the nodes its
  * neighbours minted: their stores are never opened and their records are a few index
  * entries. Once opened a store belongs to this process's memory and is not opened
- * again.
- *
- * Open @n's own on-disk state; nothing when it is already open. The root's RAM is
- * root.ram, mapped by the cold-start core, so only its device stream comes from
- * here. */
-int  sf_snap_node_open(SfSnapNode *n, Error **errp);
+ * again. */
 
-/* @dst is about to be used: open every store on its root path that is not open yet,
- * parents first. O(1) when the path is already open, which every restore inside a
- * branch already walked is. */
+/* Open the RAM path, then preparse only the restore target's device stream.
+ * Preparse updates live devices. This is O(1) once the target is open. */
 int  sf_snap_open_path(SfSnapNode *dst, Error **errp);
 
-/* The diff stores only, for a node whose PAGES a restore or an anchor needs but
- * which is not the restore target: @n alone, or @dst's whole root path. Opening a
- * .dev reparses it INTO the live devices (sf_preparse_stream's side effect), so
- * doing that for a start point after the target's device replay would land the
- * vCPU on the start point's registers; the device half waits until the node is on
- * a restore target's path (sf_snap_open_path). */
+/* Open @n's diff store or @dst's whole RAM path without touching live devices. */
 int  sf_snap_node_open_ram(SfSnapNode *n, Error **errp);
 int  sf_snap_open_path_ram(SfSnapNode *dst, Error **errp);
 

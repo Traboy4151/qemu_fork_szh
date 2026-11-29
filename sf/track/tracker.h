@@ -179,6 +179,8 @@ void sf_track_after_drain(void);                  /* ring-full slot reclaim */
 void sf_track_set_active(void *node);
 void sf_track_invalidate(void *target);
 bool sf_track_active(void);                       /* is a tracker session armed? */
+void sf_track_note_dma(void *host, size_t length); /* managed virtio-blk DMA */
+bool sf_track_test_dma_only(void *page);          /* wp-cold probe after drain */
 
 /* Fault injection (selftest only): drop @host from the next drains so it never
  * enters the restore set, simulating a lost dirty page. NULL disables. A correct
