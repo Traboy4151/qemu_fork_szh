@@ -19,6 +19,7 @@
 #include "qemu/osdep.h"
 #include "qapi/error.h"
 #include "qapi/qapi-types-run-state.h"
+#include "qemu/bswap.h"
 #include "qemu/main-loop.h"
 #include "monitor/monitor.h"
 #include "exec/cpu-common.h"
@@ -798,6 +799,34 @@ static size_t sf_make_hot_layers(Monitor *mon, bool *all_ok, unsigned n)
     return slots;
 }
 
+/* Anchor-cost fixtures update the same pages while the vCPU is stopped. Feed
+ * the writes through the host DMA accounting that build_diff already reads. */
+static bool sf_make_fixed_layers(Monitor *mon, bool *all_ok, unsigned count)
+{
+    for (unsigned i = 0; i < count; i++) {
+        for (unsigned p = 0; p < SF_ST_WATCH; p++) {
+            void *host = sf_gpa_to_host(SF_ST_BASE + (hwaddr)p * SF_ST_PAGE);
+
+            if (!host) {
+                monitor_printf(mon, "sf: selftest[snap] fixture page %u is not RAM\n", p);
+                *all_ok = false;
+                return false;
+            }
+            stl_le_p(host, ldl_le_p(host) + 1);
+            sf_track_note_dma(host, sizeof(uint32_t));
+        }
+        SfSnapNode *node = sf_make_layer(mon, all_ok);
+
+        if (!node || node->ram.n_pages != SF_ST_WATCH) {
+            monitor_printf(mon, "sf: selftest[snap] fixture layer %u has %u pages, expected %u\n",
+                           i, node ? node->ram.n_pages : 0, SF_ST_WATCH);
+            *all_ok = false;
+            return false;
+        }
+    }
+    return true;
+}
+
 /* @root_dir NULL = anonymous root (most cases); a temp dir = file-backed, for
  * the persist/cold-start cases that need a root.ram on disk. */
 static bool sf_snap_root(Monitor *mon, const char *root_dir)
@@ -811,6 +840,76 @@ static bool sf_snap_root(Monitor *mon, const char *root_dir)
         return false;
     }
     return true;
+}
+
+static void sf_test_between_anchors(Monitor *mon, bool *all_ok,
+                                    const char *name, unsigned upper_layers,
+                                    unsigned lower_layers, bool prefer_upper)
+{
+    const unsigned tail_layers = 3;
+    uint32_t expected[SF_ST_WATCH];
+    Error *err = NULL;
+    SfSnapNode *upper, *lower, *dst;
+    size_t upper_slots = upper_layers * SF_ST_WATCH;
+    size_t lower_slots = lower_layers * SF_ST_WATCH;
+    size_t lower_reach, upper_delta, upper_cost, lower_cost;
+    const SfCrossReadout *cr;
+    uint32_t before, wrong;
+    bool ok;
+    char buf[512];
+
+    if (!sf_snap_root(mon, NULL) || !sf_make_fixed_layers(mon, all_ok, 2) ||
+        sf_anchor_declare(sf_active->id, &err) < 0) {
+        goto fail;
+    }
+    upper = sf_active;
+    if (!sf_make_fixed_layers(mon, all_ok, upper_layers)) {
+        goto fail;
+    }
+    dst = sf_active;
+    for (unsigned p = 0; p < SF_ST_WATCH; p++) {
+        expected[p] = sf_rd32(SF_ST_BASE + (hwaddr)p * SF_ST_PAGE);
+    }
+    if (!sf_make_fixed_layers(mon, all_ok, lower_layers) ||
+        sf_anchor_declare(sf_active->id, &err) < 0) {
+        goto fail;
+    }
+    lower = sf_active;
+    if (!sf_make_fixed_layers(mon, all_ok, tail_layers)) {
+        goto fail;
+    }
+
+    /* Reaching the upper anchor reads the active-to-lower divergence record
+     * plus the lower-to-upper anchor delta. The leg to dst is charged separately. */
+    lower_reach = sf_anchor_view_to(lower);
+    upper_delta = sf_anchor_delta_len(lower);
+    upper_cost = lower_reach + upper_delta + upper_slots;
+    lower_cost = lower_reach + lower_slots;
+    before = sf_count_mismatch(expected, SF_ST_WATCH);
+    if (sf_snap_delta_restore(dst->id, &err) < 0) {
+        goto fail;
+    }
+    wrong = sf_count_mismatch(expected, SF_ST_WATCH);
+    cr = sf_restore_last_cross();
+    ok = before == SF_ST_WATCH && wrong == 0 &&
+         lower_reach == SF_ST_WATCH && upper_delta == SF_ST_WATCH &&
+         (prefer_upper ? upper_cost < lower_cost : lower_cost < upper_cost) &&
+         cr->anchor_id == (int)(prefer_upper ? upper->id : lower->id) &&
+         cr->enum_slots == (prefer_upper ? upper_slots : lower_slots) &&
+         cr->cost == (prefer_upper ? upper_cost : lower_cost) &&
+         cr->lca_cost == lower_slots + tail_layers * SF_ST_WATCH;
+    snprintf(buf, sizeof(buf), "anchor=%d upper=%u lower=%u enum_slots=%zu "
+             "upper_leg=%zu lower_leg=%zu lower_reach=%zu upper_delta=%zu "
+             "upper_cost=%zu lower_cost=%zu chosen_cost=%zu lca_cost=%zu before=%u wrong=%u",
+             cr->anchor_id, upper->id, lower->id, cr->enum_slots,
+             upper_slots, lower_slots, lower_reach, upper_delta,
+             upper_cost, lower_cost, cr->cost, cr->lca_cost, before, wrong);
+    report(mon, all_ok, name, ok, buf);
+    return;
+
+fail:
+    report(mon, all_ok, name, false, err ? error_get_pretty(err) : "could not build fixture");
+    error_free(err);
 }
 
 static uint64_t sf_st_thread_cpu_ns(void)
@@ -1430,76 +1529,13 @@ static void sf_selftest_snap(Monitor *mon, bool *all_ok)
                  sf_count_mismatch(exp, SF_ST_WATCH));
         report(mon, all_ok, "H8 far anchor loses to the plain LCA walk", ok, buf);
 
-        /* H9/H10: the target sits BETWEEN two anchors. On a chain that rewrites
-         * the same working set every layer each candidate costs one working set
-         * (its divergence set) plus one per layer of leg, so the nearer anchor
-         * wins — and which one that is has to be decided per restore, not by
-         * always looking the same way. H9: the lower anchor is 2 layers away,
-         * the upper one 6. */
-        if (!sf_snap_root(mon, NULL)) { *all_ok = false; g_free(exp); return; }
-        sf_run_guest_ms(20); sf_make_layer(mon, all_ok);
-        sf_run_guest_ms(20);
-        if (!sf_make_layer(mon, all_ok) || sf_anchor_declare(sf_active->id, &err) < 0) {
-            error_free(err); err = NULL; *all_ok = false; g_free(exp); return;
-        }
-        a_up = sf_active;
-        up_leg = sf_make_hot_layers(mon, all_ok, 6);     /* target -> upper anchor */
-        dst = sf_active;
-        for (uint32_t i = 0; i < SF_ST_WATCH; i++) {
-            exp[i] = sf_rd32(SF_ST_BASE + (hwaddr)i * SF_ST_PAGE);
-        }
-        lo_leg = sf_make_hot_layers(mon, all_ok, 2);     /* lower anchor -> target */
-        if (sf_anchor_declare(sf_active->id, &err) < 0) {
-            error_free(err); err = NULL; *all_ok = false; g_free(exp); return;
-        }
-        a_lo = sf_active;
-        sf_make_hot_layers(mon, all_ok, 3);
-        sf_run_guest_ms(20);
-        sf_snap_delta_restore(dst->id, &err); error_free(err); err = NULL;
-        cr = sf_restore_last_cross();
-        ok = (sf_count_mismatch(exp, SF_ST_WATCH) == 0) && lo_leg > 0 &&
-             lo_leg < up_leg &&
-             cr->anchor_id == (int)a_lo->id && cr->enum_slots == lo_leg;
-        snprintf(buf, sizeof(buf), "%s: anchor=%d want_lo=%u (up=%u) "
-                 "enum_slots=%zu want=%zu up_leg=%zu cost=%zu lca_cost=%zu wrong=%u",
-                 ok ? "the lower anchor is nearer" : "BUG", cr->anchor_id,
-                 a_lo->id, a_up->id, cr->enum_slots, lo_leg, up_leg,
-                 cr->cost, cr->lca_cost, sf_count_mismatch(exp, SF_ST_WATCH));
-        report(mon, all_ok, "H9 between two anchors, cheaper one is below", ok, buf);
-
-        /* H10: the mirror image — the upper anchor is 2 layers away, the lower
-         * one 6. Same shape, other direction, so a rule that only ever looks
-         * one way gets one of the two wrong. */
-        if (!sf_snap_root(mon, NULL)) { *all_ok = false; g_free(exp); return; }
-        sf_run_guest_ms(20); sf_make_layer(mon, all_ok);
-        sf_run_guest_ms(20);
-        if (!sf_make_layer(mon, all_ok) || sf_anchor_declare(sf_active->id, &err) < 0) {
-            error_free(err); err = NULL; *all_ok = false; g_free(exp); return;
-        }
-        a_up = sf_active;
-        up_leg = sf_make_hot_layers(mon, all_ok, 2);
-        dst = sf_active;
-        for (uint32_t i = 0; i < SF_ST_WATCH; i++) {
-            exp[i] = sf_rd32(SF_ST_BASE + (hwaddr)i * SF_ST_PAGE);
-        }
-        lo_leg = sf_make_hot_layers(mon, all_ok, 6);
-        if (sf_anchor_declare(sf_active->id, &err) < 0) {
-            error_free(err); err = NULL; *all_ok = false; g_free(exp); return;
-        }
-        a_lo = sf_active;
-        sf_make_hot_layers(mon, all_ok, 3);
-        sf_run_guest_ms(20);
-        sf_snap_delta_restore(dst->id, &err); error_free(err); err = NULL;
-        cr = sf_restore_last_cross();
-        ok = (sf_count_mismatch(exp, SF_ST_WATCH) == 0) && up_leg > 0 &&
-             up_leg < lo_leg &&
-             cr->anchor_id == (int)a_up->id && cr->enum_slots == up_leg;
-        snprintf(buf, sizeof(buf), "%s: anchor=%d want_up=%u (lo=%u) "
-                 "enum_slots=%zu want=%zu lo_leg=%zu cost=%zu lca_cost=%zu wrong=%u",
-                 ok ? "the upper anchor is nearer" : "BUG", cr->anchor_id,
-                 a_up->id, a_lo->id, cr->enum_slots, up_leg, lo_leg,
-                 cr->cost, cr->lca_cost, sf_count_mismatch(exp, SF_ST_WATCH));
-        report(mon, all_ok, "H10 between two anchors, cheaper one is above", ok, buf);
+        /* H9/H10 have the same page set at every layer and opposite costs. */
+        sf_test_between_anchors(mon, all_ok,
+                                "H9 between two anchors, cheaper one is below",
+                                6, 2, false);
+        sf_test_between_anchors(mon, all_ok,
+                                "H10 between two anchors, cheaper one is above",
+                                2, 6, true);
 
         /* H11: cheapest, not nearest. The lower anchor is ONE layer below the
          * target but that layer holds a whole working set; the upper one is
