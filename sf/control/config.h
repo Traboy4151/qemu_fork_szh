@@ -82,6 +82,8 @@ typedef struct {
     char          ro_dirs[1024];
     char          snap_dir[1024];
     char          disk_base[1024];
+    bool          disk_memory;
+    uint32_t      disk_memory_mb;
     uint32_t      fault_inject_disk_hold_sector;
     unsigned      fault_inject_disk_stage;
     int64_t       flight_timeout_ms;    /* 0 = infinite */

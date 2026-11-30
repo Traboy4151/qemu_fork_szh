@@ -353,12 +353,13 @@ int sf_device_stream_capture_filtered(uint8_t **out_bytes, size_t *out_len,
         qemu_fclose(wf);
         return -1;
     }
-    const uint8_t *bytes;
-    size_t len;
-    sf_qemufile_get_output(wf, &bytes, &len);
-    *out_bytes = g_malloc(len);
-    memcpy(*out_bytes, bytes, len);
-    *out_len = len;
+    *out_bytes = sf_qemufile_take_output(wf, out_len);
+    if (qemu_file_get_error(wf)) {
+        g_clear_pointer(out_bytes, g_free);
+        qemu_fclose(wf);
+        error_setg(errp, "sf-disk: cannot save device stream");
+        return -1;
+    }
     qemu_fclose(wf);
     return 0;
 }

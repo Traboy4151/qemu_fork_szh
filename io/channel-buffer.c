@@ -19,6 +19,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qapi/error.h"
 #include "io/channel-buffer.h"
 #include "io/channel-watch.h"
 #include "qemu/module.h"
@@ -40,12 +41,30 @@ qio_channel_buffer_new(size_t capacity)
     return ioc;
 }
 
+QIOChannelBuffer *qio_channel_buffer_new_readonly(GBytes *bytes)
+{
+    QIOChannelBuffer *ioc = qio_channel_buffer_new(0);
+
+    ioc->readonly = g_bytes_ref(bytes);
+    ioc->data = (uint8_t *)g_bytes_get_data(bytes, &ioc->usage);
+    ioc->capacity = ioc->usage;
+    return ioc;
+}
+
+static void qio_channel_buffer_clear(QIOChannelBuffer *ioc)
+{
+    if (ioc->readonly) {
+        g_clear_pointer(&ioc->readonly, g_bytes_unref);
+    } else {
+        g_free(ioc->data);
+    }
+    ioc->data = NULL;
+    ioc->capacity = ioc->usage = ioc->offset = 0;
+}
 
 static void qio_channel_buffer_finalize(Object *obj)
 {
-    QIOChannelBuffer *ioc = QIO_CHANNEL_BUFFER(obj);
-    g_free(ioc->data);
-    ioc->capacity = ioc->usage = ioc->offset = 0;
+    qio_channel_buffer_clear(QIO_CHANNEL_BUFFER(obj));
 }
 
 
@@ -90,6 +109,10 @@ static ssize_t qio_channel_buffer_writev(QIOChannel *ioc,
     size_t i;
     size_t towrite = 0;
 
+    if (bioc->readonly) {
+        error_setg(errp, "Memory channel is read-only");
+        return -1;
+    }
     for (i = 0; i < niov; i++) {
         towrite += iov[i].iov_len;
     }
@@ -140,12 +163,7 @@ static off_t qio_channel_buffer_seek(QIOChannel *ioc,
 static int qio_channel_buffer_close(QIOChannel *ioc,
                                     Error **errp)
 {
-    QIOChannelBuffer *bioc = QIO_CHANNEL_BUFFER(ioc);
-
-    g_free(bioc->data);
-    bioc->data = NULL;
-    bioc->capacity = bioc->usage = bioc->offset = 0;
-
+    qio_channel_buffer_clear(QIO_CHANNEL_BUFFER(ioc));
     return 0;
 }
 

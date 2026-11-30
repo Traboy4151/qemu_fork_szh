@@ -25,5 +25,6 @@ system_ss.add(files(
   'snap/persist.c',
   'snap/cold.c',
   'snap/disk.c',
+  'snap/disk-memory.c',
   'selftest/selftest.c',
 ))

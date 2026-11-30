@@ -39,6 +39,7 @@
 #include "hw/virtio/virtio-pci.h"
 #include "qemu/range.h"
 #include "hw/virtio/virtio-bus.h"
+#include "sf/control/config.h"
 #include "qapi/visitor.h"
 #include "system/replay.h"
 #include "trace.h"
@@ -179,6 +180,105 @@ static const VMStateDescription vmstate_virtio_pci = {
     }
 };
 
+/* The fixed SF frontend still saves all 1024 proxy slots. Use the stock
+ * v1 byte layout, but encode the array in bulk rather than redispatching
+ * VMState fields for every slot. Durable exports remain readable by the
+ * generic decoder. */
+enum { SF_QUEUE_WIRE_SIZE = 28 };
+
+static int virtio_pci_sf_put_queues(QEMUFile *f, void *opaque, size_t size,
+                                   const VMStateField *field, JSONWriter *json)
+{
+    const VirtIOPCIQueue *queue = opaque;
+    uint8_t bytes[VIRTIO_QUEUE_MAX * SF_QUEUE_WIRE_SIZE];
+
+    for (unsigned i = 0; i < VIRTIO_QUEUE_MAX; i++, queue++) {
+        uint8_t *p = bytes + i * SF_QUEUE_WIRE_SIZE;
+
+        stw_be_p(p, queue->num);
+        p[2] = 0;
+        p[3] = queue->enabled;
+        for (unsigned j = 0; j < 2; j++) {
+            stl_be_p(p + 4 + 4 * j, queue->desc[j]);
+            stl_be_p(p + 12 + 4 * j, queue->avail[j]);
+            stl_be_p(p + 20 + 4 * j, queue->used[j]);
+        }
+    }
+    qemu_put_buffer(f, bytes, sizeof(bytes));
+    return 0;
+}
+
+static int virtio_pci_sf_get_queues(QEMUFile *f, void *opaque, size_t size,
+                                   const VMStateField *field)
+{
+    VirtIOPCIQueue *queue = opaque;
+    uint8_t bytes[VIRTIO_QUEUE_MAX * SF_QUEUE_WIRE_SIZE];
+
+    if (qemu_get_buffer(f, bytes, sizeof(bytes)) != sizeof(bytes)) {
+        return -EIO;
+    }
+    for (unsigned i = 0; i < VIRTIO_QUEUE_MAX; i++, queue++) {
+        const uint8_t *p = bytes + i * SF_QUEUE_WIRE_SIZE;
+
+        queue->num = lduw_be_p(p);
+        queue->enabled = p[3] != 0;
+        for (unsigned j = 0; j < 2; j++) {
+            queue->desc[j] = ldl_be_p(p + 4 + 4 * j);
+            queue->avail[j] = ldl_be_p(p + 12 + 4 * j);
+            queue->used[j] = ldl_be_p(p + 20 + 4 * j);
+        }
+    }
+    return 0;
+}
+
+static const VMStateInfo vmstate_info_sf_queues = {
+    .name = "sf-queues",
+    .get = virtio_pci_sf_get_queues,
+    .put = virtio_pci_sf_put_queues,
+};
+
+static const VMStateDescription vmstate_virtio_pci_sf_modern_state = {
+    .name = "virtio_pci/modern_state",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = virtio_pci_modern_state_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(dfselect, VirtIOPCIProxy),
+        VMSTATE_UINT32(gfselect, VirtIOPCIProxy),
+        VMSTATE_UINT32_SUB_ARRAY(guest_features, VirtIOPCIProxy, 0, 2),
+        {
+            .name = "vqs",
+            .info = &vmstate_info_sf_queues,
+            .size = sizeof_field(VirtIOPCIProxy, vqs),
+            .offset = offsetof(VirtIOPCIProxy, vqs),
+        },
+        VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_virtio_pci_modern_state_features128,
+        NULL,
+    },
+};
+
+static const VMStateDescription vmstate_virtio_pci_sf = {
+    .name = "virtio_pci",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) { VMSTATE_END_OF_LIST() },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_virtio_pci_sf_modern_state,
+        NULL,
+    },
+};
+
+static const VMStateDescription *virtio_pci_extra_state(VirtIOPCIProxy *proxy)
+{
+    VirtIODevice *vdev = virtio_bus_get_device(&proxy->bus);
+
+    return vdev && vdev->sf_tracked_dma && sf_config()->disk_memory
+        ? &vmstate_virtio_pci_sf : &vmstate_virtio_pci;
+}
+
 static bool virtio_pci_has_extra_state(DeviceState *d)
 {
     return true;
@@ -190,7 +290,8 @@ static void virtio_pci_save_extra_state(DeviceState *d, QEMUFile *f)
     Error *local_err = NULL;
     int ret;
 
-    ret = vmstate_save_state(f, &vmstate_virtio_pci, proxy, NULL, &local_err);
+    ret = vmstate_save_state(f, virtio_pci_extra_state(proxy), proxy,
+                            NULL, &local_err);
     if (ret < 0) {
         error_report_err(local_err);
     }
@@ -202,7 +303,7 @@ static int virtio_pci_load_extra_state(DeviceState *d, QEMUFile *f)
     Error *local_err = NULL;
     int ret;
 
-    ret = vmstate_load_state(f, &vmstate_virtio_pci, proxy, 1, &local_err);
+    ret = vmstate_load_state(f, virtio_pci_extra_state(proxy), proxy, 1, &local_err);
     if (ret < 0) {
         error_report_err(local_err);
     }

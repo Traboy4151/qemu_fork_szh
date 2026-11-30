@@ -1349,10 +1349,12 @@ int sf_snap_save_disk(Error **errp)
     SfSnapNode *parent = sf_active;
     SfSnapNode *node;
     Error *err = NULL;
+    SfSnapDevTiming dev_t = { 0 };
+    bool timing = sf_config()->restore_time;
     uint64_t start = sf_now_ns();
     uint64_t ram_start;
 
-    if (sf_snap_dev_capture(&dev, true, NULL, errp) < 0) {
+    if (sf_snap_dev_capture(&dev, true, timing ? &dev_t : NULL, errp) < 0) {
         return -EIO;
     }
     disk = sf_disk_snapshot_seal(errp);
@@ -1378,6 +1380,12 @@ int sf_snap_save_disk(Error **errp)
     node->disk = disk;
     node->dev = dev;
     sf_snap_set_active_node(node);
+    if (timing) {
+        info_report("sf-disk: common-device node=%u grab_us=%.1f "
+                    "preparse_us=%.1f guard_us=%.1f",
+                    node->id, dev_t.grab_ns / 1000.0,
+                    dev_t.preparse_ns / 1000.0, dev_t.hot_ns / 1000.0);
+    }
     info_report("sf-disk: saved node=%u ram_us=%.1f save_us=%.1f", node->id,
                 (sf_now_ns() - ram_start) / 1000.0, (sf_now_ns() - start) / 1000.0);
     return 0;

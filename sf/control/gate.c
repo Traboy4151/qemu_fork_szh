@@ -723,6 +723,8 @@ static bool sf_gate_boundary_cmd(const SfCtlCmd *cmd)
 
     case SF_CTL_RESTORE: {
         uint32_t id = cmd->has_id ? cmd->id : (sf_active ? sf_active->id : 0);
+        int64_t start = sf_disk_enabled() && sf_config()->restore_time
+            ? qemu_clock_get_ns(QEMU_CLOCK_REALTIME) : 0;
         if (!sf_snap_have_snapshot()) {
             return sf_restore_fail(id, "no snapshot");
         }
@@ -756,6 +758,10 @@ static bool sf_gate_boundary_cmd(const SfCtlCmd *cmd)
             return sf_restore_fail(id, "restore engine error");
         }
         sf_gate_resume_boundary();
+        if (start) {
+            info_report("sf-disk: release node=%u restore_release_us=%.1f", id,
+                        (qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - start) / 1000.0);
+        }
         return true;
     }
 

@@ -26,6 +26,7 @@
 #include "sf/control/config.h"
 #include "sf/control/gate.h"
 #include "sf/snap/disk.h"
+#include "sf/snap/disk-memory.h"
 #include "sf/snap/node.h"
 #include "sf/track/tracker.h"
 #include "sf/vmstate_replay/buffer.h"
@@ -36,6 +37,14 @@
 #define SF_DISK_BUS "pcie.0"
 #define SF_DISK_ADDR "0x05"
 #define SF_DISK_SERIAL "sf-data"
+
+typedef struct SfDiskSection {
+    const char *name;
+    void *opaque;
+    const VMStateDescription *vmsd;
+} SfDiskSection;
+
+enum { SF_DISK_N_SECTIONS = 3 };
 
 static struct {
     BlockDriverState *base;
@@ -49,6 +58,7 @@ static struct {
     DeviceState *frontend;
     VirtIOBlock *device;
     Error *reason;
+    SfDiskSection sections[SF_DISK_N_SECTIONS];
     bool flushed;
     bool dma_test_armed;
     bool replay_test_irq_masked;
@@ -56,8 +66,14 @@ static struct {
     bool must_load;
 } sf_disk;
 
+static bool sf_disk_timing(void)
+{
+    return !sf_config()->disk_memory || sf_config()->restore_time;
+}
+
 struct SfDiskSnapshot {
     GPtrArray *vmstate;
+    SfDiskVersion *version;
     BlockDriverState *sealed;
     char *path;
     char *name;
@@ -88,6 +104,10 @@ bool sf_disk_configure(MachineState *machine, Error **errp)
     const SfConfig *cfg = sf_config();
 
     if (!sf_disk_enabled()) {
+        if (cfg->disk_memory) {
+            error_setg(errp, "sf-disk: snap.disk_memory requires snap.disk_base");
+            return false;
+        }
         if (cfg->fault_inject_disk_hold_sector) {
             error_setg(errp, "sf-disk: the hold-sector probe requires snap.disk_base");
             return false;
@@ -239,9 +259,11 @@ static void sf_disk_protect(BlockDriverState *bs, Error *reason)
     BlockDriverState *file = bdrv_primary_bs(bs);
 
     bs->sf_disk_managed = true;
-    file->sf_disk_managed = true;
     bdrv_op_block_all(bs, reason);
-    bdrv_op_block_all(file, reason);
+    if (file) {
+        file->sf_disk_managed = true;
+        bdrv_op_block_all(file, reason);
+    }
 }
 
 static void sf_disk_unprotect(BlockDriverState *bs)
@@ -250,9 +272,11 @@ static void sf_disk_unprotect(BlockDriverState *bs)
     BlockDriverState *file = bdrv_primary_bs(bs);
 
     bs->sf_disk_managed = false;
-    file->sf_disk_managed = false;
     bdrv_op_unblock_all(bs, sf_disk.reason);
-    bdrv_op_unblock_all(file, sf_disk.reason);
+    if (file) {
+        file->sf_disk_managed = false;
+        bdrv_op_unblock_all(file, sf_disk.reason);
+    }
 }
 
 bool sf_disk_attach(Error **errp)
@@ -350,20 +374,26 @@ bool sf_disk_attach(Error **errp)
         error_setg(errp, "sf-disk: %s must be a directory inside snap.dir", disk_dir);
         goto out;
     }
-    path = sf_disk_new_leaf(disk_dir, base_path, size, errp);
-    if (!path) {
-        goto out;
+    if (cfg->disk_memory) {
+        leaf = sf_disk_memory_open(base, size, disk_dir,
+                                   (uint64_t)cfg->disk_memory_mb * MiB, errp);
+    } else {
+        path = sf_disk_new_leaf(disk_dir, base_path, size, errp);
+        if (!path) {
+            goto out;
+        }
+        leaf = sf_disk_open(path, BDRV_O_RDWR, base, errp);
     }
-    leaf = sf_disk_open(path, BDRV_O_RDWR, base, errp);
     if (!leaf) {
         goto out;
     }
     {
         GRAPH_RDLOCK_GUARD_MAINLOOP();
         if (!bdrv_is_read_only(base) || !bdrv_is_writable(leaf) ||
-            bdrv_cow_bs(leaf) != base || bdrv_getlength(leaf) != size) {
+            (!cfg->disk_memory && bdrv_cow_bs(leaf) != base) ||
+            bdrv_getlength(leaf) != size) {
             error_setg(errp, "sf-disk: invalid backend geometry or permissions for %s",
-                       path);
+                       base_path);
             goto out;
         }
     }
@@ -378,7 +408,8 @@ bool sf_disk_attach(Error **errp)
     sf_disk.base = base;
     sf_disk.base_identity = before;
     sf_disk.leaf = leaf;
-    sf_disk.leaf_path = g_steal_pointer(&path);
+    sf_disk.leaf_path = cfg->disk_memory
+        ? g_build_filename(disk_dir, "(memory)", NULL) : g_steal_pointer(&path);
     sf_disk.frontend = frontend;
     sf_disk.device = VIRTIO_BLK(virtio_bus_get_device(&VIRTIO_PCI(frontend)->bus));
     VIRTIO_DEVICE(sf_disk.device)->sf_tracked_dma = true;
@@ -482,15 +513,19 @@ bool sf_disk_quiesce_and_flush(Error **errp)
         error_setg_errno(errp, EIO, "sf-disk: injected flush failure for %s", sf_disk.leaf_path);
         return false;
     }
-    ret = blk_flush(sf_disk.device->blk);
+    /* A TEMP memory version is stable after drain. Guest flush/FUA reaches
+     * the memory backend before drain completes, independently of this cut. */
+    ret = sf_config()->disk_memory ? 0 : blk_flush(sf_disk.device->blk);
     if (ret < 0) {
         error_setg_errno(errp, -ret, "sf-disk: flush %s", sf_disk.leaf_path);
         return false;
     }
     sf_disk.flushed = true;
-    info_report("sf-disk: quiesced drain_us=%.1f flush_us=%.1f",
-                (drained - start) / 1000.0,
-                (qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - drained) / 1000.0);
+    if (sf_disk_timing()) {
+        info_report("sf-disk: quiesced drain_us=%.1f flush_us=%.1f",
+                    (drained - start) / 1000.0,
+                    (qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - drained) / 1000.0);
+    }
     sf_disk_trace_irq_state("quiesced");
     return true;
 }
@@ -607,6 +642,8 @@ discard:
     return false;
 }
 
+static char *sf_disk_test_memory(Error **errp);
+
 void hmp_sf_test_disk_quiesce(Monitor *mon, const QDict *qdict)
 {
     Error *err = NULL;
@@ -627,20 +664,25 @@ void hmp_sf_test_disk_pivot(Monitor *mon, const QDict *qdict)
     if (!sf_disk.device || !sf_disk.device->sf_hold_sector ||
         !sf_disk.device->sf_queue_paused || !sf_disk.flushed) {
         error_setg(&err, "sf-disk: pivot probe requires a paused and flushed cutoff test disk");
+    } else if (sf_config()->disk_memory) {
+        g_autofree char *image = NULL;
+
+        if (sf_active || qdict_get_try_bool(qdict, "fail", false)) {
+            error_setg(&err, "sf-disk: memory version probe requires an empty test tree");
+        } else {
+            image = sf_disk_test_memory(&err);
+        }
+
+        if (image) {
+            monitor_printf(mon, "sf-disk: memory versions validated image=%s\n", image);
+            return;
+        }
     } else if (sf_disk_seal_and_pivot(qdict_get_try_bool(qdict, "fail", false), &err)) {
         monitor_printf(mon, "sf-disk: pivot complete\n");
         return;
     }
     hmp_handle_error(mon, err);
 }
-
-typedef struct SfDiskSection {
-    const char *name;
-    void *opaque;
-    const VMStateDescription *vmsd;
-} SfDiskSection;
-
-enum { SF_DISK_N_SECTIONS = 3 };
 
 static void sf_disk_collect_section(const char *id, uint32_t instance,
                                     const VMStateDescription *vmsd,
@@ -664,6 +706,10 @@ static bool sf_disk_device_sections(SfDiskSection sections[SF_DISK_N_SECTIONS],
     PCIDevice *pci = PCI_DEVICE(sf_disk.frontend);
     PCIBus *bus = pci_get_bus(pci);
 
+    if (sf_disk.sections[0].vmsd) {
+        memcpy(sections, sf_disk.sections, sizeof(sf_disk.sections));
+        return true;
+    }
     /* Match the live registered objects as well as the VMState names. */
     sections[0] = (SfDiskSection) { "PCIBUS", bus };
     sections[1] = (SfDiskSection) { "gpex_root", pci_find_device(bus, 0, 0) };
@@ -675,6 +721,7 @@ static bool sf_disk_device_sections(SfDiskSection sections[SF_DISK_N_SECTIONS],
             return false;
         }
     }
+    memcpy(sf_disk.sections, sections, sizeof(sf_disk.sections));
     return true;
 }
 
@@ -684,12 +731,13 @@ static bool sf_disk_device_sections(SfDiskSection sections[SF_DISK_N_SECTIONS],
 static GPtrArray *sf_disk_device_capture(const SfDiskSection *sections,
                                          Error **errp)
 {
-    g_autoptr(GPtrArray) state = g_ptr_array_new_with_free_func((GDestroyNotify)g_bytes_unref);
+    g_autoptr(GPtrArray) state =
+        g_ptr_array_new_full(SF_DISK_N_SECTIONS, (GDestroyNotify)g_bytes_unref);
 
     assert(sf_disk.device->sf_queue_paused && sf_disk.flushed);
     for (size_t i = 0; i < SF_DISK_N_SECTIONS; i++) {
         const SfDiskSection *s = &sections[i];
-        const uint8_t *data;
+        g_autofree uint8_t *data = NULL;
         size_t len;
         g_autoptr(QEMUFile) f = sf_qemufile_from_buffer_output();
         int ret;
@@ -698,13 +746,13 @@ static GPtrArray *sf_disk_device_capture(const SfDiskSection *sections,
             return NULL;
         }
         qemu_put_byte(f, QEMU_VM_EOF);
-        sf_qemufile_get_output(f, &data, &len);
+        data = sf_qemufile_take_output(f, &len);
         ret = qemu_file_get_error(f);
         if (ret < 0) {
             error_setg_errno(errp, -ret, "sf-disk: capture %s", s->name);
             return NULL;
         }
-        g_ptr_array_add(state, g_bytes_new(data, len));
+        g_ptr_array_add(state, g_bytes_new_take(g_steal_pointer(&data), len));
     }
     return g_steal_pointer(&state);
 }
@@ -726,9 +774,8 @@ static bool sf_disk_device_replay(const SfDiskSection *sections,
     sf_disk_stop_notifiers();
     for (size_t i = 0; i < SF_DISK_N_SECTIONS; i++) {
         const SfDiskSection *s = &sections[i];
-        size_t len;
-        const void *data = g_bytes_get_data(state->pdata[i], &len);
-        QEMUFile *f = sf_qemufile_from_buffer_input(data, len);
+        size_t len = g_bytes_get_size(state->pdata[i]);
+        QEMUFile *f = sf_qemufile_from_bytes(state->pdata[i]);
         int ret = vmstate_load_state(f, s->vmsd, s->opaque, s->vmsd->version_id, errp);
 
         if (ret >= 0) {
@@ -780,8 +827,20 @@ SfDiskSnapshot *sf_disk_snapshot_seal(Error **errp)
         !(vmstate = sf_disk_device_capture(sections, errp))) {
         return NULL;
     }
-    info_report("sf-disk: captured devices capture_us=%.1f",
-                (qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - start) / 1000.0);
+    if (sf_disk_timing()) {
+        info_report("sf-disk: captured devices capture_us=%.1f",
+                    (qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - start) / 1000.0);
+    }
+    if (sf_config()->disk_memory) {
+        if (sf_config()->fault_inject_disk_stage == SF_DISK_FAULT_PIVOT) {
+            error_setg(errp, "sf-disk: injected memory version seal failure");
+            return NULL;
+        }
+        state = g_new0(SfDiskSnapshot, 1);
+        state->version = sf_disk_memory_capture(sf_disk.leaf);
+        state->vmstate = g_steal_pointer(&vmstate);
+        return g_steal_pointer(&state);
+    }
     state = g_new0(SfDiskSnapshot, 1);
     path = g_strdup(sf_disk.leaf_path);
     bdrv_ref(sealed);
@@ -809,6 +868,7 @@ void sf_disk_snapshot_free(SfDiskSnapshot *state)
             sf_disk_unprotect(state->sealed);
             bdrv_unref(state->sealed);
         }
+        sf_disk_version_free(state->version);
         g_clear_pointer(&state->vmstate, g_ptr_array_unref);
         g_free(state->path);
         g_free(state->name);
@@ -974,7 +1034,7 @@ static bool sf_disk_check_chain(SfSnapNode *dst, Error **errp)
         BlockDriverState *parent = n->parent && n->parent->disk ?
             n->parent->disk->sealed : sf_disk.base;
 
-        if (!disk || !bdrv_is_read_only(disk->sealed) ||
+        if (!disk || !disk->sealed || !bdrv_is_read_only(disk->sealed) ||
             bdrv_cow_bs(disk->sealed) != parent ||
             bdrv_getlength(disk->sealed) != sf_disk.size ||
             lstat(disk->path, &actual) < 0 ||
@@ -993,7 +1053,7 @@ static bool sf_disk_check_chain(SfSnapNode *dst, Error **errp)
 
 bool sf_disk_restore_preflight(SfSnapNode *dst, Error **errp)
 {
-    g_autoptr(GPtrArray) pending = g_ptr_array_new();
+    g_autoptr(GPtrArray) pending = NULL;
     SfDiskSection sections[SF_DISK_N_SECTIONS];
 
     if (!dst->disk || !dst->disk->vmstate || !sf_disk_device_sections(sections, errp)) {
@@ -1002,6 +1062,10 @@ bool sf_disk_restore_preflight(SfSnapNode *dst, Error **errp)
         }
         return false;
     }
+    if (dst->disk->version) {
+        return true;
+    }
+    pending = g_ptr_array_new();
     for (SfSnapNode *n = dst; n; n = n->parent) {
         if (!n->disk) {
             error_setg(errp, "sf-disk: no sealed image for node %u", n->id);
@@ -1020,18 +1084,145 @@ bool sf_disk_restore_preflight(SfSnapNode *dst, Error **errp)
             return false;
         }
     }
-    return sf_disk_check_chain(dst, errp);
+    if (!sf_disk_check_chain(dst, errp)) {
+        return false;
+    }
+    if (sf_config()->disk_memory) {
+        dst->disk->version = sf_disk_memory_import(dst->disk->sealed, errp);
+        return dst->disk->version != NULL;
+    }
+    return true;
+}
+
+/* Explicit persistence is the only writer of qcow2 for a memory TEMP node.
+ * Retaining the version makes retries and descendants independent of publication. */
+static bool sf_disk_materialize(SfSnapNode *node, const char *owner, Error **errp)
+{
+    SfDiskSnapshot *disk = node->disk;
+    SfDiskSnapshot *parent = node->parent ? node->parent->disk : NULL;
+    BlockDriverState *backing = parent ? parent->sealed : sf_disk.base;
+    const char *parent_path = parent ? parent->path : sf_disk.base_path;
+    g_autofree char *dir = g_build_filename(owner, "disk", NULL);
+    g_autofree char *canonical = realpath(dir, NULL);
+    g_autofree char *name = NULL;
+    g_autofree char *path = NULL;
+    BlockDriverState *image;
+    BlockBackend *writer;
+    int ret;
+
+    if (!disk->version || !backing) {
+        error_setg(errp, "sf-disk: missing version or committed backing for node %u",
+                   node->id);
+        return false;
+    }
+    if (!canonical || strcmp(dir, canonical)) {
+        error_setg(errp, "sf-disk: invalid write-domain directory %s", dir);
+        return false;
+    }
+    name = sf_disk_backing_name(dir, parent_path);
+    path = sf_disk_new_leaf(dir, name, sf_disk.size, errp);
+    if (!path) {
+        return false;
+    }
+    image = sf_disk_open(path, BDRV_O_RDWR, backing, errp);
+    if (!image) {
+        goto fail;
+    }
+    writer = blk_new(qemu_get_aio_context(),
+                     BLK_PERM_CONSISTENT_READ | BLK_PERM_WRITE, BLK_PERM_ALL);
+    ret = blk_insert_bs(writer, image, errp);
+    if (ret >= 0) {
+        ret = sf_disk_version_write(disk->version, parent ? parent->version : NULL,
+                                    writer, sf_disk.size);
+        if (ret >= 0) {
+            ret = blk_flush(writer);
+        }
+        if (ret < 0) {
+            error_setg_errno(errp, -ret, "sf-disk: materialize node %u", node->id);
+        }
+    }
+    blk_unref(writer);
+    bdrv_unref(image);
+    if (ret < 0) {
+        goto fail;
+    }
+    disk->path = g_strdup(path);
+    if (!sf_disk_open_sealed(node, backing, parent_path, errp)) {
+        g_clear_pointer(&disk->path, g_free);
+        goto fail;
+    }
+    disk->name = g_path_get_basename(path);
+    return true;
+
+fail:
+    unlink(path);
+    return false;
+}
+
+/* The cutoff probe is also usable with TCG. Exercise the block version and
+ * materializer there without requiring a KVM CPU/RAM snapshot. */
+static char *sf_disk_test_memory(Error **errp)
+{
+    BlockBackend *blk = sf_disk.device->blk;
+    SfDiskVersion *original = sf_disk_memory_capture(sf_disk.leaf);
+    SfDiskSnapshot *disk = g_new0(SfDiskSnapshot, 1);
+    SfSnapNode node = { .disk = disk };
+    g_autofree char *disk_dir = g_path_get_dirname(sf_disk.leaf_path);
+    g_autofree char *owner = g_path_get_dirname(disk_dir);
+    char *image = NULL;
+    uint8_t initial[BDRV_SECTOR_SIZE], trial[BDRV_SECTOR_SIZE];
+    uint8_t observed[BDRV_SECTOR_SIZE];
+    int64_t offset = sf_disk.size - sizeof(initial);
+
+    if (blk_pread(blk, offset, sizeof(initial), initial, 0) < 0) {
+        goto io_error;
+    }
+    for (unsigned i = 0; i < sizeof(trial); i++) {
+        trial[i] = initial[i] ^ 0xff;
+    }
+    if (blk_pwrite(blk, offset, sizeof(trial), trial, 0) < 0) {
+        goto io_error;
+    }
+    disk->version = sf_disk_memory_capture(sf_disk.leaf);
+    sf_disk_memory_select(sf_disk.leaf, original);
+    if (blk_pread(blk, offset, sizeof(observed), observed, 0) < 0 ||
+        memcmp(initial, observed, sizeof(initial))) {
+        goto io_error;
+    }
+    sf_disk_memory_select(sf_disk.leaf, disk->version);
+    if (blk_pread(blk, offset, sizeof(observed), observed, 0) < 0 ||
+        memcmp(trial, observed, sizeof(trial))) {
+        goto io_error;
+    }
+    if (sf_disk_materialize(&node, owner, errp)) {
+        image = g_strdup(disk->path);
+    }
+    goto out;
+
+io_error:
+    error_setg(errp, "sf-disk: version probe could not read back the selected sector");
+out:
+    sf_disk_memory_select(sf_disk.leaf, original);
+    sf_disk_version_free(original);
+    sf_disk_snapshot_free(disk);
+    return image;
 }
 
 bool sf_disk_sync_snapshot(SfSnapNode *node, const char *dir, Error **errp)
 {
     g_autofree char *owner = realpath(dir, NULL);
-    g_autofree char *expected = owner ?
-        g_build_filename(owner, "disk", node->disk->name, NULL) : NULL;
+    g_autofree char *expected = NULL;
     g_autofree char *disk_dir = NULL;
     int fd;
     int ret;
 
+    if (owner && !node->disk->sealed && node->disk->version &&
+        !sf_disk_materialize(node, owner, errp)) {
+        return false;
+    }
+    if (owner && node->disk->name) {
+        expected = g_build_filename(owner, "disk", node->disk->name, NULL);
+    }
     if (!expected || strcmp(expected, node->disk->path)) {
         error_setg(errp, "sf-disk: sealed image is outside the node's write domain");
         return false;
@@ -1075,6 +1266,18 @@ bool sf_disk_restore_begin(SfSnapNode *dst, Error **errp)
     assert(!sf_disk.restore_source);
     if (!sf_disk_restore_preflight(dst, errp)) {
         return false;
+    }
+    if (dst->disk->version) {
+        if (!sf_disk_quiesce_and_flush(errp)) {
+            return false;
+        }
+        if (sf_config()->fault_inject_disk_stage == SF_DISK_FAULT_PIVOT) {
+            error_setg(errp, "sf-disk: injected memory version restore failure");
+            return false;
+        }
+        sf_disk_stop_notifiers();
+        sf_disk_memory_select(sf_disk.leaf, dst->disk->version);
+        return true;
     }
     dir = g_path_get_dirname(sf_disk.leaf_path);
     backing = sf_disk_backing_name(dir, dst->disk->path);
@@ -1130,14 +1333,16 @@ void sf_disk_restore_replay(SfSnapNode *dst)
     SfDiskSection sections[SF_DISK_N_SECTIONS];
     int64_t start = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
 
-    assert(sf_disk.restore_source);
+    assert(sf_disk.restore_source || dst->disk->version);
     if (!sf_disk_device_sections(sections, &err) ||
         !sf_disk_device_replay(sections, dst->disk->vmstate, &err)) {
         error_reportf_err(err, "sf-disk: restore replay of node %u failed: ", dst->id);
         exit(EXIT_FAILURE);
     }
-    info_report("sf-disk: restored devices node=%u replay_us=%.1f", dst->id,
-                (qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - start) / 1000.0);
+    if (sf_disk_timing()) {
+        info_report("sf-disk: restored devices node=%u replay_us=%.1f", dst->id,
+                    (qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - start) / 1000.0);
+    }
     sf_disk_trace_irq_state("restored");
 }
 
@@ -1209,6 +1414,26 @@ void hmp_sf_test_disk_replay(Monitor *mon, const QDict *qdict)
     capture_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - capture_start;
     if (!saved) {
         goto fail;
+    }
+    if (sf_config()->disk_memory) {
+        g_autoptr(GPtrArray) stock = NULL;
+
+        /* The queue is drained, so no DMA can run while selecting the stock
+         * encoder. Verify that the hot codec emits the existing v2 bytes. */
+        vdev->sf_tracked_dma = false;
+        stock = sf_disk_device_capture(sections, &err);
+        vdev->sf_tracked_dma = true;
+        if (!stock) {
+            goto fail;
+        }
+        for (unsigned i = 0; i < SF_DISK_N_SECTIONS; i++) {
+            if (!g_bytes_equal(saved->pdata[i], stock->pdata[i])) {
+                error_setg(&err, "sf-disk: stock VMState differs for %s",
+                           sections[i].name);
+                goto fail;
+            }
+        }
+        monitor_printf(mon, "sf-disk: stock VMState bytes match\n");
     }
 
     /* Change one PCI bit, the queue consumption index and the pending bit.
@@ -1390,7 +1615,13 @@ void sf_disk_cleanup(void)
 
         for (BlockDriverState *bs = sf_disk.leaf; bs; bs = bdrv_cow_bs(bs)) {
             bdrv_op_unblock_all(bs, sf_disk.reason);
-            bdrv_op_unblock_all(bdrv_primary_bs(bs), sf_disk.reason);
+            if (bdrv_primary_bs(bs)) {
+                bdrv_op_unblock_all(bdrv_primary_bs(bs), sf_disk.reason);
+            }
+        }
+        if (sf_config()->disk_memory) {
+            bdrv_op_unblock_all(sf_disk.base, sf_disk.reason);
+            bdrv_op_unblock_all(bdrv_primary_bs(sf_disk.base), sf_disk.reason);
         }
     }
     object_unref(OBJECT(sf_disk.frontend));

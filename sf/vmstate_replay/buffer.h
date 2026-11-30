@@ -25,6 +25,7 @@ QEMUFile *sf_qemufile_from_buffer_output(void);
  * qemu_get_buffer()/qemu_get_byte(). Free with qemu_fclose().
  */
 QEMUFile *sf_qemufile_from_buffer_input(const void *data, size_t len);
+QEMUFile *sf_qemufile_from_bytes(GBytes *bytes);
 
 /* Logical bytes consumed by a buffer-backed input, including prior refills. */
 size_t sf_qemufile_buffer_input_pos(QEMUFile *f);
@@ -35,5 +36,7 @@ size_t sf_qemufile_buffer_input_pos(QEMUFile *f);
  * @f must have come from sf_qemufile_from_buffer_output().
  */
 void sf_qemufile_get_output(QEMUFile *f, const uint8_t **data, size_t *len);
+/* Flush a writable memory channel and transfer the output buffer. */
+uint8_t *sf_qemufile_take_output(QEMUFile *f, size_t *len);
 
 #endif /* SF_VMSTATE_REPLAY_BUFFER_H */

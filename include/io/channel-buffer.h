@@ -42,6 +42,7 @@ struct QIOChannelBuffer {
     size_t usage;    /* Current size of data */
     size_t offset;   /* Offset for future I/O ops */
     uint8_t *data;
+    GBytes *readonly;
 };
 
 
@@ -55,5 +56,8 @@ struct QIOChannelBuffer {
  */
 QIOChannelBuffer *
 qio_channel_buffer_new(size_t capacity);
+
+/* Hold an immutable byte buffer for reads without making a copy. */
+QIOChannelBuffer *qio_channel_buffer_new_readonly(GBytes *bytes);
 
 #endif /* QIO_CHANNEL_BUFFER_H */
